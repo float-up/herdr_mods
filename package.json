@@ -1,0 +1,6 @@
+{
+  "name": "herdr-mods",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "python3 -m unittest discover -s tests -v && node --test tests/*.test.js", "install-mod": "python3 scripts/install.py" }
+}

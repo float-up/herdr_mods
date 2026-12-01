@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Code Search",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 0.9, "height": 0.9 },
+  "palette": [{ "title": "搜索代码 / Search in files", "command": "mod.open", "args": { "name": "code-search" }, "words": "ssh ripgrep search code 查找 代码 搜索" }]
+}

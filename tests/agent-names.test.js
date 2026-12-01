@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { sessionLabel } from '../mods/session-agents/names.js';
+
+test('live agent session title wins over host or old tab name', () => {
+  assert.equal(sessionLabel({ address:'remote/t5', title:'user@host', program:{name:'Codex'} },
+    {title:'[ . ] 实现文件搜索 | project'}, 'host'), '实现文件搜索 | project');
+});
+test('OSC 7501 report.msg provides live session title for agy and survives idle/blocked', () => {
+  const cache = new Map();
+  const agent = { address: 't3', app: 'antigravity', title: '', program: { key: 'antigravity', name: 'Antigravity' } };
+  assert.equal(sessionLabel(agent, { created_ms: 100, title: '', report: { app: 'antigravity', state: 'working', msg: 'Git Branch And Push Workflow' } }, '1', cache),
+    'Git Branch And Push Workflow');
+  assert.equal(sessionLabel(agent, { created_ms: 100, title: '', report: { app: 'antigravity', state: 'idle' } }, '1', cache),
+    'Git Branch And Push Workflow');
+  assert.equal(sessionLabel(agent, { created_ms: 100, title: '', report: { app: 'antigravity', state: 'blocked', kind: 'permission', msg: 'Allow command?' } }, '1', cache),
+    'Git Branch And Push Workflow');
+  assert.equal(sessionLabel(agent, { created_ms: 100, title: '', report: { app: 'antigravity', state: 'working', msg: 'New Session Title' } }, '1', cache),
+    'New Session Title');
+  // A restarted terminal at the same address does not inherit the previous session's title.
+  assert.equal(sessionLabel(agent, { created_ms: 200, title: '', report: { app: 'antigravity', state: 'idle' } }, '1', cache),
+    'Antigravity');
+});
+test('generic status words in report.msg and automatic tab numbers are not used as titles', () => {
+  const agent = { address: 't3', app: 'antigravity', title: '', program: { key: 'antigravity', name: 'Antigravity' } };
+  assert.equal(sessionLabel(agent, { title: '', report: { app: 'antigravity', state: 'working', msg: 'Thinking...' } }, '1'), 'Antigravity');
+  assert.equal(sessionLabel({ title: 'user@host:/repo', program: { name: 'Codex' } }, {}, 'My tab'), 'My tab');
+  assert.equal(sessionLabel({ title: '/repo', program: { name: 'Codex' } }, {}, ''), 'Codex');
+});
+test('session titles containing email addresses or punctuation are preserved', () => {
+  assert.equal(sessionLabel({title:'修复 user@example.com 登录', program:{name:'Codex'}}, {}), '修复 user@example.com 登录');
+});

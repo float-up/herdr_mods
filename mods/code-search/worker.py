@@ -1,0 +1,330 @@
+"""Bounded, demand-driven ripgrep worker. Only stdlib; no installation/daemon."""
+import collections
+import heapq
+import json
+import io
+import os
+import re
+import selectors
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+MAX_RESULTS = 2000
+MAX_BYTES = 2 * 1024 * 1024
+TIMEOUT = 25
+LEASE = 8
+MAX_FILES = 200
+
+
+def fuzzy_score(path, query):
+    """Ordered subsequences per whitespace token; basename/contiguous wins."""
+    path = path.casefold()
+    base = path.rsplit('/', 1)[-1]
+    tokens = query.casefold().split()
+    score = -len(path) * 0.01
+    for token in tokens:
+        if token == base:
+            score += 1000
+        elif token in base:
+            score += 600 + (80 if base.startswith(token) else 0) - len(base)
+        elif token in path:
+            score += 250 - path.index(token)
+        else:
+            def subsequence(value):
+                position = -1
+                first = -1
+                for char in token:
+                    position = value.find(char, position + 1)
+                    if position < 0:
+                        return None
+                    if first < 0:
+                        first = position
+                return position - first + 1 - len(token)
+            gap = subsequence(base)
+            if gap is not None:
+                score += 160 - gap
+            else:
+                gap = subsequence(path)
+                if gap is None:
+                    return None
+                score += 60 - gap
+    return score
+
+
+class FileMatches:
+    def __init__(self, query):
+        self.query = query
+        self.buffer = bytearray()
+        self.heap = []
+        self.scanned = self.matches = 0
+
+    def feed(self, chunk):
+        self.buffer.extend(chunk)
+        while True:
+            end = self.buffer.find(0)
+            if end < 0:
+                break
+            raw = bytes(self.buffer[:end])
+            del self.buffer[:end + 1]
+            self.scanned += 1
+            try:
+                path = raw.decode('utf-8', 'strict')
+            except UnicodeDecodeError:
+                continue  # Never open a replacement-character path by mistake.
+            score = fuzzy_score(path, self.query)
+            if score is None:
+                continue
+            self.matches += 1
+            entry = (score, path)
+            if len(self.heap) < MAX_FILES:
+                heapq.heappush(self.heap, entry)
+            elif entry > self.heap[0]:
+                heapq.heapreplace(self.heap, entry)
+        if len(self.buffer) > 65536:
+            raise ValueError('Oversized filename record')
+
+    def snapshot(self):
+        rows, size = [], 0
+        for score, path in sorted(self.heap, reverse=True):
+            row = {'path': path, 'line': 1, 'column': 1, 'score': score}
+            size += len(json.dumps(row, ensure_ascii=True))
+            if size > 512 * 1024:
+                break
+            rows.append(row)
+        return rows
+
+
+def address(token):
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise ValueError("Invalid search token")
+    # macOS TMPDIR is too long for sockaddr_un's 104-byte limit.
+    parent = os.path.join("/tmp", "herdr-code-search-" + str(os.getuid()))
+    try:
+        os.mkdir(parent, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(parent)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Unsafe search socket directory")
+    return os.path.join(parent, token + ".sock")
+
+
+def arguments(options):
+    query = options.get("query", "")
+    files = options.get('mode') == 'files'
+    if not isinstance(query, str) or (not query and not files) or len(query) > (256 if files else 4096) or "\0" in query or "\n" in query:
+        raise ValueError("Enter a single-line query (maximum %d characters)" % (256 if files else 4096))
+    if files:
+        return ['rg', '--no-config', '--files', '--null', '--threads', '2',
+                '--glob', '!.git/**', '--', '.']
+    args = ["rg", "--no-config", "--color", "never", "--no-heading", "--with-filename",
+            "--null", "--line-number", "--column", "--line-buffered", "--no-mmap",
+            "--threads", "2", "--max-filesize", "2M", "--max-columns", "2000",
+            "--regex-size-limit", "1M", "--dfa-size-limit", "1M",
+            "--glob", "!.git/**"]
+    args += ["--case-sensitive" if options.get("case") else "--ignore-case"]
+    if not options.get("regex"):
+        args.append("--fixed-strings")
+    if options.get("word"):
+        args.append("--word-regexp")
+    if options.get("hidden"):
+        args.append("--hidden")
+    if options.get("ignored"):
+        args.append("--no-ignore")
+    for key in ("include", "exclude"):
+        patterns = options.get(key, [])
+        if not isinstance(patterns, list) or len(patterns) > 32:
+            raise ValueError("At most 32 file filters")
+        for pattern in patterns:
+            if not isinstance(pattern, str) or not pattern or len(pattern) > 512 or "\0" in pattern:
+                raise ValueError("Invalid file filter")
+            args += ["--glob", ("!" if key == "exclude" else "") + pattern]
+    # Always exclude VCS metadata, even with --hidden/--no-ignore or positive globs.
+    args += ["--glob", "!.git/**", "--", query, "."]
+    return args
+
+
+class Parser:
+    """rg -0 frames filenames by NUL, lines by LF; supports ':' and LF in paths."""
+    def __init__(self):
+        self.buffer = bytearray()
+        self.path = None
+
+    def feed(self, chunk):
+        self.buffer.extend(chunk)
+        while True:
+            if self.path is None:
+                end = self.buffer.find(0)
+                if end < 0:
+                    break
+                self.path = bytes(self.buffer[:end]).decode("utf-8", "strict")
+                del self.buffer[:end + 1]
+            end = self.buffer.find(b"\n")
+            if end < 0:
+                break
+            record = bytes(self.buffer[:end])
+            del self.buffer[:end + 1]
+            path, self.path = self.path, None
+            line, column, text = record.split(b":", 2)
+            col = int(column)
+            # Preserve a small window around the hit, including late-column matches.
+            start = 0 if text.startswith(b"[Omitted long line") else max(0, col - 1 - 100)
+            snippet = text[start:start + 700].decode("utf-8", "replace").rstrip("\r")
+            yield {"path": path, "line": int(line), "column": col,
+                   "text": ("…" if start else "") + snippet,
+                   "offset": len(text[start:col - 1].decode("utf-8", "replace")) + bool(start)}
+        if len(self.buffer) > 64 * 1024:
+            raise ValueError("Unexpected oversized ripgrep record")
+
+
+def run(token, options):
+    path = address(token)
+    queue = collections.deque()
+    count = total = 0
+    error = ""
+    reason = "complete"
+    done = False
+    proc = None
+    parser = Parser()
+    files = FileMatches(options.get('query', '')) if options.get('mode') == 'files' else None
+    started = heartbeat = time.monotonic()
+    server = socket.socket(socket.AF_UNIX)
+    selector = selectors.DefaultSelector()
+
+    def stop(why):
+        nonlocal done, reason
+        done, reason = True, why
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for key in list(selector.get_map().values()):
+            if key.data in ("out", "err"):
+                selector.unregister(key.fileobj)
+
+    try:
+        server.bind(path)
+        server.listen(2)
+        server.setblocking(False)
+        selector.register(server, selectors.EVENT_READ, "rpc")
+        try:
+            args = arguments(options)
+            if not shutil.which("rg"):
+                raise ValueError("ripgrep (rg) is not installed on this machine")
+            proc = subprocess.Popen(args, cwd=options["root"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            for stream, kind in ((proc.stdout, "out"), (proc.stderr, "err")):
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ, kind)
+        except Exception as exc:
+            error = str(exc)
+            done = True
+
+        while True:
+            now = time.monotonic()
+            if now - heartbeat > LEASE:
+                break  # UI closed, reloaded, disconnected or crashed.
+            if not done and now - started > TIMEOUT:
+                stop("timeout")
+            for key, _ in selector.select(0.1):
+                if key.data == "rpc":
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.settimeout(0.5)
+                        command = conn.recv(32)
+                        heartbeat = time.monotonic()
+                        if command.startswith(b"stop"):
+                            stop("cancelled")
+                            conn.sendall(b'{"done":true,"rows":[],"reason":"cancelled"}')
+                            return
+                        rows = []
+                        for _ in range(min(160, len(queue))):
+                            rows.append(queue.popleft())
+                        if files:
+                            rows = files.snapshot()
+                        final = done and not queue
+                        payload = {"rows": rows, "done": final, "count": count,
+                                   "reason": reason, "error": error,
+                                   "elapsed": round(time.monotonic() - started, 3)}
+                        if files:
+                            payload.update(replace=True, count=files.matches, scanned=files.scanned,
+                                           limited=files.matches > len(rows))
+                        conn.sendall(json.dumps(payload, ensure_ascii=True).encode())
+                        if final:
+                            return
+                elif not done:
+                    chunk = os.read(key.fileobj.fileno(), 32768)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    elif key.data == "err":
+                        error = (error + chunk.decode("utf-8", "replace"))[:4096]
+                    elif files:
+                        files.feed(chunk)
+                    else:
+                        for row in parser.feed(chunk):
+                            size = len(json.dumps(row, ensure_ascii=True))
+                            if count >= MAX_RESULTS or total + size > MAX_BYTES:
+                                stop("limit")
+                                break
+                            count += 1
+                            total += size
+                            queue.append(row)
+            pipes = any(k.data in ("out", "err") for k in selector.get_map().values())
+            if not done and not pipes and proc.poll() is not None:
+                done = True
+                if proc.returncode not in (0, 1) and not error:
+                    error = "ripgrep exited with code " + str(proc.returncode)
+    finally:
+        if proc:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+        selector.close()
+        server.close()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def preview(options):
+    root = os.path.realpath(options["root"])
+    path = os.path.realpath(os.path.join(root, options["path"]))
+    if os.path.commonpath([root, path]) != root:
+        raise ValueError("File is outside the search folder")
+    target = max(1, int(options["line"]))
+    first = max(1, target - 2)
+    rows = []
+    with open(path, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("Not a regular file")
+        if os.fstat(source.fileno()).st_size > MAX_BYTES:
+            raise ValueError("Preview is limited to 2 MiB files")
+        # Whole input is bounded by both the file size and explicit read budget.
+        data = source.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("File grew beyond the preview limit")
+        for i, line in enumerate(io.BytesIO(data), 1):
+            if first <= i <= target + 5:
+                rows.append({"line": i, "text": line[:2000].decode("utf-8", "replace").rstrip("\r\n")})
+            if i > target + 5:
+                break
+    return {"rows": rows}
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1] == "run":
+            run(sys.argv[2], json.loads(sys.argv[3]))
+        elif sys.argv[1] == "preview":
+            print(json.dumps(preview(json.loads(sys.argv[2]))))
+        else:
+            raise ValueError("Unknown operation")
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+        sys.exit(2)

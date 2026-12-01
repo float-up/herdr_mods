@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+artifacts/
+.DS_Store
+# Generated from the installed Herdr version by herdr-app check.
+mods/**/gpui-kit.d.ts
+mods/**/herdr.d.ts
+mods/**/jsconfig.json

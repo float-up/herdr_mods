@@ -1,0 +1,155 @@
+# Herdr Code Search 开发指南
+
+本文件适用于整个项目，整理自 2026-12-01 的开发会话及当前源码。用于后续开发交接；具体接口以接收方已安装 Herdr 版本为准，后续用户要求优先。用户使用说明见 [README.md](README.md)。
+
+## 用户需求与已确定的交互
+
+- 为 **Herdr App 的 SSH 远端机器**提供类似 VS Code 的代码文本搜索，同时支持本机目录。不是 Herdr TUI 插件，也不是 VS Code 扩展。
+- **低内存、响应快**是核心要求。保持按需搜索、远端执行、有界结果、可取消、虚拟列表；不要默认引入全仓索引、常驻服务或代码库同步。
+- 用户明确要求不同文件的结果容易区分，尽可能多显示结果。当前采用文件分组、标题底色、文件名/目录/命中数、普通文本匹配高亮；文件标题 38px、匹配行 28px；分组可折叠。
+- 搜索弹窗宽高均为应用窗口的 90%，高级筛选默认收起。不要恢复初版大量留白、重复路径的双行结果和底部预览布局。
+- **点击命中行必须在 Herdr 的 Files 面板展示目标文件**，同时关闭搜索弹窗并定位代码行；↑↓ 选择、Enter 打开。初版的 nvim 新标签页跳转已经被替换，不是当前默认行为。
+- 搜索绑定打开时的机器、目录、space/tab；不要在结果点击时根据新的焦点重新推断机器。
+- 支持大小写、全词、正则、包含/排除 glob、隐藏文件和 ignore 开关。快捷键为 `cmd-shift-f` / `ctrl-shift-f`，已有冲突绑定跳过。
+- 新增 **⌘P 文件模糊搜索**：文件名/路径的连续片段或顺序字符缩写，空格分词全部匹配；文件名匹配优先。回车或点击仍走 Files 联动，不跳到外部编辑器。用户明确授权将官方 `cmd-p` picker 迁移为文件搜索，原 picker 保留命令面板入口；无关自定义绑定不覆盖。
+- 用户补充要求：空输入（含纯空格）不启动搜索，打开面板也不枚举文件；清空输入立即取消任务并清空结果。原 picker 快捷键改为 **Cmd+Option+P**，Herdr 配置键名为 `cmd-alt-p`。
+- **Cmd+Shift+E** 切换 Files：Files 可见且 panel-body.active 为 files 时 hide；其他情况先 select Files 再 show。`files-panel` 瞬时入口执行后关闭自身。不要只 toggle panel（可能仍显示 Changes），也不要向隐藏 Files 发送 mod command（只送达可见实例）。
+- Agents 使用 `session-agents` 官方克隆：优先展示 agent 自己上报的实时终端标题（如 Codex）或 OSC 7501 `report.msg`（如 Antigravity `agy`，在内存里按 `address + created_ms + app` 记住本会话最后一次非通用状态的标题以防 idle/blocked 闪回），主机放入 tooltip；保留状态、分组/优先级、pin、导航和子 agent。未上报标题时优先回退到手动标签名或程序名（不把自动标签数字如 `1` 当名称），不按 cwd/最近会话猜测名称，不新增会话历史读取或后台轮询。
+- Agents 列表和子 agent 字体使用 11px（用户要求缩小）；只调整克隆面板，不改终端和全局字体。
+
+## 先读哪里
+
+开始修改 Herdr 接口或 UI 前，读取应用配置目录中的：
+
+1. `AGENTS.md`，以及存在时的 `AGENTS.local.md`。
+2. `herdr.d.ts`：执行命令、远端调用、共享状态、overlay 等接口。
+3. `gpui-kit.d.ts`：原生 UI、输入状态、虚拟列表、EditorState。
+4. 涉及的官方模块源码，例如 `mods/files/main.js` 和 `mods/tabs/main.js`。
+
+默认配置目录是 `~/.config/herdr-app`；设置了 `HERDR_APP_HOME` 时以它为准。官方入口：<https://herdr.dev/guide/>。不要编辑应用生成的指南和类型文件；官方布局/模块会在启动或升级时被重写，**必须先克隆再扩展**。
+
+## 代码地图
+
+| 路径 | 职责 |
+| --- | --- |
+| `mods/code-search/main.js` | 原生搜索界面、输入防抖、任务生命周期、分批拉取、Files 跳转 |
+| `mods/code-search/model.js` | 目录选择、过滤器解析、分组、普通文本高亮等纯函数 |
+| `mods/code-search/mod.json` | overlay 尺寸、命令面板入口 |
+| `mods/code-search/worker.py` | Python 标准库辅助进程：运行/回收 rg、有界解析与队列、Unix socket 服务 |
+| `mods/code-search/rpc.py` | 一次性 socket 客户端，拉取或停止搜索 |
+| `mods/code-search-files/main.js` | 继承接收方 Files 副本，消费打开请求、读取文件、设置选区 |
+| `mods/code-search-files/selection.js` | UTF-8 字节列号转 EditorState 的 UTF-16 偏移 |
+| `mods/file-search/main.js` | 文件名快速打开 UI，继承安装时打包的 search-base.js |
+| `mods/file-search/mod.json` | ⌘P 文件搜索及原 picker 的命令面板入口 |
+| `mods/files-panel/` | ⌘⇧E 与命令面板的 Files 打开入口 |
+| `mods/session-agents/names.js` | agent 上报标题选择与安全回退 |
+| `scripts/agents_patch.py` | 对安装时克隆的 Agents 做可校验的局部补丁 |
+| `scripts/install.py` | 检查、备份、安装模块、克隆并接入布局、合并快捷键 |
+| `scripts/benchmark.py` | 在目标机器运行只读搜索，记录分批时间、传输量与 RSS |
+| `tests/` | Python worker 集成测试与 JS 纯函数测试 |
+| `artifacts/` | 本地截图和性能记录，已忽略，不作为分发必需文件 |
+
+`code-search-files/upstream.js` **由安装器在接收方生成**：克隆其已安装的官方 Files，将原入口保存为 `upstream.js`，再安装本项目的继承入口。源码目录没有这个文件是正常的；Files 模块要在安装目录检查。`herdr-app check` 可能生成 `jsconfig.json`、类型文件，不要把这些当作需要手工维护的业务代码。
+
+## 搜索架构与性能边界
+
+当前 Herdr `exec()` 返回完整缓冲输出，没有公开流式输出或取消句柄。因此实现是：
+
+1. 输入等待 350ms，或 Enter 立即触发；新查询废弃旧任务和旧结果。
+2. 通过 `exec('python3', ['-c', workerSource, ...], { on })` 在目标机器启动 worker；源码通过参数传递，不安装远端脚本。
+3. worker 启动 ripgrep，自己保管结果队列。长时间 exec 不输出搜索结果。
+4. UI 串行调用短时 RPC，间隔至少 180ms，每次最多 160 行；搜索完成即停止轮询。
+5. 停止请求 kill/wait 实际 rg 子进程；取消可能先于远端启动到达，保留短暂重试。失联 8 秒自动回收，Herdr exec 另有 40 秒兜底。
+
+保留以下边界，修改时同时更新测试和说明：
+
+| 项目 | 当前值/行为 |
+| --- | --- |
+| 总结果 | 最多 2,000 个匹配行或 2 MiB 序列化结果；不是每个匹配词一个结果 |
+| 扫描时限 | 25 秒，部分结果有明确状态提示 |
+| 单文件 | 搜索 ≤2 MiB；当前 Files 读取接口 ≤1 MiB，两者不同 |
+| rg | 2 线程、关闭 mmap、regex/DFA 各 1 MiB，不启用 PCRE2 |
+| 长行 | 超过 2,000 字节由 rg 输出省略提示，保留位置 |
+| socket | `/tmp/herdr-code-search-<uid>/<token>.sock`，父目录权限 0700，校验归属/权限 |
+
+- 空闲时无搜索 worker 或索引进程；不要将 Files 自身的 watch/poll 描述为搜索 worker 的行为。
+- 不将查询、结果和源码片段写入持久化状态。`shared()` 会持久化，因此共享键仅存必要的文件定位元数据。
+- 用户字符串通过 argv/JSON 传递，查询放在 rg `--` 之后；不要拼接 shell 命令。
+- glob 以分号或换行分隔，保留 `*.{cc,h}` 中的逗号。正向 glob 按 rg 语义覆盖 ignore/隐藏规则；`.git` 始终排除。
+- rg `--null` 的文件名分隔符是 NUL，行内容终止是 LF；支持带冒号、引号、换行和中文的路径，不能简单逐行切分全部输出。
+- `worker.py` 仍保留 `preview` 操作及测试，但当前搜索界面已不调用它。不要把旧的上下文预览功能当作现行 UI。
+- 文件名模式 `mode: files` 用 `rg --files --null` 只枚举路径，默认 ignore/隐藏规则生效；不应用内容搜索的 2 MiB 文件限制。远端最小堆只保留 top 200，必须扫描后面的路径以免漏掉更优候选，不建立常驻文件索引。匹配为 casefold 后的连续片段/顺序子序列，多个空格关键词全部匹配，不是编辑距离算法。查询最多 256 字符。
+- 文件名 RPC 是 `replace: true` 的有界排序快照（≤512 KiB），不是追加分页；UI 每次替换候选、以路径保持选择。点击使用路径身份，防止排序变化打开另一文件。超时保留候选并提示不完整。
+
+## Herdr / GPUI 实际踩坑
+
+- UI 是 `gpui-kit` / `gpui-base` 的原生 GPUI，**没有 DOM、CSS、浏览器或 Node API**。运行时不使用 `setTimeout`，使用 `cx.timer` / `cx.sleep`。
+- 读取本实例属性优先用 `herdr.props()`；本版本 `init` 的 props 参数实际可能为 undefined。
+- 不跨回调保存 `cx`，使用每个事件、timer、spawn 提供的 context。
+- `InputState` / `EditorState` 在 init 或有效回调中创建，不在 render 中分配。检查模式用 `checking()` 避免执行远端任务。
+- 虚拟列表的行 renderer 在布局阶段调用，**不能注册 `on_click` 等事件**。在列表上注册 `on_item_click((key, cx) => ...)`；key 是字符串，不是带 `.key` 的事件对象。
+- 虚拟列表需要明确高度；只有一串 `flex_1()` / `size_full()` 可能画出空列表。用根节点尺寸计算可用高度，并按 `settings().zoom` 换算。
+- 结果分组只在数据或折叠状态变化时更新，不要在每帧重做扫描；列表事件要防止旧查询的点击落到新结果上。
+- 文件读取、搜索回包均需校验请求代次/实例任务身份，防止旧结果覆盖新结果。
+- `herdr-app check` 仅验证初始和 eager 元素，不执行所有异步状态或虚拟行渲染；检查通过不代表 UI 可用。
+- macOS 的系统临时目录过长，曾导致 `AF_UNIX path too long`，因此 socket 使用短的 `/tmp` 路径。
+- 已验证的远端 rg 是 **0.10.0**，不支持 `--max-columns-preview`。新增 rg 参数前检查兼容性，不要假设所有机器都是最新版。
+
+## Files 联动契约
+
+当前官方 Files 没有公开的指定文件打开命令，所以通过克隆扩展，不修改原版。
+
+- 增强布局保留节点 ID：`files`、`panel-body`、`panel`；只有 `files.content.mod` 改为 `code-search-files`。
+- 搜索发布 `code-search.open-file`：请求 id、space、on、绝对路径、line、column。Files 消费后清空。
+- `code-search.files-context` 固定 cwd/on/space/tab。聚焦 EditorState 会暂时改变原 Files 的 location 推断，若不固定就可能退回目录树；只在原 space/tab 生效，用户返回目录树时清除。
+- 安装器对克隆的 `upstream.js` 做窄范围补丁以支持这个上下文。升级 Herdr 后检查锚点和行为，不能盲目假设官方源码永远不变。
+- Files 用 `readTextFile(path, { on })` 读取，保持只读、语法高亮和原文件树/Git 装饰。rg 列号是 UTF-8 字节偏移，设置选区前必须转 UTF-16。
+- 搜索跳转展开 Files、选中 Files stack、将面板宽度设为 780px，并关闭搜索弹窗。更改布局或导航时检查原机器、原 tab 和文件路径是否仍正确。
+
+## 安装、分发与环境
+
+插件安装在运行 Herdr App 的本机；远端只要求 Unix、Python 3 和 rg，无额外 pip 包或插件安装。Node 仅用于本项目 JS 测试，不是插件运行依赖。当前不支持 Windows 远端。
+
+```sh
+python3 scripts/install.py
+```
+
+安装需要 `herdr-app` 在 PATH 且 App 正在运行，会修改正在使用的配置并切换增强布局，不是纯构建命令：
+
+- 安装 `code-search` 和 `code-search-files`；先检查所有权标记，拒绝覆盖同名第三方模块。
+- 同时安装 `file-search`：在临时目录打包 `search-base.js`（来自 code-search/main.js）、model.js、worker.py、rpc.py，check 通过后复制。修改公共逻辑须重新安装同步所有模块，不要运行时跨 mod 导入源码。源码目录缺少打包文件是预期行为，验证完整 bundle 或安装后的模块。
+- 克隆当前布局为 `<原布局>-code-search`（冲突则加序号），原版可通过布局切换恢复。已接入的当前布局不重复克隆。
+- 快捷键只填未占用项，不覆盖冲突；配置和旧模块备份到 `code-search-backups/<timestamp>/`。
+- 唯一已有绑定迁移是本次用户指定的官方 `cmd-p: mod.open:picker` → `mod.open:file-search`。更具体的 section 或其他自定义绑定冲突仍跳过。
+- 当前 Files 已被他人自定义或布局缺少标准节点时拒绝自动接入，不要为了安装成功直接覆盖。
+- `upstream.js` 是首次克隆版本的快照，不会自动跟随 Herdr 升级；安装失败也不是事务回滚，排障时核对已写入的步骤。
+- 安装器克隆官方 Agents 为 `session-agents`，保留 upstream.js 并用 agents_patch.py 生成入口；只替换增强布局中的官方 agents 引用，遇到定制模块保留。锚点不匹配时停止，不直接修改官方模块。
+
+先改项目源码，再用安装脚本同步；不要只修安装目录而遗漏可分发源码。文档变更无需重装 App。给其他人分发整个项目并让其运行安装器，不要打包本机机器名、用户配置、备份或搜索结果。
+
+## 验证与交付
+
+按改动范围执行，纯文档修改不需要运行搜索或安装：
+
+```sh
+npm test
+herdr-app check ./mods/code-search
+# Files 依赖安装器生成的 upstream.js；以下路径按 HERDR_APP_HOME 调整：
+herdr-app check ~/.config/herdr-app/mods/code-search-files
+herdr-app status
+herdr-app shot /tmp/herdr-code-search.png
+```
+
+涉及 UI/Files 时必须看真实截图和异步结果，检查：分组折叠、滚动、窗口尺寸/缩放、筛选展开、空结果/错误状态，以及实际打开远端文件并定位行列；焦点切回终端后不应丢失文件，返回目录树应解除定位上下文。临时验证模块和窗口使用独立名称，结束后收起并移出安装目录，不干扰用户终端。
+
+涉及 worker 时验证：无结果、非法正则、ignore/glob、中文和特殊文件名、结果/文件大小边界、取消确实回收子进程、UI 失联清理，以及旧版 rg 兼容性。文件名模式另测排序、多关键词/缩写、空查询、NUL 分块和最佳候选在扫描末尾；数量随新增测试变化，不将历史数量当成完成标准。
+
+只读性能复现：
+
+```sh
+python3 scripts/benchmark.py <Herdr机器名> <绝对目录> include
+```
+
+会话历史验证环境为 Herdr App 0.1.18、core 0.1.22、Linux rg 0.10.0。一次远端大仓搜索实测首批约 0.23 秒，2,000 行分批完成约 2.94 秒，UI 约 3.5 秒；辅助进程 RSS 约 13 MiB，另一次扫描 rg 约 12 MiB。它们是当时的采样记录，不是性能保证、精确内存上界或 Herdr 总内存。新环境先发现机器与目录，不硬编码历史主机。
+
+交付说明应给出具体交互变化、安装/布局状态和实际验证结果；区分自动测试、截图验证与未验证行为。功能改变时同步 README 和本文件，避免后续开发回退到初版设计。

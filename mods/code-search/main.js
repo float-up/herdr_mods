@@ -1,0 +1,291 @@
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, v_virtual_list, Scrollbar, VirtualListScrollHandle } from "gpui-base";
+import { exec, appHome, readTextFile, spaces, panes, focused, theme, settings, checking, closeOverlay, run, nextCommand, props as modProps, setShared, layout } from "herdr";
+import { filters, token, location, label, groupResults, literalParts } from "./model.js";
+
+export default class CodeSearch extends View {
+  init(props, cx) {
+    props = modProps() ?? props ?? {};
+    this.props = props;
+    this.target = props.target ?? location(spaces(), panes(), focused());
+    this.rows = [];
+    this.collapsed = new Set();
+    this.grouped = groupResults([]);
+    this.filtersOpen = false;
+    this.selected = -1;
+    this.revision = 0;
+    this.message = "输入关键字搜索当前目录；结果只在本次窗口中保留";
+    this.flags = { case: false, word: false, regex: false, hidden: false, ignored: false };
+    this.handle = cx.focus_handle();
+    this.scroll = VirtualListScrollHandle.new();
+    this.query = InputState.new({ value: props.query ?? "", placeholder: this.fileMode ? "输入文件名、路径或缩写，例如 src config" : "搜索代码（Enter 立即搜索）" });
+    this.root = InputState.new({ value: this.target.root, placeholder: "搜索目录（远端绝对路径）" });
+    this.include = InputState.new({ placeholder: "包含文件，例如 *.{cc,h}; src/**" });
+    this.exclude = InputState.new({ placeholder: "排除文件，例如 build/**; vendor/**" });
+    for (const input of [this.query, this.root, this.include, this.exclude]) {
+      input.on("change", (_e, cx) => this.schedule(cx));
+      input.on("submit", (_e, cx) => {
+        if (this.fileMode && this.selected >= 0) this.openFile(this.selected, cx);
+        else this.schedule(cx, 0);
+      });
+    }
+    if (checking()) return;
+    cx.spawn(async cx => {
+      try {
+        const folder = this.fileMode ? 'file-search' : 'code-search';
+        this.worker = await readTextFile(`${appHome()}/mods/${folder}/worker.py`);
+        this.rpc = await readTextFile(`${appHome()}/mods/${folder}/rpc.py`);
+        if (!this.worker || !this.rpc) throw new Error("搜索模块文件不完整，请重新安装");
+        this.ready = true;
+        if (this.query.value().trim()) this.schedule(cx);
+      } catch (error) { this.message = String(error); }
+      cx.notify();
+    });
+    cx.spawn(async cx => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "focus") this.query.focus();
+      }
+    });
+    this.query.focus();
+    cx.timer.after(100, () => this.query.focus());
+  }
+
+  async call(job, command) {
+    const result = await exec("python3", ["-c", this.rpc, job.id, command], { on: job.on, timeout: 3500 });
+    if (result.code !== 0) throw new Error(result.stderr || result.stdout || "无法连接搜索进程");
+    return JSON.parse(result.stdout);
+  }
+
+  stop(cx) {
+    this.revision++;
+    this.timer?.cancel();
+    const job = this.job;
+    this.job = null;
+    this.busy = false;
+    if (job) cx.spawn(async cx => {
+      try {
+        // Cancellation can overtake process startup on the SSH transport.
+        for (let attempt = 0; attempt < 10 && !job.exited; attempt++) {
+          if (!(await this.call(job, "stop")).pending) break;
+          await cx.sleep(100);
+        }
+      } catch { /* Worker lease bounds failed cleanup. */ }
+    });
+  }
+
+  schedule(cx, delay = 350) {
+    this.stop(cx);
+    const revision = this.revision;
+    this.rows = []; this.selected = -1;
+    this.collapsed.clear(); this.grouped = groupResults([]);
+    const hasQuery = Boolean(this.query.value().trim());
+    this.message = hasQuery ? "等待搜索…" : "输入关键字搜索当前目录";
+    if (!hasQuery) { cx.notify(); return; }
+    this.timer = cx.timer.after(delay, cx => {
+      if (revision === this.revision) this.search(cx, revision);
+    });
+    cx.notify();
+  }
+
+  search(cx, revision) {
+    if (!this.ready || !this.query.value().trim()) return;
+    const root = this.root.value().trim();
+    if (!root.startsWith("/")) { this.message = "请输入目标机器上的绝对目录路径"; cx.notify(); return; }
+    const job = { id: token(), on: this.target.on, revision, root, started: Date.now() };
+    const options = { ...this.flags, root, query: this.query.value(), mode: this.fileMode ? 'files' : 'content',
+      include: filters(this.include.value()), exclude: filters(this.exclude.value()) };
+    this.resultQuery = options.query; this.resultFlags = { ...this.flags };
+    this.job = job; this.resultRoot = root; this.busy = true; this.message = "正在搜索…";
+    // Keep the long-lived exec separate: the app transport buffers its stdout.
+    // This process writes no search output; short RPCs fetch bounded batches.
+    cx.spawn(async cx => {
+      try {
+        const result = await exec("python3", ["-c", this.worker, "run", job.id, JSON.stringify(options)],
+          { on: job.on, timeout: 40000 });
+        if (result.code !== 0) job.failure = result.stderr || result.stdout || "搜索进程异常退出";
+      } catch (error) { job.failure = String(error); }
+      job.exited = true;
+    });
+    cx.spawn(async cx => {
+      try {
+        while (this.job === job) {
+          await cx.sleep(180);
+          if (this.job !== job) return;
+          if (job.failure) throw new Error(job.failure);
+          const batch = await this.call(job, "poll");
+          if (this.job !== job) return;
+          if (batch.pending) {
+            if (job.exited || Date.now() - job.started > 10000) throw new Error("搜索进程未就绪或连接已中断；请重试");
+            continue;
+          }
+          const count = this.rows.length;
+          if (this.fileMode) this.acceptFiles(batch);
+          else {
+            this.rows.push(...batch.rows);
+            if (batch.rows.length) this.regroup();
+            this.message = batch.done ? label(batch) : `${this.rows.length} 个匹配行 · 正在搜索…`;
+          }
+          if (batch.done) { this.busy = false; this.job = null; }
+          if (this.fileMode || batch.done || count !== this.rows.length) cx.notify();
+        }
+      } catch (error) {
+        if (this.job === job) {
+          this.stop(cx);
+          this.message = String(error);
+          cx.notify();
+        }
+      }
+    });
+    cx.notify();
+  }
+
+  regroup() {
+    this.grouped = groupResults(this.rows, this.collapsed);
+  }
+
+  select(index, cx) {
+    if (!this.rows[index]) return;
+    this.selected = index;
+    this.collapsed.delete(this.rows[index].path);
+    this.regroup();
+    this.scroll.scroll_to_item(this.grouped.items.findIndex(item => item.index === index));
+    cx.notify();
+  }
+
+  openFile(index, cx) {
+    const row = this.rows[index];
+    if (!row || !this.target.space) return;
+    const find = node => node?.id === 'files' ? node : node?.children?.map(find).find(Boolean);
+    if (find(layout())?.content?.mod !== 'code-search-files') {
+      this.message = '请切换到安装器创建的搜索增强布局，以使用 Files 联动';
+      cx.notify(); return;
+    }
+    // Freeze origin: a later focus change must not reinterpret a remote path.
+    run('space.select', { id: this.target.space });
+    if (this.target.tab) run('tab.select', { id: this.target.tab });
+    setShared('code-search.files-context', { cwd: this.resultRoot, on: this.target.on,
+      space: this.target.space, tab: this.target.tab });
+    setShared('code-search.open-file', { id: token(), space: this.target.space,
+      on: this.target.on, path: `${this.resultRoot}/${row.path.replace(/^\.\//, '')}`,
+      line: row.line, column: row.column });
+    run('layout.select', { stack: 'panel-body', child: 'files' });
+    run('layout.show', { id: 'panel' });
+    run('layout.resize', { id: 'panel', px: 780 });
+    if (this.props.overlay) closeOverlay(this.props.overlay);
+  }
+
+  async close() {
+    this.timer?.cancel();
+    const job = this.job; this.job = null;
+    for (const input of [this.query, this.root, this.include, this.exclude]) input.release();
+    if (job && this.rpc) { try { await this.call(job, "stop"); } catch {} }
+  }
+
+  button(id, text, active, fn) {
+    const t = theme();
+    return div().id(id).px(10).h(28).flex_none().flex().items_center().rounded(5)
+      .bg(active ? t.selected : t.surface).text_color(active ? t.accent : t.muted)
+      .cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => fn(cx)).child(text);
+  }
+
+  field(input, strong = false) {
+    const t = theme();
+    return h_flex().h(strong ? 40 : 32).min_w(0).w_full().px(12).gap(10).items_center().rounded(7).border_1()
+      .border_color(strong ? t.accent : t.border).bg(t.background)
+      .when(strong, el => el.child(svg('mods/workspace-chrome/search.svg').size(16).text_color(t.accent)))
+      .child(Input.new(input).flex_1().h_full().text_size(strong ? 14 : 12).text_color(t.foreground));
+  }
+
+  resultRow(item, t, font) {
+    if (item.kind === 'file') {
+      const path = item.path.replace(/^\.\//, ''), parts = path.split('/'), name = parts.pop();
+      const ext = name.split('.').pop().toUpperCase().slice(0, 3);
+      return h_flex().h(38).px(14).gap(10).items_center().bg(t.raised)
+        .border_t(1).border_b(1).border_color(t.border).cursor_pointer()
+        .child(div().w(10).text_color(t.dim).child(this.collapsed.has(item.path) ? '▸' : '▾'))
+        .child(div().w(30).text_size(10).font_semibold().text_color(t.accent).child(ext.length <= 3 ? ext : 'FILE'))
+        .child(div().font_semibold().text_size(13).flex_none().child(name))
+        .child(div().min_w(0).flex_1().truncate().text_size(11).text_color(t.dim).child(parts.join('/')))
+        .child(div().rounded(8).px(7).py(2).bg(t.surface).text_color(t.muted).text_size(10).child(String(item.count)));
+    }
+    const row = this.rows[item.index], active = this.selected === item.index;
+    const parts = literalParts(row.text, this.resultQuery, this.resultFlags?.case, this.resultFlags?.regex);
+    return h_flex().h(28).px(14).gap(12).items_center().cursor_pointer()
+      .bg(active ? t.selected : t.background).hover(s => s.bg(t.hover))
+      .child(div().w(48).flex_none().text_right().font_family(font).text_size(11).text_color(active ? t.accent : t.dim).child(String(row.line)))
+      .child(div().w(1).h(14).flex_none().bg(t.border))
+      .child(h_flex().flex_1().min_w(0).overflow_hidden().font_family(font).text_size(12)
+        .children(parts.map(part => div().flex_none().when(part.hit, el => el.bg(t.selected).text_color(t.accent).font_semibold())
+          .when(!part.hit, el => el.text_color(t.muted)).child(part.text))))
+      .when(active, el => el.child(div().text_color(t.accent).text_size(10).child('Enter ↗')));
+  }
+
+  render(cx) {
+    const t = theme(), font = settings().font_family ?? 'JetBrains Mono';
+    const listHeight = Math.max(150, (this.height ?? 800) - (this.filtersOpen ? 266 : 172));
+    const { items, heights, files } = this.grouped;
+    return v_flex().id('code-search').size_full().min_h(0).overflow_hidden().bg(t.background)
+      .text_color(t.foreground).text_size(12).track_focus(this.handle)
+      .on_size_change((size, cx) => {
+        const height = Math.round(size.height / (settings().zoom ?? 1));
+        if (height !== this.height) { this.height = height; cx.notify(); }
+      })
+      .on_key_down((event, cx) => {
+        if ((event.key === 'down' || event.key === 'up') && this.rows.length) {
+          this.select(Math.max(0, Math.min(this.rows.length - 1, this.selected + (event.key === 'down' ? 1 : -1))), cx);
+          cx.stop_propagation();
+        } else if (event.key === 'enter' && this.selected >= 0) {
+          this.openFile(this.selected, cx); cx.stop_propagation();
+        }
+      })
+      .child(h_flex().h(44).flex_none().px(18).gap(10).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+        .child(svg('mods/workspace-chrome/search.svg').size(16).text_color(t.accent))
+        .child(div().font_semibold().text_size(14).child('搜索代码'))
+        .child(div().px(7).py(2).rounded(4).bg(t.selected).text_color(t.accent).text_size(10).child(this.target.on ? 'SSH' : 'LOCAL'))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(this.root.value()))
+        .when(Boolean(this.props.overlay), el => el.child(this.button('search-close', 'Esc  关闭', false, () => closeOverlay(this.props.overlay)))))
+      .child(h_flex().h(62).flex_none().px(18).gap(8).items_center()
+        .child(div().flex_1().min_w(0).child(this.field(this.query, true)))
+        .children([['case', 'Aa'], ['word', '全词'], ['regex', '.*']].map(([key, text]) =>
+          this.button(`search-${key}`, text, this.flags[key], cx => { this.flags[key] = !this.flags[key]; this.schedule(cx); })))
+        .child(this.button('search-filters', this.filtersOpen ? '筛选 ▴' : '筛选 ▾', this.filtersOpen, cx => {
+          this.filtersOpen = !this.filtersOpen; cx.notify();
+        }))
+        .child(this.button('search-run', this.busy ? '停止' : '搜索', true, cx => {
+          if (this.busy) { this.stop(cx); this.message = `${this.rows.length} 个匹配行 · 已停止`; cx.notify(); }
+          else this.schedule(cx, 0);
+        })))
+      .when(this.filtersOpen, el => el.child(v_flex().h(94).flex_none().px(18).gap(6)
+        .child(h_flex().h(32).gap(10).items_center().child(div().w(55).text_color(t.dim).child('搜索目录'))
+          .child(div().flex_1().min_w(0).child(this.field(this.root))))
+        .child(h_flex().h(32).gap(8).child(div().flex_1().min_w(0).child(this.field(this.include)))
+          .child(div().flex_1().min_w(0).child(this.field(this.exclude))))
+        .child(h_flex().h(24).gap(6).children([['hidden', '隐藏文件'], ['ignored', '忽略 .gitignore']].map(([key, text]) =>
+          this.button(`search-${key}`, text, this.flags[key], cx => { this.flags[key] = !this.flags[key]; this.schedule(cx); }))))))
+      .child(h_flex().h(32).flex_none().px(18).gap(10).items_center().border_b(1).border_color(t.border)
+        .child(div().text_color(t.accent).font_semibold().child(`${files} 个文件`))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(this.message))
+        .child(this.button('search-fold', '折叠全部', false, cx => { this.collapsed = new Set(this.rows.map(r => r.path)); this.regroup(); cx.notify(); }))
+        .child(this.button('search-expand', '展开全部', false, cx => { this.collapsed.clear(); this.regroup(); cx.notify(); })))
+      .child(div().relative().w_full().h(listHeight).flex_none().overflow_hidden()
+        .when(items.length > 0, el => el.child(v_virtual_list('search-results', items.length, heights,
+          i => `${this.revision}:${i}`, range => items.slice(range.start, range.end).map(item => this.resultRow(item, t, font)))
+          .track_scroll(this.scroll).w_full().h(listHeight).on_item_click((key, cx) => {
+            const [revision, index] = key.split(':').map(Number);
+            if (revision !== this.revision) return;
+            const item = items[index];
+            if (item?.kind === 'file') {
+              if (this.collapsed.has(item.path)) this.collapsed.delete(item.path); else this.collapsed.add(item.path);
+              this.regroup(); cx.notify();
+            } else if (item) this.openFile(item.index, cx);
+          })).child(Scrollbar.vertical('search-results').viewport_from_layout().absolute().inset_0()))
+        .when(items.length === 0, el => el.child(v_flex().size_full().items_center().justify_center().gap(12)
+          .child(svg('mods/workspace-chrome/search.svg').size(30).text_color(t.dim))
+          .child(div().text_size(15).text_color(t.muted).child(this.busy ? '正在搜索远端代码…' : this.query.value() ? '没有匹配结果' : '搜索整个工作目录'))
+          .child(div().text_color(t.dim).child('按文件分组 · 点击匹配行，在 Files 中打开')))))
+      .child(h_flex().h(34).flex_none().px(18).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
+        .child(div().flex_1().child('↑ ↓ 选择  ·  Enter 打开 Files  ·  点击文件标题折叠'))
+        .child(div().child('最多 2,000 行  /  2 MiB 文件')));
+  }
+}

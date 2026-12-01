@@ -1,0 +1,191 @@
+"""Install only our mod and unused shortcuts; back up any existing keys."""
+import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from agents_patch import patch_agents
+
+source = Path(__file__).resolve().parents[1] / "mods" / "code-search"
+home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
+destination = home / "mods/code-search"
+subprocess.run(["herdr-app", "check", str(source)], check=True)
+stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+backup = home / "code-search-backups" / stamp
+backup.mkdir(parents=True)
+if destination.exists():
+    if not (destination / ".herdr-code-search-owned").exists():
+        raise SystemExit("Mod name is already taken; refusing to overwrite")
+    shutil.copytree(destination, backup / "code-search")
+destination.mkdir(parents=True, exist_ok=True)
+for file in source.iterdir():
+    if file.is_file():
+        shutil.copy2(file, destination / file.name)
+(destination / ".herdr-code-search-owned").write_text("herdr-code-search\n")
+
+# Bundle shared code at install time: mods never read another mod's JS at runtime.
+file_destination = home / 'mods/file-search'
+if file_destination.exists():
+    if not (file_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('file-search name already taken; refusing to overwrite')
+    shutil.copytree(file_destination, backup / 'file-search')
+with tempfile.TemporaryDirectory(prefix='herdr-file-search-') as temporary_bundle:
+    bundle = Path(temporary_bundle)
+    for name in ('main.js', 'mod.json'):
+        shutil.copy2(source.parent / 'file-search' / name, bundle / name)
+    for name in ('model.js', 'worker.py', 'rpc.py'):
+        shutil.copy2(source / name, bundle / name)
+    shutil.copy2(source / 'main.js', bundle / 'search-base.js')
+    subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
+    file_destination.mkdir(parents=True, exist_ok=True)
+    for file in bundle.iterdir():
+        if file.is_file():
+            shutil.copy2(file, file_destination / file.name)
+(file_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(file_destination)], check=True)
+
+panel_source = source.parent / 'files-panel'
+panel_destination = home / 'mods/files-panel'
+subprocess.run(['herdr-app', 'check', str(panel_source)], check=True)
+if panel_destination.exists():
+    if not (panel_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('files-panel name already taken; refusing to overwrite')
+    shutil.copytree(panel_destination, backup / 'files-panel')
+panel_destination.mkdir(parents=True, exist_ok=True)
+for name in ('main.js', 'mod.json'):
+    shutil.copy2(panel_source / name, panel_destination / name)
+(panel_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(panel_destination)], check=True)
+
+# Official mods/layouts are replaced by Herdr updates. Clone before extending.
+agents_mod = home / 'mods/session-agents'
+if not agents_mod.exists():
+    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'agents', 'as': 'session-agents'})], check=True)
+    shutil.copy2(agents_mod / 'main.js', agents_mod / 'upstream.js')
+    (agents_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+elif not (agents_mod / '.herdr-code-search-owned').exists():
+    raise SystemExit('session-agents name already taken; refusing to overwrite')
+else:
+    shutil.copytree(agents_mod, backup / 'session-agents')
+patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
+shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
+(agents_mod / 'main.js').write_text(patched_agents)
+subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
+
+files_mod = home / 'mods/code-search-files'
+files_source = source.parent / 'code-search-files'
+if not files_mod.exists():
+    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'files', 'as': 'code-search-files'})], check=True)
+    shutil.copy2(files_mod / 'main.js', files_mod / 'upstream.js')
+    (files_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+elif not (files_mod / '.herdr-code-search-owned').exists():
+    raise SystemExit('code-search-files name already taken; refusing to overwrite')
+else:
+    shutil.copytree(files_mod, backup / 'code-search-files')
+for file in files_source.iterdir():
+    if file.is_file():
+        shutil.copy2(file, files_mod / file.name)
+# Pin an opened search file to its origin while this tab is shown. Native
+# editor focus otherwise makes upstream location() briefly lose the terminal.
+upstream = files_mod / 'upstream.js'
+upstream_text = upstream.read_text()
+anchor = 'function location() {\n'
+addition = '''function location() {
+  const search = shared("code-search.files-context"), active = focused();
+  if (search && active?.space === search.space && active?.tab === search.tab) return search;
+'''
+if 'code-search.files-context' not in upstream_text:
+    if anchor not in upstream_text:
+        raise SystemExit('Installed Files version has an incompatible location helper')
+    upstream_text = upstream_text.replace('import { spaces,', 'import { shared, spaces,', 1)
+    upstream_text = upstream_text.replace(anchor, addition, 1)
+if 'code-search.files-context", null' not in upstream_text:
+    upstream_text = upstream_text.replace('import { shared, spaces,', 'import { shared, setShared, spaces,', 1)
+    upstream_text = upstream_text.replace('this.show(null); cx.notify();', 'setShared("code-search.files-context", null); this.show(null); cx.notify();')
+upstream.write_text(upstream_text)
+subprocess.run(['herdr-app', 'check', str(files_mod)], check=True)
+
+status = json.loads(subprocess.check_output(['herdr-app', 'status'], text=True))
+layout_name = status['layout']
+layout_path = home / 'layouts' / (layout_name + '.json')
+tree = json.loads(layout_path.read_text())
+
+def find(node, name):
+    if node.get('id') == name:
+        return node
+    for child in node.get('children', []):
+        result = find(child, name)
+        if result is not None:
+            return result
+
+files_node = find(tree, 'files')
+if not files_node or not find(tree, 'panel-body') or not find(tree, 'panel'):
+    raise SystemExit('Current layout has no standard Files panel; cannot integrate automatically')
+if files_node.get('content', {}).get('mod') != 'code-search-files':
+    if files_node.get('content', {}).get('mod') != 'files':
+        raise SystemExit('Current Files panel is customized; refusing to replace it')
+    candidate = layout_name + '-code-search'
+    number = 2
+    while (home / 'layouts' / (candidate + '.json')).exists():
+        candidate = layout_name + '-code-search-' + str(number)
+        number += 1
+    subprocess.run(['herdr-app', 'do', 'layout.clone', json.dumps({'name': layout_name, 'as': candidate})], check=True)
+    layout_path = home / 'layouts' / (candidate + '.json')
+    tree = json.loads(layout_path.read_text())
+    find(tree, 'files')['content']['mod'] = 'code-search-files'
+    preview = home / 'layouts' / (candidate + '.svg')
+    preview.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" rx="12" fill="#16191f"/><rect x="12" y="12" width="125" height="376" rx="8" fill="#252a34"/><rect x="149" y="12" width="285" height="376" rx="8" fill="#20242c"/><rect x="446" y="12" width="182" height="376" rx="8" fill="#252a34"/><text x="165" y="48" fill="#b9c9ee" font-family="sans-serif" font-size="18">Code Search + Files</text></svg>')
+    tree['preview'] = 'layouts/' + candidate + '.svg'
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+agents_node = find(tree, 'agents')
+if agents_node and agents_node.get('content', {}).get('mod') == 'agents':
+    agents_node['content']['mod'] = 'session-agents'
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+keys_file = home / "keys.json"
+keys = json.loads(keys_file.read_text()) if keys_file.exists() else {}
+bindings = keys.setdefault("global", {})
+action = "mod.open:code-search"
+for key in ("cmd-shift-f", "ctrl-shift-f"):
+    # No replacement of an existing binding in any applicable section.
+    conflicts = [section for section, values in keys.items()
+                 if key in values and values[key] != action]
+    if conflicts:
+        print("Shortcut skipped:", key, "already bound in", conflicts)
+    else:
+        bindings[key] = action
+# Cmd-P is explicitly requested for Quick Open; migrate the shipped picker only.
+# Preserve unrelated custom bindings, including more-specific sections.
+file_action = 'mod.open:file-search'
+conflicts = [section for section, values in keys.items() if 'cmd-p' in values
+             and values['cmd-p'] != file_action
+             and not (section == 'global' and values['cmd-p'] == 'mod.open:picker')]
+if conflicts:
+    print('Shortcut skipped: cmd-p already customized in', conflicts)
+else:
+    bindings['cmd-p'] = file_action
+picker_action = 'mod.open:picker'
+conflicts = [section for section, values in keys.items()
+             if 'cmd-alt-p' in values and values['cmd-alt-p'] != picker_action]
+if conflicts:
+    print('Shortcut skipped: cmd-alt-p already customized in', conflicts)
+else:
+    bindings['cmd-alt-p'] = picker_action
+panel_action = 'mod.open:files-panel'
+conflicts = [section for section, values in keys.items()
+             if 'cmd-shift-e' in values and values['cmd-shift-e'] != panel_action]
+if conflicts:
+    print('Shortcut skipped: cmd-shift-e already customized in', conflicts)
+else:
+    bindings['cmd-shift-e'] = panel_action
+if keys_file.exists():
+    shutil.copy2(keys_file, backup / "keys.json")
+temporary = home / "keys.code-search.tmp"
+temporary.write_text(json.dumps(keys, indent=2, ensure_ascii=False) + "\n")
+temporary.replace(keys_file)
+subprocess.run(["herdr-app", "check", str(destination)], check=True)
+print("Installed:", destination)
+print("Backup:", backup)
