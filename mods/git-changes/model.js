@@ -170,7 +170,21 @@ export function parseNumstatZ(stdout) {
 export function buildChangeEntries(parsedStatus, stagedStats = {}, unstagedStats = {}) {
   const staged = [];
   const unstaged = [];
+  const untracked = [];
   for (const entry of parsedStatus.entries) {
+    if (entry.untracked) {
+      untracked.push({
+        id: `untracked:${entry.path}`,
+        section: 'untracked',
+        path: entry.path,
+        status: '?',
+        untracked: true,
+        add: 0,
+        del: 0,
+        binary: false,
+      });
+      continue;
+    }
     if (entry.staged) {
       const stat = stagedStats[entry.path] ?? { add: 0, del: 0, binary: false };
       staged.push({
@@ -183,15 +197,13 @@ export function buildChangeEntries(parsedStatus, stagedStats = {}, unstagedStats
       });
     }
     if (entry.unstaged) {
-      const stat = entry.untracked
-        ? { add: 0, del: 0, binary: false }
-        : (unstagedStats[entry.path] ?? { add: 0, del: 0, binary: false });
+      const stat = unstagedStats[entry.path] ?? { add: 0, del: 0, binary: false };
       unstaged.push({
         id: `unstaged:${entry.path}`,
         section: 'unstaged',
         path: entry.path,
         status: entry.unstaged,
-        untracked: Boolean(entry.untracked),
+        untracked: false,
         ...stat,
       });
     }
@@ -199,9 +211,10 @@ export function buildChangeEntries(parsedStatus, stagedStats = {}, unstagedStats
   const sortByPath = (a, b) => a.path.localeCompare(b.path);
   staged.sort(sortByPath);
   unstaged.sort(sortByPath);
-  const totalAdd = [...staged, ...unstaged].reduce((sum, f) => sum + f.add, 0);
-  const totalDel = [...staged, ...unstaged].reduce((sum, f) => sum + f.del, 0);
-  return { staged, unstaged, totalAdd, totalDel, limited: Boolean(parsedStatus.limited) };
+  untracked.sort(sortByPath);
+  const totalAdd = [...staged, ...unstaged, ...untracked].reduce((sum, f) => sum + f.add, 0);
+  const totalDel = [...staged, ...unstaged, ...untracked].reduce((sum, f) => sum + f.del, 0);
+  return { staged, unstaged, untracked, totalAdd, totalDel, limited: Boolean(parsedStatus.limited) };
 }
 
 export function buildBranchEntries(parsedNameStatus, branchStats = {}, parsedStatus = { entries: [] }) {
@@ -256,7 +269,7 @@ export function buildBranchEntries(parsedNameStatus, branchStats = {}, parsedSta
       hasLocal: true,
       hasStaged: false,
       hasUnstaged: true,
-      localTag: '未跟踪',
+      localTag: 'Untracked',
       add: 0,
       del: 0,
       binary: false,
@@ -265,12 +278,35 @@ export function buildBranchEntries(parsedNameStatus, branchStats = {}, parsedSta
   files.sort((a, b) => a.path.localeCompare(b.path));
   const totalAdd = files.reduce((sum, f) => sum + f.add, 0);
   const totalDel = files.reduce((sum, f) => sum + f.del, 0);
-  const withLocalCount = files.filter(f => f.hasLocal).length;
-  const committedOnlyCount = files.length - withLocalCount;
-  return { files, totalAdd, totalDel, withLocalCount, committedOnlyCount, limited };
+  const untrackedCount = files.filter(f => f.untracked).length;
+  const localTrackedCount = files.filter(f => !f.untracked && f.hasLocal).length;
+  const committedOnlyCount = files.filter(f => !f.untracked && !f.hasLocal).length;
+  const withLocalCount = localTrackedCount + untrackedCount;
+  return { files, totalAdd, totalDel, untrackedCount, localTrackedCount, withLocalCount, committedOnlyCount, limited };
 }
 
 export function filterAndGroup(entries, filter = 'all') {
+  const items = [];
+  const files = [];
+  const addSection = (id, title, list) => {
+    if (!list?.length) return;
+    items.push({ kind: 'section', id, title, count: list.length });
+    for (const file of list) {
+      const index = files.length;
+      files.push(file);
+      items.push({ kind: 'file', file, index });
+    }
+  };
+  if (filter === 'all' || filter === 'staged') addSection('staged', '已暂存 · git add', entries.staged);
+  if (filter === 'all' || filter === 'unstaged') addSection('unstaged', '未暂存 · 已跟踪', entries.unstaged);
+  if (filter === 'all' || filter === 'untracked') addSection('untracked', '未跟踪 · Untracked', entries.untracked);
+  return { items, files, heights: items.map(item => (item.kind === 'section' ? 32 : 46)) };
+}
+
+export function filterAndGroupBranch(branchEntries, subFilter = 'all', baseRef = '') {
+  const source = branchEntries?.files ?? [];
+  const tracked = source.filter(f => !f.untracked);
+  const untracked = source.filter(f => f.untracked);
   const items = [];
   const files = [];
   const addSection = (id, title, list) => {
@@ -282,26 +318,16 @@ export function filterAndGroup(entries, filter = 'all') {
       items.push({ kind: 'file', file, index });
     }
   };
-  if (filter === 'all' || filter === 'staged') addSection('staged', '已暂存 · git add', entries.staged);
-  if (filter === 'all' || filter === 'unstaged') addSection('unstaged', '未暂存 · 工作区', entries.unstaged);
-  return { items, files, heights: items.map(item => (item.kind === 'section' ? 32 : 46)) };
-}
-
-export function filterAndGroupBranch(branchEntries, subFilter = 'all', baseRef = '') {
-  const source = branchEntries?.files ?? [];
-  const filtered = subFilter === 'local' ? source.filter(f => f.hasLocal)
-    : subFilter === 'committed' ? source.filter(f => !f.hasLocal)
-    : source;
-  const items = [];
-  const files = [];
-  if (filtered.length) {
-    const title = baseRef ? `分支改动 · 相对 ${baseRef}` : '分支全部改动';
-    items.push({ kind: 'section', id: 'branch', title, count: filtered.length });
-    for (const file of filtered) {
-      const index = files.length;
-      files.push(file);
-      items.push({ kind: 'file', file, index });
-    }
+  const trackedTitle = baseRef ? `分支改动 · 相对 ${baseRef}` : '分支已跟踪改动';
+  if (subFilter === 'all') {
+    addSection('branch', trackedTitle, tracked);
+    addSection('untracked', '未跟踪 · Untracked', untracked);
+  } else if (subFilter === 'committed') {
+    addSection('branch', `${trackedTitle} · 仅已提交`, tracked.filter(f => !f.hasLocal));
+  } else if (subFilter === 'local') {
+    addSection('branch', `${trackedTitle} · 本地改动`, tracked.filter(f => f.hasLocal));
+  } else if (subFilter === 'untracked') {
+    addSection('untracked', '未跟踪 · Untracked', untracked);
   }
   return { items, files, heights: items.map(item => (item.kind === 'section' ? 32 : 46)) };
 }

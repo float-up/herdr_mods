@@ -116,16 +116,22 @@ test('parseStatusZ and buildChangeEntries separate staged (git add), unstaged, a
   assert.deepEqual(entries.unstaged.map(f => [f.path, f.status, f.untracked, f.add, f.del]), [
     ['both_changed.js', 'M', false, 4, 2],
     ['unstaged_only.js', 'M', false, 1, 1],
-    ['untracked dir/新文件.txt', '?', true, 0, 0],
+  ]);
+  assert.deepEqual(entries.untracked.map(f => [f.path, f.status, f.section, f.untracked]), [
+    ['untracked dir/新文件.txt', '?', 'untracked', true],
   ]);
 
   const allGrouped = filterAndGroup(entries, 'all');
   assert.equal(allGrouped.files.length, 6);
-  assert.deepEqual(allGrouped.items.filter(i => i.kind === 'section').map(s => s.id), ['staged', 'unstaged']);
+  assert.deepEqual(allGrouped.items.filter(i => i.kind === 'section').map(s => s.id), ['staged', 'unstaged', 'untracked']);
 
   const stagedOnly = filterAndGroup(entries, 'staged');
   assert.equal(stagedOnly.files.length, 3);
   assert.ok(stagedOnly.files.every(f => f.section === 'staged'));
+
+  const untrackedOnly = filterAndGroup(entries, 'untracked');
+  assert.equal(untrackedOnly.files.length, 1);
+  assert.equal(untrackedOnly.files[0].path, 'untracked dir/新文件.txt');
 });
 
 test('parseNameStatusZ and buildBranchEntries combine committed, staged, unstaged, and untracked changes', () => {
@@ -135,19 +141,24 @@ test('parseNameStatusZ and buildBranchEntries combine committed, staged, unstage
 
   const branch = buildBranchEntries(nameStatus, stats, status);
   assert.equal(branch.committedOnlyCount, 1);
+  assert.equal(branch.localTrackedCount, 2);
+  assert.equal(branch.untrackedCount, 1);
   assert.equal(branch.withLocalCount, 3);
   assert.equal(branch.totalAdd, 33);
   assert.equal(branch.totalDel, 2);
-  assert.deepEqual(branch.files.map(f => [f.path, f.status, f.localTag, f.hasLocal]), [
-    ['brand_new.md', '?', '未跟踪', true],
+  assert.deepEqual(branch.files.map(f => [f.path, f.status, f.localTag, f.untracked]), [
+    ['brand_new.md', '?', 'Untracked', true],
     ['committed_only.js', 'A', '已提交', false],
-    ['edited_both.js', 'M', '暂存+未暂存', true],
-    ['staged_only.js', 'A', '含已暂存', true],
+    ['edited_both.js', 'M', '暂存+未暂存', false],
+    ['staged_only.js', 'A', '含已暂存', false],
   ]);
 
-  assert.equal(filterAndGroupBranch(branch, 'all', 'main').files.length, 4);
-  assert.equal(filterAndGroupBranch(branch, 'local', 'main').files.length, 3);
+  const allBranch = filterAndGroupBranch(branch, 'all', 'main');
+  assert.equal(allBranch.files.length, 4);
+  assert.deepEqual(allBranch.items.filter(i => i.kind === 'section').map(s => s.id), ['branch', 'untracked']);
+  assert.equal(filterAndGroupBranch(branch, 'local', 'main').files.length, 2);
   assert.equal(filterAndGroupBranch(branch, 'committed', 'main').files.length, 1);
+  assert.equal(filterAndGroupBranch(branch, 'untracked', 'main').files.length, 1);
 });
 
 test('real git merge-base diff includes committed + staged + unstaged + untracked while excluding base commits', () => {
@@ -188,7 +199,7 @@ test('real git merge-base diff includes committed + staged + unstaged + untracke
       ['base.txt', 'M', '含未暂存'],
       ['committed.txt', 'A', '已提交'],
       ['staged_new.txt', 'A', '含已暂存'],
-      ['untracked.txt', '?', '未跟踪'],
+      ['untracked.txt', '?', 'Untracked'],
     ]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
