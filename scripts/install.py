@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 from agents_patch import patch_agents
+from tabs_patch import patch_tabs
 
 source = Path(__file__).resolve().parents[1] / "mods" / "code-search"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
@@ -59,6 +60,19 @@ for name in ('main.js', 'mod.json'):
 (panel_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(panel_destination)], check=True)
 
+git_source = source.parent / 'git-changes'
+git_destination = home / 'mods/git-changes'
+subprocess.run(['herdr-app', 'check', str(git_source)], check=True)
+if git_destination.exists():
+    if not (git_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('git-changes name already taken; refusing to overwrite')
+    shutil.copytree(git_destination, backup / 'git-changes')
+git_destination.mkdir(parents=True, exist_ok=True)
+for name in ('main.js', 'model.js', 'mod.json'):
+    shutil.copy2(git_source / name, git_destination / name)
+(git_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(git_destination)], check=True)
+
 # Official mods/layouts are replaced by Herdr updates. Clone before extending.
 agents_mod = home / 'mods/session-agents'
 if not agents_mod.exists():
@@ -73,6 +87,20 @@ patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
 (agents_mod / 'main.js').write_text(patched_agents)
 subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
+
+tabs_mod = home / 'mods/git-tabs'
+if not tabs_mod.exists():
+    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'tabs', 'as': 'git-tabs'})], check=True)
+    shutil.copy2(tabs_mod / 'main.js', tabs_mod / 'upstream.js')
+    (tabs_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+elif not (tabs_mod / '.herdr-code-search-owned').exists():
+    raise SystemExit('git-tabs name already taken; refusing to overwrite')
+else:
+    shutil.copytree(tabs_mod, backup / 'git-tabs')
+patched_tabs = patch_tabs((tabs_mod / 'upstream.js').read_text())
+shutil.copy2(source.parent / 'git-tabs/changes-tab.js', tabs_mod / 'changes-tab.js')
+(tabs_mod / 'main.js').write_text(patched_tabs)
+subprocess.run(['herdr-app', 'check', str(tabs_mod)], check=True)
 
 files_mod = home / 'mods/code-search-files'
 files_source = source.parent / 'code-search-files'
@@ -145,6 +173,11 @@ if agents_node and agents_node.get('content', {}).get('mod') == 'agents':
     agents_node['content']['mod'] = 'session-agents'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
+tabs_node = find(tree, 'tabs')
+if tabs_node and tabs_node.get('content', {}).get('mod') == 'tabs':
+    tabs_node['content']['mod'] = 'git-tabs'
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
 keys_file = home / "keys.json"
 keys = json.loads(keys_file.read_text()) if keys_file.exists() else {}
 bindings = keys.setdefault("global", {})
@@ -181,6 +214,14 @@ if conflicts:
     print('Shortcut skipped: cmd-shift-e already customized in', conflicts)
 else:
     bindings['cmd-shift-e'] = panel_action
+git_action = 'mod.open:git-changes'
+for key in ('cmd-shift-g', 'ctrl-shift-g'):
+    conflicts = [section for section, values in keys.items()
+                 if key in values and values[key] != git_action]
+    if conflicts:
+        print('Shortcut skipped:', key, 'already customized in', conflicts)
+    else:
+        bindings[key] = git_action
 if keys_file.exists():
     shutil.copy2(keys_file, backup / "keys.json")
 temporary = home / "keys.code-search.tmp"
