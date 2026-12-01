@@ -285,7 +285,7 @@ export function buildBranchEntries(parsedNameStatus, branchStats = {}, parsedSta
   return { files, totalAdd, totalDel, untrackedCount, localTrackedCount, withLocalCount, committedOnlyCount, limited };
 }
 
-export function filterAndGroup(entries, filter = 'all') {
+export function filterAndGroup(entries, filter = 'all', hideUntracked = false) {
   const items = [];
   const files = [];
   const addSection = (id, title, list) => {
@@ -299,11 +299,11 @@ export function filterAndGroup(entries, filter = 'all') {
   };
   if (filter === 'all' || filter === 'staged') addSection('staged', '已暂存 · git add', entries.staged);
   if (filter === 'all' || filter === 'unstaged') addSection('unstaged', '未暂存 · 已跟踪', entries.unstaged);
-  if (filter === 'all' || filter === 'untracked') addSection('untracked', '未跟踪 · Untracked', entries.untracked);
+  if (filter === 'all' && !hideUntracked) addSection('untracked', '未跟踪 · Untracked', entries.untracked);
   return { items, files, heights: items.map(item => (item.kind === 'section' ? 32 : 46)) };
 }
 
-export function filterAndGroupBranch(branchEntries, subFilter = 'all', baseRef = '') {
+export function filterAndGroupBranch(branchEntries, subFilter = 'all', baseRef = '', hideUntracked = false) {
   const source = branchEntries?.files ?? [];
   const tracked = source.filter(f => !f.untracked);
   const untracked = source.filter(f => f.untracked);
@@ -321,13 +321,11 @@ export function filterAndGroupBranch(branchEntries, subFilter = 'all', baseRef =
   const trackedTitle = baseRef ? `分支改动 · 相对 ${baseRef}` : '分支已跟踪改动';
   if (subFilter === 'all') {
     addSection('branch', trackedTitle, tracked);
-    addSection('untracked', '未跟踪 · Untracked', untracked);
+    if (!hideUntracked) addSection('untracked', '未跟踪 · Untracked', untracked);
   } else if (subFilter === 'committed') {
     addSection('branch', `${trackedTitle} · 仅已提交`, tracked.filter(f => !f.hasLocal));
   } else if (subFilter === 'local') {
     addSection('branch', `${trackedTitle} · 本地改动`, tracked.filter(f => f.hasLocal));
-  } else if (subFilter === 'untracked') {
-    addSection('untracked', '未跟踪 · Untracked', untracked);
   }
   return { items, files, heights: items.map(item => (item.kind === 'section' ? 32 : 46)) };
 }
