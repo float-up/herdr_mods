@@ -36,8 +36,11 @@
   - **分支全部改动模式**（快捷键 `4` 或 `B`）：自动检测基线分支（优先 `origin/HEAD`、`origin/main` / `origin/master`、`main` / `master`，存在多个候选时可点击基线标签切换），基于 `git merge-base <base> HEAD` 与工作区对比（`git diff <mergeBase>` 并独立分组展示未跟踪新文件），一次查看 **已提交 + 已暂存 + 未暂存 + Untracked** 的完整 PR/MR 改动，同时屏蔽基线分支后续的无关提交；支持按 `全部` / `已提交` / `本地` 筛选，同样支持 **隐藏未跟踪** 开关（快捷键 `U`）随时筛掉未跟踪文件。
 - **高对比 Diff 视图**：左侧文件栏采用彩色状态徽标、分组色条与高亮选中态；右侧 Diff 采用独立着色行号栏、左侧红绿指示条、鲜明 hunk 蓝条以及行内字符级差异高亮，顶部附带该文件最近一条 Git 提交信息，并可一键在右侧 **Files** 面板打开查看全文。
 
-### 4. Files 联动、提交信息与快捷键切换（`code-search-files` / `files-panel`）
-- **`code-search-files`**：克隆官方 `files` 模块并保留原目录树、Git 装饰和只读预览（沿用 Herdr 1 MiB 读取上限），扩展按请求打开指定文件并完成 UTF-8 字节列号到编辑器 UTF-16 偏移的定位；打开代码文件查看时会在底部显示该文件最近一条 Git 提交信息（短 hash、作者、相对时间与提交标题，未提交文件标注 `NEW`）；打开期间固定原机器/目录上下文，返回目录树时清除。
+### 4. Files 联动、逐行 Git Blame / MR 链接与快捷键切换（`code-search-files` / `files-panel`）
+- **`code-search-files`**：克隆官方 `files` 模块并保留原目录树、Git 装饰和只读预览（沿用 Herdr 1 MiB 读取上限），扩展按请求打开指定文件并完成 UTF-8 字节列号到编辑器 UTF-16 偏移的定位；打开期间固定原机器/目录上下文，返回目录树时清除。
+  - **当前行实时 Blame（默认编辑器模式）**：保留原生语法高亮、折叠与自由复制，随着光标所在行实时在底部栏展示该行的行号、短 hash、作者、相对时间与提交标题（未提交修改行显示 `NEW · 本地未提交修改`）；超大文件（>3,000 行或 >512 KiB）或超时自动降级为单行按需 `git blame -L`。
+  - **可切换整页逐行 Blame 视图**：点击顶栏 **`Blame`** 按钮可切换为虚拟列表逐行 Blame 视图（左侧固定 Blame 列展示时间热度条、短 hash、作者与紧凑时间，同提交连续行自动合并弱化；支持点击或 `↑`/`↓` 切行、`Esc` 返回编辑器）。
+  - **关联 GitLab MR / GitHub PR 与提交链接**：基于 `origin` 远端 URL 与提交/合并记录（`git log --ancestry-path --merges`）自动识别对应 **GitLab MR (`MR !xxx ↗`)** 或 **GitHub PR (`PR #xxx ↗`)**，点击底部栏的 MR/PR 徽标或 commit hash 可直接调用系统浏览器打开。
 - **`files-panel`**：按 `⌘⇧E` 切换右侧 Files 面板——当 Files 已展开且处于当前激活 tab 时隐藏；当面板隐藏或当前显示 Changes 时，先切换到 Files 再显示。
 
 ### 5. Agents 会话标题侧边栏（`session-agents`）

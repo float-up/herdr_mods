@@ -64,9 +64,10 @@ test('splitFilePath handles nested, root, and unicode paths', () => {
 });
 
 test('parseCommitInfo parses git log output and handles uncommitted files', () => {
-  const info = parseCommitInfo('8dccb97\x1ffloat-up\x1f2 hours ago\x1ffeat: add git changes\n');
+  const info = parseCommitInfo('8dccb97abcdef1234567890\x1ffloat-up\x1f2 hours ago\x1ffeat: add git changes\n');
   assert.deepEqual(info, {
     committed: true,
+    sha: '8dccb97abcdef1234567890',
     hash: '8dccb97',
     author: 'float-up',
     date: '2 hours ago',
