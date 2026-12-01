@@ -14,6 +14,11 @@
 - 新增 **⌘P 文件模糊搜索**：文件名/路径的连续片段或顺序字符缩写，空格分词全部匹配；文件名匹配优先。回车或点击仍走 Files 联动，不跳到外部编辑器。用户明确授权将官方 `cmd-p` picker 迁移为文件搜索，原 picker 保留命令面板入口；无关自定义绑定不覆盖。
 - 用户补充要求：空输入（含纯空格）不启动搜索，打开面板也不枚举文件；清空输入立即取消任务并清空结果。原 picker 快捷键改为 **Cmd+Option+P**，Herdr 配置键名为 `cmd-alt-p`。
 - **Cmd+Shift+E** 切换 Files：Files 可见且 panel-body.active 为 files 时 hide；其他情况先 select Files 再 show。`files-panel` 瞬时入口执行后关闭自身。不要只 toggle panel（可能仍显示 Changes），也不要向隐藏 Files 发送 mod command（只送达可见实例）。
+- **Files 文件查看器显示简单 Git 提交信息**：打开文件时并行执行只读 `git log -n 1 --format=%h%x1f%an%x1f%ar%x1f%s -- <file>`（带 `--no-optional-locks -c core.fsmonitor=false`），在文件视图底部以 28px 信息栏显示短 hash、作者、相对时间、提交标题（悬浮显示完整摘要），未提交文件显示 `NEW / 未提交到 Git`，非 Git 仓库静默不显示。
+- **Git 两栏改动插件 (`git-changes` + `git-tabs`)**：不使用居中弹窗，直接复用顶部栏的 **Changes** 按钮（克隆官方 `tabs` 为 `git-tabs`，通过 `scripts/tabs_patch.py` 替换 `Changes` 按钮点击逻辑），同时保留 `cmd-shift-g` / `ctrl-shift-g` 与命令面板入口（通过 1×1 瞬时 launcher 触发）。支持 **Toggle 切换**：未处于 `Changes` Tab 时，在当前 space 新建独立 `Changes` Tab（`tab.new { name: 'Changes', mod: 'git-changes', props: { target } }`）或切到已有 `git-changes` Tab 刷新，并记住来源标签页；当 `Changes` Tab 已激活时再次触发则切回来源标签页并关闭 `Changes` Tab（若为 space 唯一标签页则不关闭）。两栏设计，支持顶部双视图切换：
+  1. **工作区模式**（`1`/`2`/`3`）：左侧按「已暂存 · git add」与「未暂存 · 工作区」分组展示（`MM` 文件两区各自可见），右侧展示 `git diff --cached` / `git diff` / 未跟踪新文件 diff；
+  2. **分支全部改动 / PR Diff 模式**（`4`/`B`）：自动检测基线分支（`origin/HEAD`、`origin/main`、`origin/master`、`main`、`master`，多候选可点击切换），通过 `git merge-base <base> HEAD` 与 `git diff <mergeBase>`（再合并未跟踪文件）展示 **已提交 + 已暂存 + 未暂存 + 未跟踪** 的净改动，排除基线分支后续无关提交，并支持按 `全部`/`含本地`/`仅已提交` 筛选。
+  UI 采用高对比清晰风格（彩色状态徽标、分组与选中色条、着色行号槽、红绿左侧边栏、鲜明蓝色 hunk 栏、有界行内字符级差异高亮），顶部显示文件最近提交信息，并支持在当前 Tab 右侧展开 Files 查看全文。所有 git 读命令均带 `--no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false`，不常驻轮询。
 - Agents 使用 `session-agents` 官方克隆：优先展示 agent 自己上报的实时终端标题（如 Codex）或 OSC 7501 `report.msg`（如 Antigravity `agy`，在内存里按 `address + created_ms + app` 记住本会话最后一次非通用状态的标题以防 idle/blocked 闪回），主机放入 tooltip；保留状态、分组/优先级、pin、导航和子 agent。未上报标题时优先回退到手动标签名或程序名（不把自动标签数字如 `1` 当名称），不按 cwd/最近会话猜测名称，不新增会话历史读取或后台轮询。
 - Agents 列表和子 agent 字体使用 11px（用户要求缩小）；只调整克隆面板，不改终端和全局字体。
 
@@ -37,8 +42,14 @@
 | `mods/code-search/mod.json` | overlay 尺寸、命令面板入口 |
 | `mods/code-search/worker.py` | Python 标准库辅助进程：运行/回收 rg、有界解析与队列、Unix socket 服务 |
 | `mods/code-search/rpc.py` | 一次性 socket 客户端，拉取或停止搜索 |
-| `mods/code-search-files/main.js` | 继承接收方 Files 副本，消费打开请求、读取文件、设置选区 |
+| `mods/code-search-files/main.js` | 继承接收方 Files 副本，消费打开请求、读取文件、设置选区并显示最近 Git 提交信息 |
+| `mods/code-search-files/git-info.js` | 单文件最近 Git 提交信息解析与路径拆分纯函数 |
 | `mods/code-search-files/selection.js` | UTF-8 字节列号转 EditorState 的 UTF-16 偏移 |
+| `mods/git-changes/main.js` | 独立 Tab 两栏 Git 改动查看器（左文件列表 + 右虚拟 Diff，含 `git add` 暂存区） |
+| `mods/git-changes/model.js` | git status/numstat/diff 解析、分组筛选、Tab 查找与行号计算 |
+| `mods/git-changes/mod.json` | Tab 标题与命令面板入口 |
+| `mods/git-tabs/changes-tab.js` | 顶栏 Changes 按钮新建/切换独立 Changes Tab 逻辑 |
+| `scripts/tabs_patch.py` | 对安装时克隆的 Tabs 做可校验的局部补丁 |
 | `mods/file-search/main.js` | 文件名快速打开 UI，继承安装时打包的 search-base.js |
 | `mods/file-search/mod.json` | ⌘P 文件搜索及原 picker 的命令面板入口 |
 | `mods/files-panel/` | ⌘⇧E 与命令面板的 Files 打开入口 |

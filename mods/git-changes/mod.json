@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "Changes",
+  "focusable": true,
+  "overlay": { "kind": "popup", "width": 1, "height": 1 },
+  "palette": [
+    {
+      "title": "查看 Git 改动 / Git Changes",
+      "command": "mod.open",
+      "args": { "name": "git-changes" },
+      "words": "git diff staged add changes status tab 改动 暂存 提交"
+    }
+  ]
+}

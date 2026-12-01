@@ -10,9 +10,10 @@
 | --- | --- | --- | --- |
 | 代码文本搜索 | `⌘⇧F` / `Ctrl⇧F` | 搜索代码 / Search in files | `code-search` |
 | 快速打开文件 | `⌘P` | 快速打开文件 / Quick Open | `file-search` |
+| 查看 Git 改动（两栏独立 Tab） | 顶栏 **Changes** 按钮 / `⌘⇧G` / `Ctrl⇧G` | 查看 Git 改动 / Git Changes | `git-changes` + `git-tabs` |
 | 切换 Files 面板 | `⌘⇧E` | 切换 Files 面板 / Toggle Files | `files-panel` |
 | 原标签页切换（迁移） | `⌘⌥P` (`cmd-alt-p`) | 切换标签页 / Go to a tab | 官方 `picker` |
-| 搜索跳转 Files 定位 | 点击结果或 `Enter` | — | `code-search-files` |
+| 搜索跳转 Files 定位 & 提交信息 | 点击结果或 `Enter` | — | `code-search-files` |
 | Agents 会话标题侧边栏 | — | — | `session-agents` |
 
 ### 1. 代码文本搜索（`code-search`）
@@ -28,11 +29,18 @@
 - `↑↓` 选择，`Enter` 或点击直接在 **Files** 面板打开对应文件。
 - 安装时会将官方默认的 `⌘P`（`mod.open:picker`）迁移到 `file-search`，同时为原 `picker` 绑定 `⌘⌥P` 并保留命令面板入口；已有自定义快捷键不会被覆盖。
 
-### 3. Files 联动与快捷键切换（`code-search-files` / `files-panel`）
-- **`code-search-files`**：克隆官方 `files` 模块并保留原目录树、Git 装饰和只读预览（沿用 Herdr 1 MiB 读取上限），扩展按请求打开指定文件并完成 UTF-8 字节列号到编辑器 UTF-16 偏移的定位；打开期间固定原机器/目录上下文，返回目录树时清除。
+### 3. 查看 Git 改动（`git-changes` + `git-tabs`）
+- 直接复用顶部栏的 **Changes** 按钮（也支持 `⌘⇧G` / `Ctrl⇧G` 或命令面板），支持 **Toggle 切换**：未激活 `Changes` Tab 时在当前 space 新开或切到已有 `Changes` Tab 并刷新；当前已处于 `Changes` Tab 时再次按 `⌘⇧G` 或点击 **Changes** 按钮则自动关闭 `Changes` Tab 并回到之前的标签页（若 `Changes` 是当前 space 唯一标签页则保持不关闭）。
+- **双视图切换**：顶部提供 **工作区** 与 **分支全部（PR/MR Diff）** 两种模式：
+  - **工作区模式**（快捷键 `1`/`2`/`3`）：左侧清晰区分 **已暂存 · `git add`**（`git diff --cached`）与 **未暂存 · 工作区**（`git diff` 及未跟踪新文件），支持 `全部` / `已暂存` / `未暂存` 筛选；同时包含 `git add` 与工作区修改的 `MM` 文件会在两区各自列出。
+  - **分支全部改动模式**（快捷键 `4` 或 `B`）：自动检测基线分支（优先 `origin/HEAD`、`origin/main` / `origin/master`、`main` / `master`，存在多个候选时可点击基线标签切换），基于 `git merge-base <base> HEAD` 与工作区对比（`git diff <mergeBase>` 并合并未跟踪新文件），一次查看 **已提交 + 已暂存 + 未暂存 + 未跟踪** 的完整 PR/MR 改动，同时屏蔽基线分支后续的无关提交；左侧标注每个文件的来源状态（`已提交` / `含已暂存` / `含未暂存` / `暂存+未暂存` / `未跟踪`），支持按 `全部` / `含本地` / `仅已提交` 筛选。
+- **高对比 Diff 视图**：左侧文件栏采用彩色状态徽标、分组色条与高亮选中态；右侧 Diff 采用独立着色行号栏、左侧红绿指示条、鲜明 hunk 蓝条以及行内字符级差异高亮，顶部附带该文件最近一条 Git 提交信息，并可一键在右侧 **Files** 面板打开查看全文。
+
+### 4. Files 联动、提交信息与快捷键切换（`code-search-files` / `files-panel`）
+- **`code-search-files`**：克隆官方 `files` 模块并保留原目录树、Git 装饰和只读预览（沿用 Herdr 1 MiB 读取上限），扩展按请求打开指定文件并完成 UTF-8 字节列号到编辑器 UTF-16 偏移的定位；打开代码文件查看时会在底部显示该文件最近一条 Git 提交信息（短 hash、作者、相对时间与提交标题，未提交文件标注 `NEW`）；打开期间固定原机器/目录上下文，返回目录树时清除。
 - **`files-panel`**：按 `⌘⇧E` 切换右侧 Files 面板——当 Files 已展开且处于当前激活 tab 时隐藏；当面板隐藏或当前显示 Changes 时，先切换到 Files 再显示。
 
-### 4. Agents 会话标题侧边栏（`session-agents`）
+### 5. Agents 会话标题侧边栏（`session-agents`）
 - 克隆官方 `agents` 模块，保留状态、优先级/分组排序、pin、键盘导航与子 agent 树；侧边栏条目与子 agent 采用更紧凑的 11px 字号。
 - 优先显示 agent 自己上报的实时终端标题（如 Codex session name）或 OSC 7501 状态消息中的会话标题（如 Antigravity `agy` 的 `report.msg`，在内存中按存活终端实例缓存以防 `idle`/`blocked` 闪回）；完整标题、space 名与主机名放入悬浮提示（tooltip），不再挤占标题宽度。
 - 未上报有效标题时优先回退到手动命名的标签名或程序名（避免显示自动标签序号 `1`）；不猜测 cwd/历史会话，不读取会话历史文件，不新增后台轮询。
@@ -52,22 +60,31 @@
 │   │   ├── main.js           # 文件候选视图与路径快照选择
 │   │   └── mod.json          # overlay 配置及 file-search / picker 命令面板入口
 │   ├── code-search-files/    # 克隆官方 files 后的增强入口（安装时生成 upstream.js）
-│   │   ├── main.js           # 消费文件打开请求、只读加载与选区定位
+│   │   ├── main.js           # 消费文件打开请求、只读加载、选区定位与底部提交信息栏
+│   │   ├── git-info.js       # 单文件最近 Git 提交信息解析与路径拆分纯函数
 │   │   └── selection.js      # UTF-8 字节列号转 EditorState UTF-16 偏移
+│   ├── git-changes/          # 独立 Tab 两栏 Git 改动查看器（支持 git add 已暂存与工作区）
+│   │   ├── main.js           # 左侧文件列表 + 右侧虚拟滚动 Diff 视图（兼 ⌘⇧G 瞬时跳转入口）
+│   │   ├── model.js          # git status/numstat/diff 解析、分组筛选、Tab 查找与行号计算
+│   │   └── mod.json          # Tab 标题与命令面板入口
+│   ├── git-tabs/             # 克隆官方 tabs 后的顶栏 Changes 按钮扩展
+│   │   └── changes-tab.js    # 复用顶栏 Changes 按钮：新建/切换独立 Changes Tab
 │   ├── files-panel/          # ⌘⇧E 与命令面板的 Files 面板切换入口
 │   │   ├── main.js           # 瞬时切换 layout 并关闭自身 overlay
 │   │   └── mod.json          # 命令面板入口定义
 │   └── session-agents/       # 克隆官方 agents 后的会话标题解析逻辑
 │       └── names.js          # 终端标题 / OSC 7501 report.msg 解析与安全回退
 ├── scripts/
-│   ├── install.py            # 检查、备份、安装 5 个模块、克隆接入布局与合并快捷键
+│   ├── install.py            # 检查、备份、安装全部模块、克隆接入布局与合并快捷键
 │   ├── agents_patch.py       # 对克隆后的官方 agents 源码执行可校验的局部补丁
+│   ├── tabs_patch.py         # 对克隆后的官方 tabs 源码执行可校验的局部补丁
 │   └── benchmark.py          # 通过 Herdr 远端通道执行只读搜索并统计耗时/传输量/RSS
 ├── tests/
 │   ├── test_worker.py        # Python worker 集成测试（内容搜索、文件名模糊排序、取消、失联回收等）
 │   ├── model.test.js         # 搜索过滤、分组、高亮与 UTF-8/UTF-16 定位测试
 │   ├── search-lifecycle.test.js # 空输入抑制、防抖取消与停止 worker 测试
-│   └── agent-names.test.js   # Codex 标题、agy report.msg 缓存与回退规则测试
+│   ├── agent-names.test.js   # Codex 标题、agy report.msg 缓存与回退规则测试
+│   └── git-changes.test.js   # 文件提交信息解析、暂存/工作区 status 与 diff 解析测试
 ├── package.json              # npm scripts（test / install-mod）
 ├── AGENTS.md                 # 开发约定、架构边界与维护指南
 └── README.md
@@ -94,16 +111,17 @@ python3 scripts/install.py
 
 安装脚本（支持 `HERDR_APP_HOME`，默认 `~/.config/herdr-app`）会依次完成：
 
-1. 安装 `code-search`、`files-panel`，并在临时目录打包校验后安装 `file-search`。
-2. 通过 `herdr-app do mod.clone` 克隆接收方当前版本的官方 `files`（为 `code-search-files`）和 `agents`（为 `session-agents`），保留原始入口为 `upstream.js` 再应用局部扩展。
-3. 克隆当前布局为 `<原布局>-code-search`（冲突时自动加序号），在副本中将 `files` 替换为 `code-search-files`、将官方 `agents` 替换为 `session-agents`，并切换到该增强布局。官方布局与官方模块保持不变，可随时切换回原版。
-4. 合并未占用的快捷键（`cmd-shift-f`、`ctrl-shift-f`、`cmd-p`、`cmd-alt-p`、`cmd-shift-e`）；升级前旧模块与 `keys.json` 会备份至 `code-search-backups/<timestamp>/`。若检测到同名第三方模块、自定义 Files 面板或缺失标准布局节点，安装器会拒绝覆盖并退出。
+1. 安装 `code-search`、`files-panel`、`git-changes`，并在临时目录打包校验后安装 `file-search`。
+2. 通过 `herdr-app do mod.clone` 克隆接收方当前版本的官方 `files`（为 `code-search-files`）、`agents`（为 `session-agents`）和 `tabs`（为 `git-tabs`），保留原始入口为 `upstream.js` 再应用局部扩展。
+3. 克隆当前布局为 `<原布局>-code-search`（冲突时自动加序号），在副本中将 `files` 替换为 `code-search-files`、将官方 `agents` 替换为 `session-agents`、将官方 `tabs` 替换为 `git-tabs`，并切换到该增强布局。官方布局与官方模块保持不变，可随时切换回原版。
+4. 合并未占用的快捷键（`cmd-shift-f`、`ctrl-shift-f`、`cmd-p`、`cmd-alt-p`、`cmd-shift-e`、`cmd-shift-g`、`ctrl-shift-g`）；升级前旧模块与 `keys.json` 会备份至 `code-search-backups/<timestamp>/`。若检测到同名第三方模块、自定义 Files 面板或缺失标准布局节点，安装器会拒绝覆盖并退出。
 
 快速打开模块验证：
 
 ```sh
 herdr-app do mod.open '{"name":"code-search"}'
 herdr-app do mod.open '{"name":"file-search"}'
+herdr-app do mod.open '{"name":"git-changes"}'
 ```
 
 只读性能复现：
