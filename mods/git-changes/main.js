@@ -9,8 +9,8 @@ import {
 
 const RETURN_TABS = globalThis[Symbol.for('herdr.gitChanges.returnTab.v1')] ??= new Map();
 
-const EMPTY_ENTRIES = { staged: [], unstaged: [], totalAdd: 0, totalDel: 0, limited: false };
-const EMPTY_BRANCH_ENTRIES = { files: [], totalAdd: 0, totalDel: 0, withLocalCount: 0, committedOnlyCount: 0, limited: false };
+const EMPTY_ENTRIES = { staged: [], unstaged: [], untracked: [], totalAdd: 0, totalDel: 0, limited: false };
+const EMPTY_BRANCH_ENTRIES = { files: [], totalAdd: 0, totalDel: 0, untrackedCount: 0, localTrackedCount: 0, withLocalCount: 0, committedOnlyCount: 0, limited: false };
 const EMPTY_DIFF = { rows: [], longest: 0, gutterChars: 3, truncated: false };
 
 function alpha(hex, aa) {
@@ -62,7 +62,8 @@ function palette(t) {
 }
 
 function statusStyle(status, p) {
-  if (status === 'A' || status === '?') return { fg: p.green, bg: alpha(p.greenFill, p.dark ? '2c' : '1e'), border: alpha(p.greenFill, '66') };
+  if (status === '?') return { fg: p.cyan, bg: alpha(p.cyanFill, p.dark ? '2c' : '1e'), border: alpha(p.cyanFill, '66') };
+  if (status === 'A') return { fg: p.green, bg: alpha(p.greenFill, p.dark ? '2c' : '1e'), border: alpha(p.greenFill, '66') };
   if (status === 'D' || status === 'U') return { fg: p.red, bg: alpha(p.redFill, p.dark ? '2c' : '1e'), border: alpha(p.redFill, '66') };
   if (status === 'R' || status === 'C') return { fg: p.blue, bg: alpha(p.blueFill, p.dark ? '2c' : '1e'), border: alpha(p.blueFill, '66') };
   return { fg: p.amber, bg: alpha(p.amberFill, p.dark ? '2a' : '1e'), border: alpha(p.amberFill, '66') };
@@ -71,7 +72,7 @@ function statusStyle(status, p) {
 function localTagStyle(tag, p) {
   if (tag === '已提交') return { fg: p.blue, bg: alpha(p.blueFill, p.dark ? '24' : '16') };
   if (tag === '含已暂存') return { fg: p.green, bg: alpha(p.greenFill, p.dark ? '24' : '16') };
-  if (tag === '未跟踪') return { fg: p.cyan, bg: alpha(p.cyanFill, p.dark ? '24' : '16') };
+  if (tag === 'Untracked' || tag === '未跟踪') return { fg: p.cyan, bg: alpha(p.cyanFill, p.dark ? '26' : '16') };
   return { fg: p.amber, bg: alpha(p.amberFill, p.dark ? '24' : '16') };
 }
 
@@ -518,7 +519,7 @@ export default class GitChanges extends View {
 
   filterButton(id, text, active, accentColor, fn) {
     const t = theme();
-    return div().id(id).px(9).h(26).flex_none().flex().items_center().rounded(6)
+    return div().id(id).px(7).h(26).flex_none().flex().items_center().rounded(6)
       .border_1().border_color(active ? alpha(accentColor, '99') : t.border)
       .bg(active ? alpha(accentColor, isDark(t.background) ? '30' : '1f') : t.surface)
       .text_color(active ? accentColor : t.foreground)
@@ -544,8 +545,12 @@ export default class GitChanges extends View {
 
   fileListRow(item, t, p) {
     if (item.kind === 'section') {
-      const accent = item.id === 'staged' ? p.green : item.id === 'branch' ? p.blue : p.amber;
-      const fill = item.id === 'staged' ? p.greenFill : item.id === 'branch' ? p.blueFill : p.amberFill;
+      const accent = item.id === 'staged' ? p.green
+        : item.id === 'untracked' ? p.cyan
+        : item.id === 'branch' ? p.blue : p.amber;
+      const fill = item.id === 'staged' ? p.greenFill
+        : item.id === 'untracked' ? p.cyanFill
+        : item.id === 'branch' ? p.blueFill : p.amberFill;
       return h_flex().h(32).pr(12).gap(8).items_center()
         .bg(alpha(fill, p.dark ? '1c' : '12'))
         .border_t(1).border_b(1).border_color(alpha(fill, p.dark ? '38' : '2a'))
@@ -647,7 +652,7 @@ export default class GitChanges extends View {
     const charW = fontSize * 0.64;
     const gutterW = Math.ceil(this.diff.gutterChars * charW) + 6;
     const bodyH = Math.max(160, (this.height ?? 760) - 48 - 30);
-    const leftW = Math.min(370, Math.max(270, Math.round((this.width ?? 1120) * 0.30)));
+    const leftW = Math.min(390, Math.max(304, Math.round((this.width ?? 1120) * 0.31)));
     const rightW = Math.max(360, (this.width ?? 1120) - leftW - 2);
     const isBranch = this.scope === 'branch';
     const showBranchMeta = isBranch && Boolean(this.baseRef);
@@ -659,7 +664,7 @@ export default class GitChanges extends View {
     const diffH = Math.max(100, bodyH - 42 - (showCommitBar ? 28 : 0) - (showNotice ? 26 : 0));
     const diffContentW = Math.max(rightW, Math.ceil(this.diff.longest * charW) + gutterW * 2 + 72);
     const { items, heights } = this.grouped;
-    const workingCount = this.entries.staged.length + this.entries.unstaged.length;
+    const workingCount = this.entries.staged.length + this.entries.unstaged.length + this.entries.untracked.length;
     const branchCount = this.branchEntries.files.length;
     const activeTotalAdd = isBranch ? this.branchEntries.totalAdd : this.entries.totalAdd;
     const activeTotalDel = isBranch ? this.branchEntries.totalDel : this.entries.totalDel;
@@ -690,7 +695,8 @@ export default class GitChanges extends View {
         else if (chord === '1') { this.setFilter('all', cx); cx.stop_propagation(); }
         else if (chord === '2') { this.setFilter('staged', cx); cx.stop_propagation(); }
         else if (chord === '3') { this.setFilter('unstaged', cx); cx.stop_propagation(); }
-        else if (chord === '4' || chord === 'b') { this.setScope('branch', cx); cx.stop_propagation(); }
+        else if (chord === '4') { this.setFilter('untracked', cx); cx.stop_propagation(); }
+        else if (chord === '5' || chord === 'b') { this.setScope('branch', cx); cx.stop_propagation(); }
       })
       .child(h_flex().h(48).flex_none().px(14).gap(10).items_center().bg(t.surface).border_b(1).border_color(t.border)
         .child(svg('mods/changes/changes.svg').size(16).flex_none().text_color(p.blue))
@@ -721,15 +727,17 @@ export default class GitChanges extends View {
         .child(this.actionButton('git-refresh', this.loading ? '刷新中…' : '刷新', false, cx => this.refresh(cx), p)))
       .child(h_flex().w_full().h(bodyH).flex_none().overflow_hidden()
         .child(v_flex().w(leftW).h_full().flex_none().bg(t.chrome)
-          .child(h_flex().h(40).flex_none().px(10).gap(6).items_center().bg(t.surface).border_b(1).border_color(t.border)
+          .child(h_flex().h(40).flex_none().px(8).gap(4).items_center().bg(t.surface).border_b(1).border_color(t.border)
             .when(!isBranch, el => el
               .child(this.filterButton('filter-all', `全部 ${workingCount}`, this.filter === 'all', p.blue, cx => this.setFilter('all', cx)))
               .child(this.filterButton('filter-staged', `已暂存 ${this.entries.staged.length}`, this.filter === 'staged', p.green, cx => this.setFilter('staged', cx)))
-              .child(this.filterButton('filter-unstaged', `未暂存 ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx))))
+              .child(this.filterButton('filter-unstaged', `未暂存 ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx)))
+              .child(this.filterButton('filter-untracked', `未跟踪 ${this.entries.untracked.length}`, this.filter === 'untracked', p.cyan, cx => this.setFilter('untracked', cx))))
             .when(isBranch, el => el
               .child(this.filterButton('bfilter-all', `全部 ${branchCount}`, this.branchFilter === 'all', p.blue, cx => this.setBranchFilter('all', cx)))
-              .child(this.filterButton('bfilter-local', `含本地 ${this.branchEntries.withLocalCount}`, this.branchFilter === 'local', p.amber, cx => this.setBranchFilter('local', cx)))
-              .child(this.filterButton('bfilter-committed', `仅已提交 ${this.branchEntries.committedOnlyCount}`, this.branchFilter === 'committed', p.purple, cx => this.setBranchFilter('committed', cx)))))
+              .child(this.filterButton('bfilter-committed', `已提交 ${this.branchEntries.committedOnlyCount}`, this.branchFilter === 'committed', p.purple, cx => this.setBranchFilter('committed', cx)))
+              .child(this.filterButton('bfilter-local', `本地 ${this.branchEntries.localTrackedCount}`, this.branchFilter === 'local', p.amber, cx => this.setBranchFilter('local', cx)))
+              .child(this.filterButton('bfilter-untracked', `未跟踪 ${this.branchEntries.untrackedCount}`, this.branchFilter === 'untracked', p.cyan, cx => this.setBranchFilter('untracked', cx)))))
           .when(showBranchMeta, el => el.child(h_flex().h(30).flex_none().px(10).gap(6).items_center()
             .bg(alpha(p.blueFill, p.dark ? '18' : '0f')).border_b(1).border_color(t.border)
             .child(div().text_size(10).text_color(t.muted).flex_none().child('基线'))
@@ -771,19 +779,19 @@ export default class GitChanges extends View {
                 .child(div().flex_none().font_semibold().text_size(13).text_color(t.foreground).child(activeFileName)))
               .child(div().px(7).py(2).rounded(5).flex_none().text_size(10).font_semibold()
                 .border_1()
-                .border_color(activeFile.section === 'branch' ? alpha(p.blueFill, '66')
-                  : activeFile.section === 'staged' ? alpha(p.greenFill, '66')
-                  : activeFile.untracked ? alpha(p.cyanFill, '66') : alpha(p.amberFill, '66'))
-                .bg(activeFile.section === 'branch' ? alpha(p.blueFill, p.dark ? '28' : '18')
-                  : activeFile.section === 'staged' ? alpha(p.greenFill, p.dark ? '28' : '18')
-                  : activeFile.untracked ? alpha(p.cyanFill, p.dark ? '28' : '18') : alpha(p.amberFill, p.dark ? '28' : '18'))
-                .text_color(activeFile.section === 'branch' ? p.blue
-                  : activeFile.section === 'staged' ? p.green
-                  : activeFile.untracked ? p.cyan : p.amber)
-                .child(activeFile.section === 'branch' ? `分支 diff vs ${this.baseRef}`
-                  : activeFile.section === 'staged' ? '已暂存 · git add'
-                  : activeFile.untracked ? '未跟踪' : '未暂存'))
-              .when(Boolean(activeFile.section === 'branch' && activeFile.localTag), e => {
+                .border_color(activeFile.untracked ? alpha(p.cyanFill, '66')
+                  : activeFile.section === 'branch' ? alpha(p.blueFill, '66')
+                  : activeFile.section === 'staged' ? alpha(p.greenFill, '66') : alpha(p.amberFill, '66'))
+                .bg(activeFile.untracked ? alpha(p.cyanFill, p.dark ? '28' : '18')
+                  : activeFile.section === 'branch' ? alpha(p.blueFill, p.dark ? '28' : '18')
+                  : activeFile.section === 'staged' ? alpha(p.greenFill, p.dark ? '28' : '18') : alpha(p.amberFill, p.dark ? '28' : '18'))
+                .text_color(activeFile.untracked ? p.cyan
+                  : activeFile.section === 'branch' ? p.blue
+                  : activeFile.section === 'staged' ? p.green : p.amber)
+                .child(activeFile.untracked ? '未跟踪 · Untracked'
+                  : activeFile.section === 'branch' ? `分支 diff vs ${this.baseRef}`
+                  : activeFile.section === 'staged' ? '已暂存 · git add' : '未暂存 · 已跟踪'))
+              .when(Boolean(activeFile.section === 'branch' && !activeFile.untracked && activeFile.localTag), e => {
                 const st = localTagStyle(activeFile.localTag, p);
                 return e.child(div().px(6).py(2).rounded(5).flex_none().text_size(10).font_semibold()
                   .bg(st.bg).text_color(st.fg).child(activeFile.localTag));
@@ -827,7 +835,7 @@ export default class GitChanges extends View {
               .child(svg('mods/changes/changes.svg').size(28).text_color(p.blue))
               .child(div().text_size(14).font_semibold().text_color(t.foreground).child(activeFile ? '没有可显示的文本改动' : '选择左侧文件查看改动 Diff')))))))
       .child(h_flex().h(30).flex_none().px(14).gap(16).items_center().bg(t.surface).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
-        .child(div().flex_1().child('↑ ↓ 切换文件  ·  1/2/3 工作区（全部/暂存/未暂存）  ·  4 / B 分支全部改动 (PR Diff)  ·  R 刷新'))
-        .child(div().child(isBranch && this.baseRef ? `PR 视图 · 相对 ${this.baseRef}（含已提交+暂存+未暂存）` : '工作区视图 · 支持 git add 暂存区与未暂存')));
+        .child(div().flex_1().child('↑ ↓ 切换文件  ·  1/2/3/4 工作区（全部/暂存/未暂存/未跟踪）  ·  5 / B 分支全部改动  ·  R 刷新'))
+        .child(div().child(isBranch && this.baseRef ? `PR 视图 · 相对 ${this.baseRef}（区分 Untracked）` : '工作区视图 · 区分已暂存 / 未暂存 / Untracked')));
   }
 }
