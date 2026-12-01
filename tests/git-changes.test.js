@@ -125,13 +125,14 @@ test('parseStatusZ and buildChangeEntries separate staged (git add), unstaged, a
   assert.equal(allGrouped.files.length, 6);
   assert.deepEqual(allGrouped.items.filter(i => i.kind === 'section').map(s => s.id), ['staged', 'unstaged', 'untracked']);
 
+  const allHideUntracked = filterAndGroup(entries, 'all', true);
+  assert.equal(allHideUntracked.files.length, 5);
+  assert.deepEqual(allHideUntracked.items.filter(i => i.kind === 'section').map(s => s.id), ['staged', 'unstaged']);
+  assert.ok(allHideUntracked.files.every(f => !f.untracked));
+
   const stagedOnly = filterAndGroup(entries, 'staged');
   assert.equal(stagedOnly.files.length, 3);
   assert.ok(stagedOnly.files.every(f => f.section === 'staged'));
-
-  const untrackedOnly = filterAndGroup(entries, 'untracked');
-  assert.equal(untrackedOnly.files.length, 1);
-  assert.equal(untrackedOnly.files[0].path, 'untracked dir/新文件.txt');
 });
 
 test('parseNameStatusZ and buildBranchEntries combine committed, staged, unstaged, and untracked changes', () => {
@@ -153,12 +154,17 @@ test('parseNameStatusZ and buildBranchEntries combine committed, staged, unstage
     ['staged_only.js', 'A', '含已暂存', false],
   ]);
 
-  const allBranch = filterAndGroupBranch(branch, 'all', 'main');
+  const allBranch = filterAndGroupBranch(branch, 'all', 'main', false);
   assert.equal(allBranch.files.length, 4);
   assert.deepEqual(allBranch.items.filter(i => i.kind === 'section').map(s => s.id), ['branch', 'untracked']);
+
+  const branchHideUntracked = filterAndGroupBranch(branch, 'all', 'main', true);
+  assert.equal(branchHideUntracked.files.length, 3);
+  assert.deepEqual(branchHideUntracked.items.filter(i => i.kind === 'section').map(s => s.id), ['branch']);
+  assert.ok(branchHideUntracked.files.every(f => !f.untracked));
+
   assert.equal(filterAndGroupBranch(branch, 'local', 'main').files.length, 2);
   assert.equal(filterAndGroupBranch(branch, 'committed', 'main').files.length, 1);
-  assert.equal(filterAndGroupBranch(branch, 'untracked', 'main').files.length, 1);
 });
 
 test('real git merge-base diff includes committed + staged + unstaged + untracked while excluding base commits', () => {

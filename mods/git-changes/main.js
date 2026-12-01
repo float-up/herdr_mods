@@ -8,6 +8,7 @@ import {
 } from './model.js';
 
 const RETURN_TABS = globalThis[Symbol.for('herdr.gitChanges.returnTab.v1')] ??= new Map();
+const PREFS = globalThis[Symbol.for('herdr.gitChanges.prefs.v1')] ??= { hideUntracked: false };
 
 const EMPTY_ENTRIES = { staged: [], unstaged: [], untracked: [], totalAdd: 0, totalDel: 0, limited: false };
 const EMPTY_BRANCH_ENTRIES = { files: [], totalAdd: 0, totalDel: 0, untrackedCount: 0, localTrackedCount: 0, withLocalCount: 0, committedOnlyCount: 0, limited: false };
@@ -106,6 +107,7 @@ export default class GitChanges extends View {
     this.scope = props.scope === 'branch' ? 'branch' : 'working';
     this.filter = 'all';
     this.branchFilter = 'all';
+    this.hideUntracked = Boolean(props.hideUntracked ?? PREFS.hideUntracked);
     this.baseCandidates = [];
     this.baseRef = '';
     this.mergeBase = '';
@@ -179,8 +181,8 @@ export default class GitChanges extends View {
 
   regroup() {
     this.grouped = this.scope === 'branch'
-      ? filterAndGroupBranch(this.branchEntries, this.branchFilter, this.baseRef)
-      : filterAndGroup(this.entries, this.filter);
+      ? filterAndGroupBranch(this.branchEntries, this.branchFilter, this.baseRef, this.hideUntracked)
+      : filterAndGroup(this.entries, this.filter, this.hideUntracked);
     this.listRevision++;
   }
 
@@ -231,6 +233,16 @@ export default class GitChanges extends View {
     if (!scopeChanged && this.branchFilter === next) return;
     this.scope = 'branch';
     this.branchFilter = next;
+    this.regroup();
+    const active = this.currentFile();
+    if (!active) this.selectPreferredOrFirst(prevPath, cx);
+    else cx.notify();
+  }
+
+  toggleHideUntracked(cx) {
+    const prevPath = this.currentFile()?.path ?? null;
+    this.hideUntracked = !this.hideUntracked;
+    PREFS.hideUntracked = this.hideUntracked;
     this.regroup();
     const active = this.currentFile();
     if (!active) this.selectPreferredOrFirst(prevPath, cx);
@@ -656,16 +668,19 @@ export default class GitChanges extends View {
     const rightW = Math.max(360, (this.width ?? 1120) - leftW - 2);
     const isBranch = this.scope === 'branch';
     const showBranchMeta = isBranch && Boolean(this.baseRef);
+    const untrackedCount = isBranch ? this.branchEntries.untrackedCount : this.entries.untracked.length;
+    const showHiddenUntrackedBar = this.hideUntracked && untrackedCount > 0
+      && ((isBranch && this.branchFilter === 'all') || (!isBranch && this.filter === 'all'));
     const limited = isBranch ? this.branchEntries.limited : this.entries.limited;
-    const fileListH = Math.max(100, bodyH - 40 - (showBranchMeta ? 30 : 0) - (limited ? 24 : 0));
+    const fileListH = Math.max(100, bodyH - 40 - (showBranchMeta ? 30 : 0) - (showHiddenUntrackedBar ? 28 : 0) - (limited ? 24 : 0));
     const activeFile = this.currentFile();
     const showCommitBar = Boolean(activeFile && this.fileCommit);
     const showNotice = Boolean(this.notice);
     const diffH = Math.max(100, bodyH - 42 - (showCommitBar ? 28 : 0) - (showNotice ? 26 : 0));
     const diffContentW = Math.max(rightW, Math.ceil(this.diff.longest * charW) + gutterW * 2 + 72);
     const { items, heights } = this.grouped;
-    const workingCount = this.entries.staged.length + this.entries.unstaged.length + this.entries.untracked.length;
-    const branchCount = this.branchEntries.files.length;
+    const workingCount = this.entries.staged.length + this.entries.unstaged.length + (this.hideUntracked ? 0 : this.entries.untracked.length);
+    const branchCount = this.branchEntries.files.length - (this.hideUntracked ? this.branchEntries.untrackedCount : 0);
     const activeTotalAdd = isBranch ? this.branchEntries.totalAdd : this.entries.totalAdd;
     const activeTotalDel = isBranch ? this.branchEntries.totalDel : this.entries.totalDel;
     const listError = isBranch ? (this.error || this.branchError) : this.error;
@@ -695,8 +710,8 @@ export default class GitChanges extends View {
         else if (chord === '1') { this.setFilter('all', cx); cx.stop_propagation(); }
         else if (chord === '2') { this.setFilter('staged', cx); cx.stop_propagation(); }
         else if (chord === '3') { this.setFilter('unstaged', cx); cx.stop_propagation(); }
-        else if (chord === '4') { this.setFilter('untracked', cx); cx.stop_propagation(); }
-        else if (chord === '5' || chord === 'b') { this.setScope('branch', cx); cx.stop_propagation(); }
+        else if (chord === '4' || chord === 'b') { this.setScope('branch', cx); cx.stop_propagation(); }
+        else if (chord === 'u') { this.toggleHideUntracked(cx); cx.stop_propagation(); }
       })
       .child(h_flex().h(48).flex_none().px(14).gap(10).items_center().bg(t.surface).border_b(1).border_color(t.border)
         .child(svg('mods/changes/changes.svg').size(16).flex_none().text_color(p.blue))
@@ -731,13 +746,23 @@ export default class GitChanges extends View {
             .when(!isBranch, el => el
               .child(this.filterButton('filter-all', `全部 ${workingCount}`, this.filter === 'all', p.blue, cx => this.setFilter('all', cx)))
               .child(this.filterButton('filter-staged', `已暂存 ${this.entries.staged.length}`, this.filter === 'staged', p.green, cx => this.setFilter('staged', cx)))
-              .child(this.filterButton('filter-unstaged', `未暂存 ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx)))
-              .child(this.filterButton('filter-untracked', `未跟踪 ${this.entries.untracked.length}`, this.filter === 'untracked', p.cyan, cx => this.setFilter('untracked', cx))))
+              .child(this.filterButton('filter-unstaged', `未暂存 ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx))))
             .when(isBranch, el => el
               .child(this.filterButton('bfilter-all', `全部 ${branchCount}`, this.branchFilter === 'all', p.blue, cx => this.setBranchFilter('all', cx)))
               .child(this.filterButton('bfilter-committed', `已提交 ${this.branchEntries.committedOnlyCount}`, this.branchFilter === 'committed', p.purple, cx => this.setBranchFilter('committed', cx)))
-              .child(this.filterButton('bfilter-local', `本地 ${this.branchEntries.localTrackedCount}`, this.branchFilter === 'local', p.amber, cx => this.setBranchFilter('local', cx)))
-              .child(this.filterButton('bfilter-untracked', `未跟踪 ${this.branchEntries.untrackedCount}`, this.branchFilter === 'untracked', p.cyan, cx => this.setBranchFilter('untracked', cx)))))
+              .child(this.filterButton('bfilter-local', `本地 ${this.branchEntries.localTrackedCount}`, this.branchFilter === 'local', p.amber, cx => this.setBranchFilter('local', cx))))
+            .child(div().flex_1())
+            .child(div().id('toggle-hide-untracked').px(7).h(26).flex_none().flex().items_center().rounded(6)
+              .border_1().border_color(this.hideUntracked ? alpha(p.cyanFill, '99') : t.border)
+              .bg(this.hideUntracked ? alpha(p.cyanFill, p.dark ? '30' : '1f') : t.surface)
+              .text_color(this.hideUntracked ? p.cyan : t.muted)
+              .when(this.hideUntracked, el => el.font_semibold())
+              .text_size(11).cursor_pointer().hover(s => s.bg(t.hover))
+              .tooltip(this.hideUntracked
+                ? `已筛掉 ${untrackedCount} 个 Untracked 未跟踪文件，点击恢复显示 (快捷键 U)`
+                : `点击筛掉 ${untrackedCount} 个 Untracked 未跟踪文件 (快捷键 U)`)
+              .on_click((_e, cx) => this.toggleHideUntracked(cx))
+              .child(this.hideUntracked ? '✓ 隐藏未跟踪' : '隐藏未跟踪')))
           .when(showBranchMeta, el => el.child(h_flex().h(30).flex_none().px(10).gap(6).items_center()
             .bg(alpha(p.blueFill, p.dark ? '18' : '0f')).border_b(1).border_color(t.border)
             .child(div().text_size(10).text_color(t.muted).flex_none().child('基线'))
@@ -750,6 +775,14 @@ export default class GitChanges extends View {
               .child(this.baseCandidates.length > 1 ? `${this.baseRef} ⇄` : this.baseRef))
             .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.muted)
               .child(this.aheadCount > 0 ? `${this.aheadCount} 个提交 + 本地工作区` : '0 个新提交 · 含本地工作区'))))
+          .when(showHiddenUntrackedBar, el => el.child(h_flex().h(28).flex_none().px(10).gap(8).items_center()
+            .bg(alpha(p.cyanFill, p.dark ? '18' : '10')).border_b(1).border_color(alpha(p.cyanFill, '38'))
+            .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(p.cyan)
+              .child(`已筛掉 ${untrackedCount} 个 Untracked 未跟踪文件`))
+            .child(div().id('restore-untracked').px(6).py(1).rounded(4).flex_none()
+              .border_1().border_color(alpha(p.cyanFill, '66')).bg(alpha(p.cyanFill, p.dark ? '24' : '16'))
+              .text_color(p.cyan).font_semibold().text_size(10).cursor_pointer().hover(s => s.bg(t.hover))
+              .on_click((_e, cx) => this.toggleHideUntracked(cx)).child('恢复显示'))))
           .when(limited, el => el.child(div().h(24).px(12).flex().items_center().text_size(10).text_color(p.amber).child('仅展示前 1,000 个改动文件')))
           .child(div().relative().w_full().h(fileListH).flex_none().overflow_hidden()
             .when(items.length > 0, el => el
@@ -835,7 +868,7 @@ export default class GitChanges extends View {
               .child(svg('mods/changes/changes.svg').size(28).text_color(p.blue))
               .child(div().text_size(14).font_semibold().text_color(t.foreground).child(activeFile ? '没有可显示的文本改动' : '选择左侧文件查看改动 Diff')))))))
       .child(h_flex().h(30).flex_none().px(14).gap(16).items_center().bg(t.surface).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
-        .child(div().flex_1().child('↑ ↓ 切换文件  ·  1/2/3/4 工作区（全部/暂存/未暂存/未跟踪）  ·  5 / B 分支全部改动  ·  R 刷新'))
-        .child(div().child(isBranch && this.baseRef ? `PR 视图 · 相对 ${this.baseRef}（区分 Untracked）` : '工作区视图 · 区分已暂存 / 未暂存 / Untracked')));
+        .child(div().flex_1().child('↑ ↓ 切换文件  ·  1/2/3 工作区（全部/暂存/未暂存）  ·  4 / B 分支全部改动  ·  U 隐藏未跟踪  ·  R 刷新'))
+        .child(div().child(isBranch && this.baseRef ? `PR 视图 · 相对 ${this.baseRef}（U 筛掉 Untracked）` : '工作区视图 · 支持 U 一键筛掉 Untracked')));
   }
 }
