@@ -1,0 +1,156 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import * as find from '../mods/code-search-files/find.js';
+import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
+import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-info.js';
+
+// Exercise the actual controller, with only native GPUI/Herdr calls replaced.
+const source = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
+  .replace(/^import[\s\S]*?;\n/gm, '')
+  .replace('export default class SearchFiles', 'class SearchFiles');
+const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
+  Files: class {}, ...find, buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
+});
+
+function fixture(text = 'alpha beta alpha') {
+  const view = new SearchFiles();
+  const timers = [];
+  let query = 'alpha', range = { start: 0, end: 0 }, reads = 0, inputFocus = 0;
+  Object.assign(view, {
+    file: 'test.txt', fileText: text, lineOffsets: buildLineOffsets(text), cursorLine: 1,
+    openSerial: 1, findOpen: true, findQuery: query, findViewRevision: 0,
+    findScroll: { scroll_to_item() {} }, findInput: {
+      value: () => query, set_value: value => { query = value; },
+      set_selected_range() {}, focus: () => inputFocus++,
+    },
+    code: {
+      value: () => { reads++; return text; },
+      selected_range: () => range,
+      set_selected_range: value => { range = value; },
+      focus: () => assert.fail('Search navigation must not take keyboard focus'),
+    },
+    onCursorLineChanged() {},
+  });
+  view.resetFindResults();
+  const cx = {
+    notify() {},
+    timer: { after(ms, fn) {
+      const timer = { ms, fn, cancelled: false, cancel() { this.cancelled = true; } };
+      timers.push(timer);
+      return timer;
+    } },
+  };
+  return { view, cx, timers, query: value => { query = value; },
+    reads: () => reads, range: () => range, inputFocus: () => inputFocus };
+}
+
+test('opening find reads the editor once and repairs offsets after a pending edit', () => {
+  const f = fixture('line one\nalpha');
+  f.view.fileText = 'old content';
+  f.view.lineOffsets = [0];
+  f.view.openFind(f.cx);
+  assert.equal(f.reads(), 1);
+  assert.equal(f.view.cursorLine, 2);
+  assert.equal(f.range().start, 9);
+  assert.equal(f.inputFocus(), 1);
+});
+
+test('editor change recomputation reuses the buffer already copied by the caller', () => {
+  const f = fixture();
+  f.view.recomputeFind(f.cx, { text: f.view.fileText });
+  assert.equal(f.reads(), 0);
+  assert.equal(f.view.findMatches.length, 2);
+});
+
+test('find navigation updates selection without scheduling any focus change', () => {
+  const f = fixture();
+  f.view.recomputeFind(f.cx);
+  f.view.stepFind(1, f.cx);
+  assert.equal(f.range().start, 11);
+  assert.equal(f.timers.length, 0);
+  assert.equal(f.inputFocus(), 0);
+});
+
+test('queries reuse the highlight document, and closing find preserves the editor and edits', () => {
+  const f = fixture('unsaved alpha');
+  f.view.dirty = true;
+  f.view.savedText = 'alpha';
+  f.view.recomputeFind(f.cx);
+  const document = f.view.findDocument, editor = f.view.code;
+  f.query('unsaved');
+  f.view.handleFindInputChange(f.cx);
+  assert.equal(f.view.findDocument, document);
+  assert.equal(f.reads(), 1);
+  editor.focus = () => {};
+  f.view.closeFind(f.cx);
+  assert.equal(f.view.findDocument, null);
+  assert.equal(f.view.code, editor);
+  assert.equal(f.view.dirty, true);
+  assert.equal(f.view.fileText, 'unsaved alpha');
+});
+
+test('typing a new query clears stale matches; Enter flushes the pending query once', () => {
+  const f = fixture('alpha beta ' + 'x'.repeat(200_000));
+  f.view.recomputeFind(f.cx);
+  f.query('beta');
+  f.view.handleFindInputChange(f.cx);
+  assert.equal(f.view.findMatches.length, 0);
+  assert.equal(f.timers.length, 1);
+  const before = f.reads();
+  f.view.stepFind(1, f.cx);
+  assert.equal(f.reads(), before); // The read-only find view reuses its text snapshot.
+  assert.equal(f.range().start, 6);
+  assert.equal(f.timers[0].cancelled, true);
+  assert.equal(f.view.findDebounceTimer, null);
+});
+
+test('clearing or changing options cancels the pending search', () => {
+  const f = fixture('alpha ' + 'x'.repeat(200_000));
+  f.query('ALPHA');
+  f.view.handleFindInputChange(f.cx);
+  f.view.toggleFindOption('findCase', f.cx);
+  assert.equal(f.timers[0].cancelled, true);
+  assert.equal(f.view.findMatches.length, 0);
+  f.query('alpha');
+  f.view.handleFindInputChange(f.cx);
+  f.query('');
+  const before = f.reads();
+  f.view.handleFindInputChange(f.cx);
+  assert.equal(f.timers[1].cancelled, true);
+  assert.equal(f.view.findMatches.length, 0);
+  assert.equal(f.reads(), before);
+});
+
+test('a late debounce cannot search a newly opened file or a closed find bar', () => {
+  for (const change of [view => view.openSerial++, view => { view.findOpen = false; }]) {
+    const f = fixture('x'.repeat(200_000));
+    f.query('beta');
+    f.view.handleFindInputChange(f.cx);
+    change(f.view);
+    f.timers[0].fn(f.cx);
+    assert.equal(f.reads(), 0);
+  }
+});
+
+test('native actions and mod commands share save/find/Escape guards', () => {
+  const f = fixture();
+  const calls = [];
+  f.view.openFind = () => calls.push('find');
+  f.view.closeFind = () => { calls.push('close'); f.view.findOpen = false; };
+  f.view.toggleBlameMode = () => calls.push('blame');
+  f.view.saveFile = () => calls.push('save');
+  assert.equal(f.view.handleCommand('code-search-files.find', f.cx), true);
+  assert.equal(f.view.handleCommand('find', f.cx), true);
+  f.view.blameMode = true;
+  assert.equal(f.view.handleCommand('escape', f.cx), true);
+  assert.equal(f.view.handleCommand('escape', f.cx), true);
+  assert.equal(f.view.handleCommand('save', f.cx), false);
+  f.view.blameMode = false;
+  assert.equal(f.view.handleCommand('save', f.cx), true);
+  assert.equal(f.view.handleCommand('toggle-case', f.cx), false);
+  f.view.file = null;
+  assert.equal(f.view.handleCommand('find', f.cx), false);
+  assert.deepEqual(calls, ['find', 'find', 'close', 'blame', 'save']);
+});

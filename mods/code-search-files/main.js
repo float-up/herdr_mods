@@ -3,11 +3,16 @@
 // real-time per-line Git Blame, toggleable full-file Blame view, and clickable
 // GitLab MR / GitHub PR links.
 import Files from './upstream.js';
-import { Editor, EditorState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
-import { appHome, layout, run, shared, setShared, spaces, readTextFile, writeTextFile, exec, theme, settings, window, checking } from 'herdr';
+import { Editor, EditorState, Input, InputState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
+import { appHome, layout, run, shared, setShared, spaces, readTextFile, writeTextFile, exec, theme, settings, window, checking, nextCommand } from 'herdr';
 import { div, svg } from 'gpui-kit';
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
+import { buildFindDocument, findDocumentLine, findLineParts } from './find-view.js';
+import { editorSyntax } from './syntax.js';
+import {
+  findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
+} from './find.js';
 import {
   GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES, ZERO_SHA,
   parseDotEnv, applyMrBaseUrl, computeBlamePanelWidth,
@@ -21,6 +26,17 @@ import {
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
+// EditorState and InputState add a deeper `Input` key context. Bind at that
+// depth too: otherwise native input::Search / input::Escape wins before our
+// outer action or on_key_down handler can receive Cmd+F / Esc.
+const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input)';
+const FILES_SHORTCUTS = [
+  ['cmd-f', 'find'], ['ctrl-f', 'find'],
+  ['cmd-g', 'find-next'], ['f3', 'find-next'], ['shift-f3', 'find-prev'],
+  ['escape', 'escape'], ['cmd-s', 'save'], ['ctrl-s', 'save'],
+  ['alt-c', 'toggle-case'], ['alt-w', 'toggle-word'], ['alt-r', 'toggle-regex'],
+];
+const FILES_COMMANDS = [...new Set(FILES_SHORTCUTS.map(([, command]) => command))];
 
 function findLayoutNode(node, id) {
   if (node?.id === id) return node;
@@ -120,16 +136,76 @@ export default class SearchFiles extends Files {
     this.blameOn = null;
     this.blameScroll = VirtualListScrollHandle.new();
     this.blameHandle = cx.focus_handle();
+    this.rootHandle = cx.focus_handle();
+    this.restoringFromRefresh = false;
+    this.findOpen = false;
+    this.findQuery = '';
+    this.findCase = false;
+    this.findWord = false;
+    this.findRegex = false;
+    this.resetFindResults();
+    this.findDebounceTimer = null;
+    this.findInput = null;
+    this.findDocument = null;
+    this.findViewRevision = 0;
+    this.findScroll = VirtualListScrollHandle.new();
     if (!checking()) {
       super.init(props, cx);
+      this.findInput = InputState.new({ placeholder: '在当前文件中查找…' });
+      this.findInput.on('change', (_ev, cx) => this.handleFindInputChange(cx));
+      this.findInput.on('submit', (ev, cx) => this.stepFind(ev?.shift ? -1 : 1, cx));
       cx.timer.every(160, cx => this.syncCursorLine(cx));
+      cx.bind_keys(FILES_SHORTCUTS.map(([keystroke, command]) => ({
+        keystroke, action: `code-search-files.${command}`, context: FILES_KEY_CONTEXT,
+      })));
+      cx.spawn(async cx => {
+        for (;;) this.handleCommand(await nextCommand(), cx);
+      });
+    }
+  }
+
+  // Native shortcuts and nextCommand use the same behavior and guards.
+  handleCommand(command, cx) {
+    command = command.replace(/^code-search-files\./, '');
+    if (command === 'focus') {
+      if (this.findOpen) this.findInput?.focus();
+      else if (this.blameMode) this.blameHandle.focus();
+      else if (this.code) this.code.focus();
+      else this.rootHandle.focus();
+      return true;
+    }
+    if (!this.file) return false;
+    switch (command) {
+      case 'find': this.openFind(cx); return true;
+      case 'find-next': this.stepFind(1, cx); return true;
+      case 'find-prev': this.stepFind(-1, cx); return true;
+      case 'save':
+        if (this.blameMode) return false;
+        this.saveFile(cx);
+        return true;
+      case 'escape':
+        if (this.findOpen) this.closeFind(cx);
+        else if (this.blameMode) this.toggleBlameMode(cx);
+        else return false;
+        return true;
+      default: {
+        const option = { 'toggle-case': 'findCase', 'toggle-word': 'findWord', 'toggle-regex': 'findRegex' }[command];
+        if (!option || !this.findOpen) return false;
+        this.toggleFindOption(option, cx);
+        return true;
+      }
     }
   }
 
   refresh(cx) {
     // Never wipe an open file with unsaved edits when terminal cwd/tab/space changes.
     if (this.file && this.dirty) return;
-    super.refresh(cx);
+    this.restoringFromRefresh = true;
+    try {
+      super.refresh(cx);
+    } finally {
+      this.restoringFromRefresh = false;
+    }
   }
 
   close() {
@@ -138,6 +214,11 @@ export default class SearchFiles extends Files {
     this.changeDebounceTimer = null;
     this.saveNoticeTimer?.cancel();
     this.saveNoticeTimer = null;
+    this.cancelFindSearch();
+    this.findInput?.release();
+    this.findInput = null;
+    this.findDocument = null;
+    this.findScroll.release();
     this.code?.release();
     this.code = null;
   }
@@ -184,6 +265,13 @@ export default class SearchFiles extends Files {
     this.changeDebounceTimer = null;
     this.saveNoticeTimer?.cancel();
     this.saveNoticeTimer = null;
+    this.cancelFindSearch();
+    if (!path) {
+      this.findOpen = false;
+    }
+    this.resetFindResults();
+    this.findDocument = null;
+    this.findViewRevision++;
     if (!path || !request?.blame) this.restorePanelAfterBlame();
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
     this.fileAbsolute = null;
@@ -214,6 +302,7 @@ export default class SearchFiles extends Files {
     this.blameTarget = null;
     this.blameOn = null;
     const serial = this.openSerial = (this.openSerial ?? 0) + 1;
+    const shouldFocus = request ? request.focus !== false : !this.restoringFromRefresh;
     if (!path || !cx) return;
     const context = this.context, on = request ? request.on : this.on;
     const absolute = path.startsWith('/') ? path : `${this.root}/${path}`;
@@ -237,8 +326,7 @@ export default class SearchFiles extends Files {
         const lang = { ts: 'js', tsx: 'js', jsx: 'js', h: 'cpp', cc: 'cpp', cxx: 'cpp' };
         this.code = EditorState.new({ language: lang[ext] ?? ext, readonly: false,
           value: text, font_family: settings().font_family,
-          syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4,
-            type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+          syntax: editorSyntax(t) });
         this.code.on('change', (_ev, cx) => this.handleEditorChange(cx));
         if (request) {
           if (request.line != null && Number(request.line) >= 1) {
@@ -246,7 +334,11 @@ export default class SearchFiles extends Files {
           } else {
             this.code.set_selected_range({ start: 0, end: 0 });
           }
-          if (request.focus !== false) this.code.focus();
+        }
+        if (shouldFocus && this.findOpen) this.findInput.focus();
+        else if (shouldFocus && !this.blameMode) this.code.focus();
+        if (this.findOpen) {
+          this.recomputeFind(cx, { text, skipNotify: true });
         }
         if (target) {
           if (this.blameMode || (this.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES)) {
@@ -460,7 +552,7 @@ export default class SearchFiles extends Files {
   }
 
   syncCursorLine(cx) {
-    if (!this.file || !this.code || this.blameMode) return;
+    if (!this.file || !this.code || this.blameMode || this.findOpen) return;
     if (window()?.visible === false) return;
     const panel = findLayoutNode(layout(), 'panel');
     if (panel?.hidden) return;
@@ -494,6 +586,7 @@ export default class SearchFiles extends Files {
 
   toggleBlameMode(cx) {
     if (!this.file) return;
+    if (this.findOpen) this.closeFind(cx);
     this.blameMode = !this.blameMode;
     if (this.blameMode) {
       this.expandPanelForBlame();
@@ -556,7 +649,7 @@ export default class SearchFiles extends Files {
         .text_color(selected ? p.blue : t.muted).when(selected, el => el.font_semibold())
         .child(String(row.line)))
       .child(div().flex_1().min_w(0).pl(10).whitespace_nowrap()
-        .text_color(selected ? t.foreground : t.foreground).child(row.text));
+        .text_color(t.foreground).child(row.text));
   }
 
   commitBar(t, p) {
@@ -658,6 +751,10 @@ export default class SearchFiles extends Files {
       let notify = wasDirty !== nextDirty;
       if (this.pendingAction && !nextDirty) {
         this.pendingAction = null;
+        notify = true;
+      }
+      if (this.findOpen) {
+        this.recomputeFind(cx, { text: value, skipNotify: true });
         notify = true;
       }
       if (notify) cx.notify();
@@ -793,6 +890,269 @@ export default class SearchFiles extends Files {
     }
   }
 
+  openFind(cx) {
+    if (!this.file || !this.findInput) return;
+    const text = this.currentSearchText();
+    if (!this.blameMode && this.code) {
+      try {
+        const range = this.code.selected_range();
+        const seed = extractSeedQuery(text, range);
+        if (seed) {
+          this.findQuery = seed;
+          this.findInput.set_value(seed);
+        }
+      } catch { /* ignore */ }
+    }
+    this.findOpen = true;
+    this.recomputeFind(cx, { text, jump: true, skipNotify: true });
+    if (this.findIndex < 0) this.findScroll.scroll_to_item(Math.max(0, this.cursorLine - 1), 'center');
+    this.findInput.focus();
+    const len = this.findQuery.length;
+    if (len > 0) {
+      try { this.findInput.set_selected_range({ start: 0, end: len }); } catch { /* ignore */ }
+    }
+    cx.notify();
+  }
+
+  closeFind(cx) {
+    this.cancelFindSearch();
+    if (!this.findOpen) return;
+    this.findOpen = false;
+    this.findDocument = null;
+    if (this.blameMode) {
+      this.blameHandle.focus();
+    } else if (this.code) {
+      this.code.focus();
+    }
+    cx.notify();
+  }
+
+  currentSearchText() {
+    if (!this.blameMode && this.code) {
+      try {
+        const text = this.code.value();
+        // Cmd+F can arrive before the editor's change debounce has rebuilt offsets.
+        if (text !== this.fileText) {
+          this.fileText = text;
+          this.lineOffsets = buildLineOffsets(text);
+        }
+        return text;
+      } catch { /* fall back to cached fileText */ }
+    }
+    return this.fileText ?? '';
+  }
+
+  handleFindInputChange(cx) {
+    if (!this.findInput) return;
+    let nextQuery = '';
+    try { nextQuery = this.findInput.value(); } catch { return; }
+    if (nextQuery === this.findQuery) return;
+    this.findQuery = nextQuery;
+    this.cancelFindSearch();
+
+    const textLen = (this.fileText ?? '').length;
+    if (!nextQuery || textLen < 200_000) {
+      this.recomputeFind(cx, { jump: true });
+    } else {
+      // Never navigate results from the previous query while a new one is pending.
+      this.resetFindResults();
+      const serial = this.openSerial;
+      this.findDebounceTimer = cx.timer.after(60, cx => {
+        this.findDebounceTimer = null;
+        if (serial !== this.openSerial || !this.findOpen) return;
+        this.recomputeFind(cx, { jump: true });
+      });
+      cx.notify();
+    }
+  }
+
+  cancelFindSearch() {
+    this.findDebounceTimer?.cancel();
+    this.findDebounceTimer = null;
+  }
+
+  resetFindResults() {
+    this.findMatches = [];
+    this.findIndex = -1;
+    this.findTruncated = false;
+    this.findError = null;
+  }
+
+  toggleFindOption(key, cx) {
+    this[key] = !this[key];
+    this.recomputeFind(cx, { jump: true, skipNotify: true });
+    if (this.findInput) this.findInput.focus();
+    cx.notify();
+  }
+
+  recomputeFind(cx, { text, jump = false, skipNotify = false } = {}) {
+    this.cancelFindSearch();
+    text ??= this.findDocument?.text ?? this.currentSearchText();
+    if (this.findOpen && this.findDocument?.text !== text) {
+      this.findDocument = buildFindDocument(text, this.lineOffsets, this.file);
+      this.findViewRevision++;
+    }
+    const res = findMatches(text, this.findQuery, {
+      caseSensitive: this.findCase,
+      wholeWord: this.findWord,
+      regex: this.findRegex,
+    });
+    this.findMatches = res.matches;
+    this.findTruncated = res.truncated;
+    this.findError = res.error;
+
+    let cursorOffset = 0;
+    if (!this.blameMode && this.code) {
+      try { cursorOffset = this.code.selected_range()?.start ?? 0; } catch { /* ignore */ }
+    } else {
+      cursorOffset = this.lineOffsets[Math.max(0, this.cursorLine - 1)] ?? 0;
+    }
+    this.findIndex = nearestMatchIndex(this.findMatches, cursorOffset);
+    if (jump && this.findIndex >= 0) {
+      this.jumpToFindMatch(this.findIndex, cx);
+    }
+    if (!skipNotify) cx.notify();
+  }
+
+  stepFind(delta, cx) {
+    if (!this.findOpen) {
+      this.openFind(cx);
+      return;
+    }
+    if (this.findDebounceTimer) {
+      this.recomputeFind(cx, { jump: true });
+      return;
+    }
+    if (!this.findQuery || this.findMatches.length === 0) return;
+    this.findIndex = stepMatchIndex(this.findMatches.length, this.findIndex, delta);
+    this.jumpToFindMatch(this.findIndex, cx);
+    cx.notify();
+  }
+
+  jumpToFindMatch(index, cx) {
+    const match = this.findMatches[index];
+    if (!match) return;
+    const line = offsetToLine(this.lineOffsets, match.start);
+    if (this.findOpen) this.findScroll.scroll_to_item(Math.max(0, line - 1), 'center');
+    if (!this.blameMode && this.code) {
+      try {
+        // The native selection API scrolls to the match without changing focus.
+        this.code.set_selected_range({ start: match.start, end: match.end });
+      } catch { /* ignore */ }
+      if (line !== this.cursorLine) {
+        this.cursorLine = line;
+        this.onCursorLineChanged(cx);
+      }
+    } else if (this.blameMode) {
+      this.cursorLine = line;
+      this.blameScroll.scroll_to_item(Math.max(0, line - 1));
+      this.onCursorLineChanged(cx);
+    }
+  }
+
+  findBar(t, p) {
+    if (!this.findOpen || !this.findInput) return null;
+    const countText = this.findDebounceTimer ? '…' : formatMatchCount(this.findMatches, this.findIndex, {
+      query: this.findQuery,
+      truncated: this.findTruncated,
+      error: this.findError,
+    });
+    const noHit = Boolean(this.findQuery && !this.findDebounceTimer && !this.findError && this.findMatches.length === 0);
+    const hasMatches = this.findMatches.length > 0;
+    const optBtn = (id, label, active, tip, key) => div().id(id).h(24).px(6).flex_none()
+      .flex().items_center().justify_center().rounded(5).text_size(11).font_semibold().cursor_pointer()
+      .border_1().border_color(active ? alpha(p.blueFill, '99') : t.border)
+      .bg(active ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
+      .text_color(active ? p.blue : t.muted)
+      .hover(s => s.bg(t.hover).when(!active, h => h.text_color(t.foreground)))
+      .tooltip(tip)
+      .on_click((_e, cx) => this.toggleFindOption(key, cx))
+      .child(label);
+
+    return h_flex().id('files-find-bar').h(38).flex_none().px(10).gap(6).items_center()
+      .bg(t.surface).border_b(1).border_color(t.border).text_size(12)
+      .child(div().flex_1().min_w(100).h(26).rounded(6).overflow_hidden()
+        .bg(t.background).border_1()
+        .border_color(this.findError ? alpha(p.redFill, 'aa') : noHit ? alpha(p.amberFill, '88') : t.border)
+        .child(Input.new(this.findInput).w_full().h_full().text_size(12)))
+      .child(optBtn('files-find-case', 'Aa', this.findCase, '区分大小写 (Alt+C)', 'findCase'))
+      .child(optBtn('files-find-word', 'ab', this.findWord, '全词匹配 (Alt+W)', 'findWord'))
+      .child(optBtn('files-find-regex', '.*', this.findRegex, '正则表达式 (Alt+R)', 'findRegex'))
+      .when(Boolean(countText), el => el.child(div().id('files-find-count').flex_none().px(4)
+        .text_size(11).font_semibold()
+        .text_color(this.findError ? p.red : noHit ? p.amber : t.muted)
+        .when(Boolean(this.findError), e => e.tooltip(this.findError))
+        .child(countText)))
+      .child(div().id('files-find-prev').w(24).h(24).flex_none().flex().items_center().justify_center().rounded(5)
+        .border_1().border_color(t.border).bg(t.raised)
+        .text_color(hasMatches ? t.foreground : t.dim)
+        .when(hasMatches, e => e.cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.stepFind(-1, cx)))
+        .tooltip('上一个匹配 (Shift+Enter / Shift+F3)')
+        .child('↑'))
+      .child(div().id('files-find-next').w(24).h(24).flex_none().flex().items_center().justify_center().rounded(5)
+        .border_1().border_color(t.border).bg(t.raised)
+        .text_color(hasMatches ? t.foreground : t.dim)
+        .when(hasMatches, e => e.cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.stepFind(1, cx)))
+        .tooltip('下一个匹配 (Enter / F3 / ⌘G)')
+        .child('↓'))
+      .child(div().id('files-find-close').w(24).h(24).flex_none().flex().items_center().justify_center().rounded(5)
+        .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip('关闭查找 (Esc)')
+        .on_click((_e, cx) => this.closeFind(cx))
+        .child('✕'));
+  }
+
+  findView(t, p, font, fontSize, height) {
+    const doc = this.findDocument;
+    if (!doc) return div().h(height).child('正在加载文件…');
+    const rowH = Math.ceil(fontSize * 1.75), charW = fontSize * 0.64;
+    const gutterW = Math.ceil(doc.gutterChars * charW) + 18;
+    const width = Math.max(this.width - 2, gutterW + doc.longest * charW + 40);
+    const syntax = editorSyntax(t);
+    return div().id('files-find-view').relative().w_full().h(height).flex_none().overflow_hidden()
+      .font_family(font).text_size(fontSize)
+      .child(div().id('files-find-x').w_full().h(height).overflow_x_scrollbar()
+        .child(div().w_full().min_w(width).h(height)
+          .child(v_virtual_list('files-find-lines', doc.offsets.length, rowH,
+            i => `${this.findViewRevision}:${i}`,
+            range => Array.from({ length: range.end - range.start }, (_, offset) => {
+              const i = range.start + offset, line = findDocumentLine(doc, i);
+              const parts = findLineParts(line, this.findMatches, doc.syntax);
+              const selected = parts.some(part => part.matchIndex >= 0 && part.matchIndex === this.findIndex);
+              return h_flex().w_full().h(rowH).items_center().bg(selected ? p.selectedBg : t.background)
+                .child(div().w(gutterW).h_full().flex_none().flex().items_center().justify_end().pr(8)
+                  .border_r(1).border_color(t.border).text_color(selected ? p.blue : t.dim).child(String(i + 1)))
+                .child(h_flex().h_full().items_center().pl(10).whitespace_nowrap()
+                  .children(parts.map(part => div().flex_none()
+                    .text_color(syntax[part.kind] ?? t.foreground)
+                    .when(part.matchIndex >= 0, el => el
+                      .bg(part.matchIndex === this.findIndex ? (p.dark ? '#68421c' : '#ffd49b') : (p.dark ? '#4b461c' : '#fff0a1'))
+                      .border_b(2).border_color(part.matchIndex === this.findIndex ? '#ff9e43' : '#d4af28'))
+                    .child(part.text || ' '))));
+            }))
+            .track_scroll(this.findScroll).w_full().h(height)
+            .on_item_click((key, cx) => {
+              const [revision, index] = key.split(':').map(Number);
+              if (revision !== this.findViewRevision || !this.findOpen) return;
+              if (!this.findDocument || index < 0 || index >= this.findDocument.offsets.length) return;
+              const line = findDocumentLine(this.findDocument, index);
+              const matchIndex = findLineParts(line, this.findMatches).find(part => part.matchIndex >= 0)?.matchIndex ?? -1;
+              if (matchIndex >= 0) {
+                this.findIndex = matchIndex;
+                this.jumpToFindMatch(matchIndex, cx);
+              } else {
+                this.cursorLine = index + 1;
+                this.code?.set_selected_range({ start: line.start, end: line.start });
+                this.onCursorLineChanged(cx);
+              }
+              this.findInput.focus();
+              cx.notify();
+            }))))
+      .child(Scrollbar.vertical('files-find-lines').viewport_from_layout().absolute().inset_0());
+  }
+
   editBanner(t, p) {
     if (this.saveConflict) {
       return h_flex().id('files-conflict-banner').h(36).flex_none().px(12).gap(8).items_center()
@@ -884,7 +1244,9 @@ export default class SearchFiles extends Files {
             this.code.set_selected_range(matchRange(text, Number(request.line), Number(request.column) || 1));
           }
           if (request.blame && !this.blameMode) this.requestAction({ type: 'blame' }, cx);
+          else if (request.focus !== false && this.findOpen) this.findInput.focus();
           else if (request.focus !== false && !this.blameMode) this.code.focus();
+          if (this.findOpen) this.findScroll.scroll_to_item(Math.max(0, this.cursorLine - 1), 'center');
           cx.notify();
           return;
         }
@@ -901,11 +1263,13 @@ export default class SearchFiles extends Files {
     const fontSize = Math.min(14, Math.max(11, Number(cfg.font_size) || 12));
     const rowH = Math.ceil(fontSize * 1.75);
     const charW = fontSize * 0.64;
+    const findBar = this.findBar(t, p);
+    const findBarH = findBar ? 38 : 0;
     const banner = this.editBanner(t, p);
     const bannerH = banner ? 36 : 0;
     const bar = this.commitBar(t, p);
     const barH = bar ? 34 : 0;
-    const bodyH = Math.max(120, (this.height ?? 720) - 42 - bannerH - barH);
+    const bodyH = Math.max(120, (this.height ?? 720) - 42 - findBarH - bannerH - barH);
     const blameColW = Math.min(240, Math.max(180, Math.round((this.width ?? 760) * 0.30)));
     const gutterW = Math.ceil(this.blameRows.gutterChars * charW) + 14;
     const blameContentW = Math.max((this.width ?? 760) - 2, blameColW + gutterW + Math.ceil(this.blameRows.longest * charW) + 32);
@@ -915,15 +1279,16 @@ export default class SearchFiles extends Files {
     const fileName = parts.pop() ?? this.file;
     const fileDir = parts.join('/');
 
-    return v_flex().id('files').size_full().min_h(0).rounded(10).overflow_hidden()
+    let root = v_flex().id('files').size_full().min_h(0).rounded(10).overflow_hidden()
       .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
-      .on_key_down((event, cx) => {
-        const chord = event.keystroke ?? event.key;
-        if ((chord === 'cmd-s' || chord === 'ctrl-s') && this.file && !this.blameMode) {
-          cx.stop_propagation();
-          this.saveFile(cx);
-        }
-      })
+      .key_context('CodeSearchFiles').track_focus(this.rootHandle);
+    for (const command of FILES_COMMANDS) {
+      root = root.on_action(`code-search-files.${command}`, (_ev, cx) => {
+        if (this.handleCommand(command, cx)) cx.stop_propagation();
+        else cx.propagate();
+      });
+    }
+    return root
       .on_size_change((size, cx) => {
         const zoom = settings().zoom ?? 1;
         const height = Math.round(size.height / zoom);
@@ -963,6 +1328,14 @@ export default class SearchFiles extends Files {
             .tooltip('放弃未保存修改并恢复到上次保存内容')
             .on_click((_e, cx) => this.revertFile(cx))
             .child('还原'))))
+        .when(Boolean(this.code), el => el.child(div().id('files-toggle-find').px(7).h(24).flex_none().flex().items_center().rounded(6)
+          .border_1().border_color(this.findOpen ? alpha(p.blueFill, '99') : t.border)
+          .bg(this.findOpen ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
+          .text_color(this.findOpen ? p.blue : t.muted)
+          .font_semibold().text_size(11).cursor_pointer().hover(s => s.bg(t.hover).when(!this.findOpen, h => h.text_color(t.foreground)))
+          .tooltip('在当前文件中查找 (⌘F / Ctrl+F)')
+          .on_click((_e, cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx))
+          .child('查找')))
         .when(showBlameBtn, el => el.child(div().id('files-toggle-blame').px(8).h(24).flex_none().flex().items_center().rounded(6)
           .border_1().border_color(this.blameMode ? alpha(p.blueFill, '99') : t.border)
           .bg(this.blameMode ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
@@ -971,17 +1344,18 @@ export default class SearchFiles extends Files {
           .tooltip(this.blameMode ? '切回代码编辑器视图（支持编辑与语法高亮）' : '切换整页逐行 Git Blame 视图')
           .on_click((_e, cx) => this.blameMode ? this.toggleBlameMode(cx) : this.requestAction({ type: 'blame' }, cx))
           .child(this.blameMode ? '✓ Blame' : 'Blame'))))
+      .when(Boolean(findBar), el => el.child(findBar))
       .when(Boolean(banner), el => el.child(banner))
-      .when(!this.blameMode, el => el.child(this.code
+      .when(this.findOpen, el => el.child(this.findView(t, p, font, fontSize, bodyH)))
+      .when(!this.findOpen && !this.blameMode, el => el.child(this.code
         ? Editor.new(this.code).font_family(font).text_size(fontSize).flex_1().min_h(0)
         : div().flex_1().p(12).text_color(t.muted).child(this.fileError || 'Loading file…')))
-      .when(this.blameMode, el => el.child(div().id('files-blame-view').relative().w_full().h(bodyH).flex_none()
+      .when(!this.findOpen && this.blameMode, el => el.child(div().id('files-blame-view').relative().w_full().h(bodyH).flex_none()
         .overflow_hidden().font_family(font).text_size(fontSize).track_focus(this.blameHandle)
         .on_key_down((event, cx) => {
           const chord = event.keystroke ?? event.key;
           if (chord === 'down') { this.stepBlameLine(1, cx); cx.stop_propagation(); }
           else if (chord === 'up') { this.stepBlameLine(-1, cx); cx.stop_propagation(); }
-          else if (chord === 'escape') { this.toggleBlameMode(cx); cx.stop_propagation(); }
         })
         .when(this.blameLoading && !this.blameRows.rows.length, e => e.child(v_flex().size_full().items_center().justify_center()
           .child(div().text_size(13).text_color(t.muted).child('正在加载逐行 Git Blame…'))))
