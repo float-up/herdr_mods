@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from agents_patch import patch_agents
 from cli_installer import sync_cli
+from keys_installer import install_keys
 from status_patch import patch_status
 from tabs_patch import patch_tabs
 
@@ -50,6 +51,9 @@ subprocess.run(["herdr-app", "check", str(source)], check=True)
 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 backup = home / "code-search-backups" / stamp
 backup.mkdir(parents=True)
+# Herdr rebuilds its keymap when keys.json changes, dropping cx.bind_keys.
+# Apply keys before the checked module copies; Files must initialize after it.
+install_keys(home, backup)
 if destination.exists():
     if not (destination / ".herdr-code-search-owned").exists():
         raise SystemExit("Mod name is already taken; refusing to overwrite")
@@ -159,6 +163,12 @@ for name in ('main.js', 'model.js', 'mod.json'):
 (scratch_close_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(scratch_close_destination)], check=True)
 
+# Retire only our obsolete Cmd+F router, keeping a restorable backup.
+# Files handles its own native focus path; no global/terminal popup is needed.
+legacy_find = home / 'mods/files-find'
+if (legacy_find / '.herdr-code-search-owned').is_file():
+    shutil.move(str(legacy_find), str(backup / 'files-find'))
+
 toast_source = source.parent / 'system-toast'
 toast_destination = home / 'mods/system-toast'
 subprocess.run(['herdr-app', 'check', str(toast_source)], check=True)
@@ -230,6 +240,12 @@ else:
 for file in files_source.iterdir():
     if file.is_file():
         shutil.copy2(file, files_mod / file.name)
+files_manifest_path = files_mod / 'mod.json'
+if files_manifest_path.exists():
+    files_manifest = json.loads(files_manifest_path.read_text())
+    if not files_manifest.get('focusable'):
+        files_manifest['focusable'] = True
+        files_manifest_path.write_text(json.dumps(files_manifest, indent=2) + '\n')
 repo_env = source.parent.parent / '.env'
 if repo_env.is_file():
     target_env = files_mod / '.env'
@@ -312,90 +328,6 @@ if tree.get('toast') in (None, '', 'toast'):
     tree['toast'] = 'system-toast'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
-keys_file = home / "keys.json"
-keys = json.loads(keys_file.read_text()) if keys_file.exists() else {}
-bindings = keys.setdefault("global", {})
-action = "mod.open:code-search"
-for key in ("cmd-shift-f", "ctrl-shift-f"):
-    # No replacement of an existing binding in any applicable section.
-    conflicts = [section for section, values in keys.items()
-                 if key in values and values[key] != action]
-    if conflicts:
-        print("Shortcut skipped:", key, "already bound in", conflicts)
-    else:
-        bindings[key] = action
-# Cmd-P is explicitly requested for Quick Open; migrate the shipped picker only.
-# Preserve unrelated custom bindings, including more-specific sections.
-file_action = 'mod.open:file-search'
-conflicts = [section for section, values in keys.items() if 'cmd-p' in values
-             and values['cmd-p'] != file_action
-             and not (section == 'global' and values['cmd-p'] == 'mod.open:picker')]
-if conflicts:
-    print('Shortcut skipped: cmd-p already customized in', conflicts)
-else:
-    bindings['cmd-p'] = file_action
-picker_action = 'mod.open:picker'
-conflicts = [section for section, values in keys.items()
-             if 'cmd-alt-p' in values and values['cmd-alt-p'] != picker_action]
-if conflicts:
-    print('Shortcut skipped: cmd-alt-p already customized in', conflicts)
-else:
-    bindings['cmd-alt-p'] = picker_action
-panel_action = 'mod.open:files-panel'
-conflicts = [section for section, values in keys.items()
-             if 'cmd-shift-e' in values and values['cmd-shift-e'] != panel_action]
-if conflicts:
-    print('Shortcut skipped: cmd-shift-e already customized in', conflicts)
-else:
-    bindings['cmd-shift-e'] = panel_action
-git_action = 'mod.open:git-changes'
-for key in ('cmd-shift-g', 'ctrl-shift-g'):
-    conflicts = [section for section, values in keys.items()
-                 if key in values and values[key] != git_action]
-    if conflicts:
-        print('Shortcut skipped:', key, 'already customized in', conflicts)
-    else:
-        bindings[key] = git_action
-notes_action = 'mod.open:sticky-notes'
-if bindings.get('cmd-shift-m') == notes_action:
-    del bindings['cmd-shift-m']
-conflicts = [section for section, values in keys.items()
-             if 'cmd-shift-n' in values and values['cmd-shift-n'] != notes_action]
-if conflicts:
-    print('Shortcut skipped: cmd-shift-n already customized in', conflicts)
-else:
-    bindings['cmd-shift-n'] = notes_action
-# Inside the notepad, ⌘N / ⌘W / Esc act on notes instead of spaces/tabs/closing immediately.
-notes_keys = keys.setdefault('mod:sticky-notes', {})
-for key, value in (('cmd-n', 'sticky-notes.new'), ('cmd-w', 'sticky-notes.close-note'), ('escape', 'sticky-notes.escape')):
-    if notes_keys.get(key, value) != value:
-        print('Shortcut skipped:', key, 'already customized in mod:sticky-notes')
-    else:
-        notes_keys[key] = value
-# Floating scratch terminal: ⌘⇧\ to open/focus, ⌘W inside terminal/titlebar to destroy.
-scratch_action = 'mod.open:scratch-terminal'
-conflicts = [section for section, values in keys.items()
-             if 'cmd-shift-\\' in values and values['cmd-shift-\\'] != scratch_action]
-if conflicts:
-    print('Shortcut skipped: cmd-shift-\\ already customized in', conflicts)
-else:
-    bindings['cmd-shift-\\'] = scratch_action
-terminal_keys = keys.setdefault('terminal', {})
-scratch_close_action = 'mod.open:scratch-close'
-if terminal_keys.get('cmd-w', scratch_close_action) != scratch_close_action:
-    print('Shortcut skipped: cmd-w already customized in terminal')
-else:
-    terminal_keys['cmd-w'] = scratch_close_action
-scratch_mod_keys = keys.setdefault('mod:scratch-terminal', {})
-if scratch_mod_keys.get('cmd-w', 'scratch-terminal.close') != 'scratch-terminal.close':
-    print('Shortcut skipped: cmd-w already customized in mod:scratch-terminal')
-else:
-    scratch_mod_keys['cmd-w'] = 'scratch-terminal.close'
-if keys_file.exists():
-    shutil.copy2(keys_file, backup / "keys.json")
-temporary = home / "keys.code-search.tmp"
-temporary.write_text(json.dumps(keys, indent=2, ensure_ascii=False) + "\n")
-temporary.replace(keys_file)
 subprocess.run(["herdr-app", "check", str(destination)], check=True)
 sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 sync_cli(hget_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)

@@ -14,6 +14,7 @@
 - 新增 **⌘P 文件模糊搜索**：文件名/路径的连续片段或顺序字符缩写，空格分词全部匹配；文件名匹配优先。回车或点击仍走 Files 联动，不跳到外部编辑器。用户明确授权将官方 `cmd-p` picker 迁移为文件搜索，原 picker 保留命令面板入口；无关自定义绑定不覆盖。
 - 用户补充要求：空输入（含纯空格）不启动搜索，打开面板也不枚举文件；清空输入立即取消任务并清空结果。原 picker 快捷键改为 **Cmd+Option+P**，Herdr 配置键名为 `cmd-alt-p`。
 - **Cmd+Shift+E** 切换 Files：Files 可见且 panel-body.active 为 files 时 hide；其他情况先 select Files 再 show。`files-panel` 瞬时入口执行后关闭自身。不要只 toggle panel（可能仍显示 Changes），也不要向隐藏 Files 发送 mod command（只送达可见实例）。
+- **Files 当前文件内查找**：正文内 `⌘F` / `Ctrl+F` 或顶栏「查找」打开并聚焦搜索框；支持选区预填、大小写、全词、正则、循环跳转与 Blame 视图，`Esc` 关闭后回到正文。搜索已加载文本（含未保存编辑），UTF-16 偏移，最多 5,000 个匹配，无额外 worker。Herdr 0.1.18 的 `EditorState` / `InputState` 有更深层的 `Input` key context，`cx.bind_keys` 必须使用 `CodeSearchFiles || (CodeSearchFiles > Input)`，仅根节点 `CodeSearchFiles` 或 `on_key_down` 会被原生 `input::Search` / `input::Escape` 抢先。重载 `keys.json` 会清掉 `cx.bind_keys`：安装器先合并键位再加载模块，内容不变时禁止重写 keys 文件；手动修改键位后需要重新加载 Files 模块。`mod:code-search-files` 保留直接命令入口；原生 action 与模块命令统一由 `handleCommand` 处理，不再重复维护 `on_key_down` 分支。查找时切换为全文高亮虚拟列表：普通命中黄色、当前命中橙色，复用原文本和行偏移，只对可见行生成高亮片段；通过固定版本 highlight.js 11.11.1 的纯 JS token emitter 保留文件语法配色，搜索背景不覆盖语法前景色，两种视图共用 `editorSyntax` 色表，C/C++ 基础类型与存储修饰符（int/char/const/static 等）按原生 storage→keyword 规则用紫色、类名保持黄色；两套解析器仍有细粒度分类差异，不能宣称所有语言 token 与原生完全一致。文本快照变化才重新分词，最多 60,000 个语法 span（含 BSD 许可与可复现构建脚本，运行时无 Node/DOM/远端依赖），按 UTF-16 正确处理 Tab/CRLF/跨行/零宽匹配；原生编辑器实例与未保存修改保留，Esc 返回原编辑器（从 Blame 进入时返回 Blame）。GPUI 0.1.18 编辑器失焦后不绘制选区，且未开放持久高亮 API，不能只用 `set_selected_range` 代替可见高亮；匹配跳转同时滚动虚拟列表并设置原编辑器选区，禁止用延时 focus 抢回焦点；大文件查询防抖期间清空旧结果，Enter 先执行待搜索查询；已复制的编辑器文本传给查找重算，避免重复 FFI 全文读取。快捷键只依据原生焦点路径生效，终端 `cmd-f` 保持 `terminal.search`，全局不新增 `cmd-f`。旧版 `files-find` 路由已移除，安装时仅迁移其自有 global/terminal 绑定并将自有旧模块移入备份；禁止根据全局缓存焦点或 blur 宽限期从终端转发到 Files。
 - **Files 文件查看器在线编辑与原子保存（本机 + SSH 远端）**：`code-search-files` 打开文件时默认可编辑（`EditorState.new({ readonly: false })`），监听 `change` 事件维护 `dirty` 状态与行偏移，顶栏展示未保存标记 `●` 及 `保存`（`⌘S` / `Ctrl+S`）/ `还原` 按钮。本机保存直接调用原生 `writeTextFile(path, text, expected)`；SSH 远端因 `writeTextFile` 不支持 `on`，通过 `file-save.js` 使用 `exec('python3', ...)` 按 48 KiB base64 分片写同目录临时文件、校验原文件 SHA-256（CAS 冲突检测）并保留权限与软链接后 `os.replace` 原子替换。外部修改冲突时弹出内联提示栏（支持「重新加载」/「强制覆盖」）；未保存时返回目录树、切换 Blame 或打开其他文件均弹出保存确认栏；再次 `hopen` 同一文件时仅跳转行号不丢失未保存改动。
 - **Files 文件查看器逐行 Git Blame 与 MR/PR 链接（方案 C）**：打开文件时并行执行只读 `git log -n 1`、`git remote get-url` 与有界全文件 `git blame --porcelain`（≤3,000 行 / ≤512 KiB，超时或超限自动降级为当前光标行按需 `git blame -L N,N --porcelain`，全程带 `--no-optional-locks -c core.fsmonitor=false`）：
   1. 默认编辑器模式下通过轻量光标跟踪（160ms 检查 `selected_range()`）实时在底部 34px 信息栏显示**当前光标行**的行号、短 hash、作者、相对时间、提交标题（未提交修改行显示 `NEW / 本地未提交修改`，非 Git 仓库静默不显示）；
@@ -57,6 +58,10 @@
 | `mods/code-search-files/file-save.js` | 纯 JS UTF-8/Base64/SHA-256 编码与本机/SSH 远端原子 CAS 保存逻辑 |
 | `mods/code-search-files/git-info.js` | 单文件最近 Git 提交信息解析与路径拆分纯函数 |
 | `mods/code-search-files/selection.js` | UTF-8 字节列号转 EditorState 的 UTF-16 偏移 |
+| `mods/code-search-files/find.js` | 当前文本查找、Unicode 全词判断、匹配计数与循环跳转 |
+| `mods/code-search-files/find-view.js` | 全文查找视图的行切片、Tab 展开、语法与搜索高亮合并 |
+| `mods/code-search-files/syntax.js` | 文件类型检测、轻量 token emitter 与主题语法颜色映射（syntax-vendor.js / syntax-LICENSE.txt 为固定版本依赖） |
+| `scripts/build_syntax.py` | 开发时重建固定版本语法解析包；安装和运行无需 npm |
 | `mods/git-changes/main.js` | 独立 Tab 两栏 Git 改动查看器（左文件列表 + 右虚拟 Diff，含 `git add` 暂存区） |
 | `mods/git-changes/model.js` | git status/numstat/diff 解析、分组筛选、Tab 查找与行号计算 |
 | `mods/git-changes/mod.json` | Tab 标题与命令面板入口 |
@@ -79,6 +84,7 @@
 | `mods/remote-status/monitor.js` | 底部状态栏 2 秒轮询监控、窗口休眠/退避与精简 UI 渲染 |
 | `scripts/status_patch.py` | 对安装时克隆的 Workspace Status 做可校验的局部补丁 |
 | `scripts/install.py` | 检查、备份、安装模块、克隆并接入布局、合并快捷键 |
+| `scripts/keys_installer.py` | 安装模块前合并快捷键；跳过无变化的写入以保留原生输入绑定 |
 | `scripts/benchmark.py` | 在目标机器运行只读搜索，记录分批时间、传输量与 RSS |
 | `tests/` | Python worker 集成测试与 JS 纯函数测试 |
 | `artifacts/` | 本地截图和性能记录，已忽略，不作为分发必需文件 |
