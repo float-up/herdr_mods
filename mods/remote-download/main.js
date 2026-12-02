@@ -5,7 +5,7 @@ import {
   props, home, theme, shared, setShared, closeOverlay, pickFolder, exec, notify, checking,
 } from 'herdr';
 import { formatBytes, shortenHome, computeProgressPercent, sanitizeSaveName, totalKnownBytes } from './model.js';
-import { downloadItem, revealInFinder } from './downloader.js';
+import { downloadItem, cleanupDownloadTemps, revealInFinder } from './downloader.js';
 
 const DEST_SHARED_KEY = 'remote-download.dest-dir';
 
@@ -64,6 +64,8 @@ export default class RemoteDownloadDialog extends View {
     this.itemTotalBytes = 0;
     this.savedPaths = [];
     this.copiedNotice = false;
+    this.activeLocalPart = null;
+    this.activeRemoteTmpTar = null;
 
     this.handle = cx.focus_handle();
     if (!checking()) {
@@ -71,10 +73,21 @@ export default class RemoteDownloadDialog extends View {
     }
   }
 
-  close() {
+  dismiss() {
     this.cancelled = true;
     const id = this.overlayId ?? props()?.overlay;
     if (id) closeOverlay(id);
+  }
+
+  async close() {
+    this.cancelled = true;
+    const localPart = this.activeLocalPart;
+    const remoteTmpTar = this.activeRemoteTmpTar;
+    this.activeLocalPart = null;
+    this.activeRemoteTmpTar = null;
+    if (localPart || remoteTmpTar) {
+      await cleanupDownloadTemps({ machine: this.machine, localPart, remoteTmpTar, exec });
+    }
   }
 
   chooseFolder(cx) {
@@ -122,6 +135,10 @@ export default class RemoteDownloadDialog extends View {
             destDir: this.destDir,
             exec,
             isCancelled: () => this.cancelled,
+            onTempChange: ({ localPart, remoteTmpTar }) => {
+              this.activeLocalPart = localPart;
+              this.activeRemoteTmpTar = remoteTmpTar;
+            },
             onProgress: ({ phase, done, total }) => {
               if (phase === 'packing') {
                 this.currentStatus = `正在远端打包 ${item.name}…`;
@@ -181,12 +198,12 @@ export default class RemoteDownloadDialog extends View {
             this.currentStatus = '正在取消…';
             cx.notify();
           } else {
-            this.close();
+            this.dismiss();
           }
         } else if (chord === 'enter' || chord === 'return') {
           cx.stop_propagation();
           if (this.phase === 'confirm' || this.phase === 'error') this.startDownload(cx);
-          else if (this.phase === 'done') this.close();
+          else if (this.phase === 'done') this.dismiss();
         }
       })
       // Header
@@ -200,7 +217,15 @@ export default class RemoteDownloadDialog extends View {
         .child(div().flex_1())
         .child(div().id('rd-close').w(24).h(24).flex().items_center().justify_center().rounded(5)
           .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => this.close()).child('✕')))
+          .on_click((_e, cx) => {
+            if (this.phase === 'downloading') {
+              this.cancelled = true;
+              this.currentStatus = '正在取消…';
+              cx.notify();
+            } else {
+              this.dismiss();
+            }
+          }).child('✕')))
       // Body
       .child(v_flex().flex_1().min_h(0).p(16).gap(12)
         // File list card
@@ -286,7 +311,7 @@ export default class RemoteDownloadDialog extends View {
           .child(div().id('rd-cancel').px(12).h(30).flex().items_center().rounded(6)
             .bg(t.raised).border_1().border_color(t.border).text_size(12).cursor_pointer()
             .hover(s => s.bg(t.hover))
-            .on_click(() => this.close())
+            .on_click(() => this.dismiss())
             .child('取消'))
           .child(div().id('rd-confirm').px(14).h(30).flex().items_center().rounded(6)
             .bg(p.blueFill).text_color(t.accent_foreground ?? '#ffffff').font_semibold().text_size(12)
@@ -307,7 +332,7 @@ export default class RemoteDownloadDialog extends View {
           .child(div().id('rd-done').px(14).h(30).flex().items_center().rounded(6)
             .bg(p.blueFill).text_color(t.accent_foreground ?? '#ffffff').font_semibold().text_size(12)
             .cursor_pointer().hover(s => s.opacity(0.9))
-            .on_click(() => this.close())
+            .on_click(() => this.dismiss())
             .child('完成'))));
   }
 }

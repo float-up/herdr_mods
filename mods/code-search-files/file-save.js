@@ -2,6 +2,7 @@
 // with compare-and-swap (CAS) conflict detection. Zero Node.js or external deps.
 
 export const REMOTE_CHUNK_SIZE = 48 * 1024; // 48 KiB base64 per argv, safely below Linux 128 KiB MAX_ARG_STRLEN
+export const MAX_CHUNKS_PER_EXEC = 16; // Up to 768 KiB base64 per exec, well below Linux 2 MiB ARG_MAX
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -144,7 +145,8 @@ export const REMOTE_WRITE_PY = [
   '    except OSError:',
   '        pass',
   'if op == "single":',
-  '    path, exp, b64 = sys.argv[2], sys.argv[3], sys.argv[4]',
+  '    path, exp = sys.argv[2], sys.argv[3]',
+  '    b64 = "".join(sys.argv[4:])',
   '    target = real_target(path)',
   '    check_expected(target, exp)',
   '    data = base64.b64decode(b64.encode("ascii"))',
@@ -163,7 +165,8 @@ export const REMOTE_WRITE_PY = [
   '        raise',
   '    sys.stdout.write("OK:" + hashlib.sha256(data).hexdigest() + "\\n")',
   'elif op == "begin":',
-  '    path, exp, b64 = sys.argv[2], sys.argv[3], sys.argv[4]',
+  '    path, exp = sys.argv[2], sys.argv[3]',
+  '    b64 = "".join(sys.argv[4:])',
   '    target = real_target(path)',
   '    check_expected(target, exp)',
   '    data = base64.b64decode(b64.encode("ascii"))',
@@ -178,7 +181,8 @@ export const REMOTE_WRITE_PY = [
   '        raise',
   '    sys.stdout.write("TMP:" + tmp + "\\n")',
   'elif op == "append":',
-  '    tmp, b64 = sys.argv[2], sys.argv[3]',
+  '    tmp = sys.argv[2]',
+  '    b64 = "".join(sys.argv[3:])',
   '    data = base64.b64decode(b64.encode("ascii"))',
   '    with open(tmp, "ab") as f:',
   '        f.write(data)',
@@ -259,21 +263,26 @@ export async function saveTextFile({
     return res.stdout.trim();
   };
 
-  if (chunks.length === 1) {
-    const res = await exec('python3', ['-c', REMOTE_WRITE_PY, 'single', path, expectedSha, chunks[0]], { on, timeout: 15000 });
+  const batches = [];
+  for (let i = 0; i < chunks.length; i += MAX_CHUNKS_PER_EXEC) {
+    batches.push(chunks.slice(i, i + MAX_CHUNKS_PER_EXEC));
+  }
+
+  if (batches.length === 1) {
+    const res = await exec('python3', ['-c', REMOTE_WRITE_PY, 'single', path, expectedSha, ...batches[0]], { on, timeout: 15000 });
     handleExecResult(res);
     return { ok: true };
   }
 
   let tmpPath = null;
   try {
-    const beginRes = await exec('python3', ['-c', REMOTE_WRITE_PY, 'begin', path, expectedSha, chunks[0]], { on, timeout: 15000 });
+    const beginRes = await exec('python3', ['-c', REMOTE_WRITE_PY, 'begin', path, expectedSha, ...batches[0]], { on, timeout: 15000 });
     const out = handleExecResult(beginRes);
     if (!out.startsWith('TMP:')) throw new Error(`远端临时文件创建失败：${out}`);
     tmpPath = out.slice(4).trim();
 
-    for (let i = 1; i < chunks.length; i++) {
-      const appRes = await exec('python3', ['-c', REMOTE_WRITE_PY, 'append', tmpPath, chunks[i]], { on, timeout: 15000 });
+    for (let i = 1; i < batches.length; i++) {
+      const appRes = await exec('python3', ['-c', REMOTE_WRITE_PY, 'append', tmpPath, ...batches[i]], { on, timeout: 15000 });
       handleExecResult(appRes);
     }
 

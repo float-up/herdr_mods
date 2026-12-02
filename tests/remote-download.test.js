@@ -114,7 +114,53 @@ test('downloadItem local file & dir copy preserves bytes and avoids overwriting 
     });
     assert.equal(dirRes.path, path.join(destDir, 'myfolder.tar.gz'));
     assert.ok(fs.statSync(dirRes.path).size > 20);
+
+    // Symlinked directory packs actual target contents (not a dangling symlink)
+    const linkDir = path.join(tmp, 'logs-link');
+    fs.symlinkSync(srcDir, linkDir);
+    const linkRes = await downloadItem({
+      item: { path: linkDir, name: 'logs-link.tar.gz', kind: 'dir', size: null },
+      machine: null,
+      destDir,
+      exec: realExec,
+    });
+    const tarList = await realExec('tar', ['-tzf', linkRes.path]);
+    assert.equal(tarList.code, 0);
+    assert.match(tarList.stdout, /logs-link\/note\.txt/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('downloadItem remote chunked transfer does not truncate growing files', async () => {
+  const fullData = Buffer.from('0123456789'.repeat(3)); // 30 bytes
+  let partBuf = Buffer.alloc(0);
+  let committedPath = null;
+  const mockExec = async (_cmd, args) => {
+    const op = args[2];
+    if (op === 'prepare') return { code: 0, stdout: JSON.stringify({ part: '/tmp/fake.part' }), stderr: '' };
+    if (op === 'chunk') {
+      const off = Number(args[6]);
+      const len = Number(args[7]);
+      const slice = fullData.subarray(off, off + len);
+      partBuf = Buffer.concat([partBuf, slice]);
+      return { code: 0, stdout: JSON.stringify({ written: slice.length, eof: slice.length < len }), stderr: '' };
+    }
+    if (op === 'commit') {
+      committedPath = `${args[4]}/${args[5]}`;
+      return { code: 0, stdout: JSON.stringify({ path: committedPath }), stderr: '' };
+    }
+    return { code: 0, stdout: '{}', stderr: '' };
+  };
+
+  // item.size is stale (12 bytes) while remote file grew to 30 bytes
+  const res = await downloadItem({
+    item: { path: '/remote/train.log', name: 'train.log', kind: 'file', size: 12 },
+    machine: 'devbox',
+    destDir: '/Users/me/Downloads',
+    chunkBytes: 10,
+    exec: mockExec,
+  });
+  assert.equal(res.size, 30);
+  assert.deepEqual(partBuf, fullData);
 });

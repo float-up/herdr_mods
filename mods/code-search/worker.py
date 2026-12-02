@@ -161,20 +161,33 @@ class Parser:
                 end = self.buffer.find(0)
                 if end < 0:
                     break
-                self.path = bytes(self.buffer[:end]).decode("utf-8", "strict")
+                raw_path = bytes(self.buffer[:end])
                 del self.buffer[:end + 1]
+                try:
+                    self.path = raw_path.decode("utf-8", "strict")
+                except UnicodeDecodeError:
+                    self.path = False  # Skip non-UTF-8 filename record cleanly.
             end = self.buffer.find(b"\n")
             if end < 0:
                 break
             record = bytes(self.buffer[:end])
             del self.buffer[:end + 1]
             path, self.path = self.path, None
-            line, column, text = record.split(b":", 2)
-            col = int(column)
+            if path is False:
+                continue
+            parts = record.split(b":", 2)
+            if len(parts) < 3:
+                continue
+            line, column, text = parts
+            try:
+                lineno = int(line)
+                col = int(column)
+            except ValueError:
+                continue
             # Preserve a small window around the hit, including late-column matches.
             start = 0 if text.startswith(b"[Omitted long line") else max(0, col - 1 - 100)
             snippet = text[start:start + 700].decode("utf-8", "replace").rstrip("\r")
-            yield {"path": path, "line": int(line), "column": col,
+            yield {"path": path, "line": lineno, "column": col,
                    "text": ("…" if start else "") + snippet,
                    "offset": len(text[start:col - 1].decode("utf-8", "replace")) + bool(start)}
         if len(self.buffer) > 64 * 1024:
@@ -231,47 +244,65 @@ def run(token, options):
                 stop("timeout")
             for key, _ in selector.select(0.1):
                 if key.data == "rpc":
-                    conn, _ = server.accept()
-                    with conn:
-                        conn.settimeout(0.5)
-                        command = conn.recv(32)
-                        heartbeat = time.monotonic()
-                        if command.startswith(b"stop"):
-                            stop("cancelled")
-                            conn.sendall(b'{"done":true,"rows":[],"reason":"cancelled"}')
-                            return
-                        rows = []
-                        for _ in range(min(160, len(queue))):
-                            rows.append(queue.popleft())
-                        if files:
-                            rows = files.snapshot()
-                        final = done and not queue
-                        payload = {"rows": rows, "done": final, "count": count,
-                                   "reason": reason, "error": error,
-                                   "elapsed": round(time.monotonic() - started, 3)}
-                        if files:
-                            payload.update(replace=True, count=files.matches, scanned=files.scanned,
-                                           limited=files.matches > len(rows))
-                        conn.sendall(json.dumps(payload, ensure_ascii=True).encode())
-                        if final:
-                            return
+                    try:
+                        conn, _ = server.accept()
+                    except OSError:
+                        continue
+                    rows = []
+                    try:
+                        with conn:
+                            conn.settimeout(0.5)
+                            command = conn.recv(32)
+                            heartbeat = time.monotonic()
+                            if command.startswith(b"stop"):
+                                stop("cancelled")
+                                conn.sendall(b'{"done":true,"rows":[],"reason":"cancelled"}')
+                                return
+                            for _ in range(min(160, len(queue))):
+                                rows.append(queue.popleft())
+                            if files:
+                                rows = files.snapshot()
+                            final = done and not queue
+                            payload = {"rows": rows, "done": final, "count": count,
+                                       "reason": reason, "error": error,
+                                       "elapsed": round(time.monotonic() - started, 3)}
+                            if files:
+                                payload.update(replace=True, count=files.matches, scanned=files.scanned,
+                                               limited=files.matches > len(rows))
+                            conn.sendall(json.dumps(payload, ensure_ascii=True).encode())
+                            if final:
+                                return
+                    except OSError:
+                        if not files and rows:
+                            queue.extendleft(reversed(rows))
                 elif not done:
-                    chunk = os.read(key.fileobj.fileno(), 32768)
+                    try:
+                        chunk = os.read(key.fileobj.fileno(), 32768)
+                    except BlockingIOError:
+                        continue
                     if not chunk:
                         selector.unregister(key.fileobj)
                     elif key.data == "err":
                         error = (error + chunk.decode("utf-8", "replace"))[:4096]
                     elif files:
-                        files.feed(chunk)
+                        try:
+                            files.feed(chunk)
+                        except Exception as exc:
+                            error = str(exc)
+                            stop("error")
                     else:
-                        for row in parser.feed(chunk):
-                            size = len(json.dumps(row, ensure_ascii=True))
-                            if count >= MAX_RESULTS or total + size > MAX_BYTES:
-                                stop("limit")
-                                break
-                            count += 1
-                            total += size
-                            queue.append(row)
+                        try:
+                            for row in parser.feed(chunk):
+                                size = len(json.dumps(row, ensure_ascii=True))
+                                if count >= MAX_RESULTS or total + size > MAX_BYTES:
+                                    stop("limit")
+                                    break
+                                count += 1
+                                total += size
+                                queue.append(row)
+                        except Exception as exc:
+                            error = str(exc)
+                            stop("error")
             pipes = any(k.data in ("out", "err") for k in selector.get_map().values())
             if not done and not pipes and proc.poll() is not None:
                 done = True

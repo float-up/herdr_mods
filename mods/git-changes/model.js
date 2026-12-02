@@ -426,37 +426,64 @@ export function parseDiffRows(stdout, binary = false) {
   if (!raw) {
     return finalizeDiffRows([{ kind: 'meta', text: binary ? '二进制文件已改动，无文本 diff' : '无文本改动' }]);
   }
-  const all = raw.split('\n');
-  const firstHunk = all.findIndex(line => line.startsWith('@@'));
-  if (firstHunk < 0) {
-    const info = all.filter(line => /^(?:Binary files |new file mode |deleted file mode |old mode |new mode |rename )/.test(line));
-    const message = info.length ? info.map(text => ({ kind: 'meta', text: clipLine(text) }))
+  // Scan line-by-line via indexOf instead of raw.split('\n') so multi-MiB diffs
+  // never allocate hundreds of thousands of discarded strings on the UI thread.
+  const len = raw.length;
+  let pos = 0;
+  let firstHunkPos = -1;
+  const headerMeta = [];
+  while (pos <= len) {
+    const nl = raw.indexOf('\n', pos);
+    const end = nl < 0 ? len : nl;
+    const line = raw.slice(pos, end);
+    if (line.startsWith('@@')) {
+      firstHunkPos = pos;
+      break;
+    }
+    if (/^(?:Binary files |new file mode |deleted file mode |old mode |new mode |rename )/.test(line)) {
+      headerMeta.push({ kind: 'meta', text: clipLine(line) });
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  if (firstHunkPos < 0) {
+    const message = headerMeta.length
+      ? headerMeta
       : [{ kind: 'meta', text: binary ? '二进制文件已改动，无文本 diff' : '无文本改动' }];
     return finalizeDiffRows(message);
   }
-  const body = all.slice(firstHunk);
-  const truncated = body.length > MAX_DIFF_LINES;
+
   const rows = [];
   let oldLine = 0, newLine = 0;
-  for (const rawLine of body.slice(0, MAX_DIFF_LINES)) {
-    const line = clipLine(rawLine);
+  let truncated = false;
+  pos = firstHunkPos;
+  while (pos <= len) {
+    if (rows.length >= MAX_DIFF_LINES) {
+      truncated = true;
+      break;
+    }
+    const nl = raw.indexOf('\n', pos);
+    const end = nl < 0 ? len : nl;
+    const line = clipLine(raw.slice(pos, end));
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
     if (hunk) {
       oldLine = Number(hunk[1]);
       newLine = Number(hunk[2]);
       rows.push({ kind: '@', text: line });
-      continue;
-    }
-    const kind = line[0];
-    if (kind === '-') {
-      rows.push({ kind: '-', oldLine: oldLine++, newLine: null, text: untab(line.slice(1)) || ' ' });
-    } else if (kind === '+') {
-      rows.push({ kind: '+', oldLine: null, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
-    } else if (kind === ' ') {
-      rows.push({ kind: ' ', oldLine: oldLine++, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
     } else {
-      rows.push({ kind: 'meta', text: line });
+      const kind = line[0];
+      if (kind === '-') {
+        rows.push({ kind: '-', oldLine: oldLine++, newLine: null, text: untab(line.slice(1)) || ' ' });
+      } else if (kind === '+') {
+        rows.push({ kind: '+', oldLine: null, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
+      } else if (kind === ' ') {
+        rows.push({ kind: ' ', oldLine: oldLine++, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
+      } else {
+        rows.push({ kind: 'meta', text: line });
+      }
     }
+    if (nl < 0) break;
+    pos = nl + 1;
   }
   annotateIntraline(rows);
   return finalizeDiffRows(rows, truncated);

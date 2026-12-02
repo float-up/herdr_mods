@@ -32,7 +32,6 @@ export class RemoteMetricsMonitor {
   constructor(cx) {
     this.cache = new Map();
     this.activeMachine = null;
-    this.inFlight = false;
     this.wasInactive = false;
     this.pollTimer = null;
     this.followupTimer = null;
@@ -44,7 +43,7 @@ export class RemoteMetricsMonitor {
   getState(machine) {
     let state = this.cache.get(machine);
     if (!state) {
-      state = { prevSample: null, snapshot: null, failures: 0, nextPollAt: 0 };
+      state = { prevSample: null, snapshot: null, failures: 0, nextPollAt: 0, inFlight: false };
       if (this.cache.size >= 16) {
         const oldest = this.cache.keys().next().value;
         if (oldest !== undefined) this.cache.delete(oldest);
@@ -96,7 +95,7 @@ export class RemoteMetricsMonitor {
   }
 
   tick(cx, force = false) {
-    if (checking() || this.inFlight) return;
+    if (checking()) return;
     const space = spaces().find(s => s.active);
     const w = window();
     if (!space?.active || !space?.machine || w?.visible === false) {
@@ -114,10 +113,11 @@ export class RemoteMetricsMonitor {
     this.wasInactive = false;
     this.activeMachine = target.machine;
     const state = this.getState(target.machine);
+    if (state.inFlight) return;
     const now = Date.now();
     if (!force && !resumed && now < state.nextPollAt) return;
 
-    this.inFlight = true;
+    state.inFlight = true;
     const { machine, cwd } = target;
     cx.spawn(async cx => {
       try {
@@ -154,7 +154,7 @@ export class RemoteMetricsMonitor {
           error: `采集失败（${state.failures >= 2 ? '已降频至 10s 重试' : '稍后重试'}）：${String(err).slice(0, 80)}`,
         };
       } finally {
-        this.inFlight = false;
+        state.inFlight = false;
         cx.notify();
       }
     });

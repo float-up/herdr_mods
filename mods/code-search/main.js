@@ -27,7 +27,7 @@ export default class CodeSearch extends View {
     for (const input of [this.query, this.root, this.include, this.exclude]) {
       input.on("change", (_e, cx) => this.schedule(cx));
       input.on("submit", (_e, cx) => {
-        if (this.fileMode && this.selected >= 0) this.openFile(this.selected, cx);
+        if (input === this.query && this.selected >= 0 && this.rows[this.selected]) this.openFile(this.selected, cx);
         else this.schedule(cx, 0);
       });
     }
@@ -166,10 +166,12 @@ export default class CodeSearch extends View {
     // Freeze origin: a later focus change must not reinterpret a remote path.
     run('space.select', { id: this.target.space });
     if (this.target.tab) run('tab.select', { id: this.target.tab });
-    setShared('code-search.files-context', { cwd: this.resultRoot, on: this.target.on,
+    const baseRoot = this.resultRoot === '/' ? '' : this.resultRoot.replace(/\/+$/, '');
+    const relPath = row.path.replace(/^\.\//, '').replace(/^\/+/, '');
+    setShared('code-search.files-context', { cwd: this.resultRoot === '/' ? '/' : baseRoot, on: this.target.on,
       space: this.target.space, tab: this.target.tab });
     setShared('code-search.open-file', { id: token(), space: this.target.space,
-      on: this.target.on, path: `${this.resultRoot}/${row.path.replace(/^\.\//, '')}`,
+      on: this.target.on, path: `${baseRoot}/${relPath}`,
       line: row.line, column: row.column });
     run('layout.select', { stack: 'panel-body', child: 'files' });
     run('layout.show', { id: 'panel' });
@@ -177,11 +179,19 @@ export default class CodeSearch extends View {
     if (this.props.overlay) closeOverlay(this.props.overlay);
   }
 
-  async close() {
+  async close(cx) {
     this.timer?.cancel();
     const job = this.job; this.job = null;
     for (const input of [this.query, this.root, this.include, this.exclude]) input.release();
-    if (job && this.rpc) { try { await this.call(job, "stop"); } catch {} }
+    if (job && this.rpc) {
+      try {
+        for (let attempt = 0; attempt < 3 && !job.exited; attempt++) {
+          if (!(await this.call(job, "stop")).pending) break;
+          if (cx?.sleep) await cx.sleep(60);
+          else break;
+        }
+      } catch {}
+    }
   }
 
   button(id, text, active, fn) {

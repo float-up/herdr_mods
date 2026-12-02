@@ -151,3 +151,12 @@ test('unbounded cgroup v1 memory limit falls back to host MemTotal and empty sna
   const empty = formatMetricsSummary(null, 'devbox');
   assert.deepEqual(empty.items.map(i => i.text), ['—', '—', '—']);
 });
+
+test('parseProbeOutput prefers monotonic /proc/uptime over wall-clock ts', () => {
+  const s = parseProbeOutput([
+    'ts=1796200000000000000',
+    'up=1234.56',
+    'ncpu=4',
+  ].join('\n'));
+  assert.equal(s.timeNs, 1234560000000);
+});
