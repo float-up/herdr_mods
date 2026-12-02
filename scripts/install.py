@@ -133,6 +133,19 @@ for name in ('main.js', 'model.js', 'mod.json'):
 (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
 
+toast_source = source.parent / 'system-toast'
+toast_destination = home / 'mods/system-toast'
+subprocess.run(['herdr-app', 'check', str(toast_source)], check=True)
+if toast_destination.exists():
+    if not (toast_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('system-toast name already taken; refusing to overwrite')
+    shutil.copytree(toast_destination, backup / 'system-toast')
+toast_destination.mkdir(parents=True, exist_ok=True)
+for name in ('main.js', 'model.js', 'mod.json'):
+    shutil.copy2(toast_source / name, toast_destination / name)
+(toast_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(toast_destination)], check=True)
+
 # Official mods/layouts are replaced by Herdr updates. Clone before extending.
 agents_mod = home / 'mods/session-agents'
 if not agents_mod.exists():
@@ -267,6 +280,10 @@ if status_node and status_node.get('content', {}).get('mod') == 'workspace-statu
 panel_node = find(tree, 'panel')
 if panel_node and isinstance(panel_node.get('max'), (int, float)) and panel_node['max'] < 1200:
     panel_node['max'] = 1200
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+if tree.get('toast') in (None, '', 'toast'):
+    tree['toast'] = 'system-toast'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 keys_file = home / "keys.json"

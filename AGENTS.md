@@ -31,6 +31,7 @@
 - **远端 SSH 底部状态栏资源监控（`remote-status`）**：克隆官方 `workspace-status` 为 `remote-status`（通过 `scripts/status_patch.py` 做锚点校验补丁，仅替换增强布局中官方 `workspace-status` 引用）。**仅在 SSH 远端 space（`space.machine` 非空）底部左侧（紧邻主机名）显示**精简指标 `CPU xx% · MEM xx% · DISK xx%`，切回本机时完全隐藏。**完全懒加载**：仅在窗口可见/聚焦且当前聚焦于 SSH 远端 space 时按需启动 2 秒轮询（首次切入 450ms 自动补采一次出 CPU%），无聚焦 SSH 空间或窗口失焦/隐藏时立即取消定时器（零空转、不安装远端脚本、单飞防重入、连续失败自动退避至 10s）。优先读取 **cgroup v2 / cgroup v1 容器配额**（内存按 Working Set = `usage - inactive_file` 计算），回退普通 Linux `/proc/stat` + `/proc/meminfo`；磁盘按当前工作目录执行 `df -kP`。阈值 ≥75% 琥珀警告、≥90% 红色预警，悬浮 tooltip 展示详细核数、内存明细与磁盘剩余空间，点击立即刷新。
 
 - **便签本（`sticky-notes`）**：`⌘⇧N` / 命令面板打开 88% dialog 悬浮窗，便签卡片平铺；新建/编辑在窗口中央弹出大号 Textarea 并自动聚焦（`⌘N` 新建，`Esc`/`⌘W`/`⌘Enter`/遮罩完成；`mod:sticky-notes` 键位段把 ⌘N/⌘W/Esc 留给便签而非 space/tab/直接关弹窗（编辑态按 Esc 仅关闭当前编辑卡片并保存，列表态再按 Esc 才退出整个便签本））。**关闭编辑卡片或关闭整个便签本（`close()`）时保存**到 `~/Documents/<首行前45个字符>_<创建日期>.txt`（文件名清洗、重名 ` (n)`；首行变化则写新文件后删除未被外部改动的旧文件；`writeTextFile` 期望值冲突时另存不覆盖）。清空或删除移到废纸篓（`mv` 到 `~/.Trash`，失败回退 Finder osascript）。列表索引与崩溃草稿存 `appHome()/data/sticky-notes/{index,draft}.json`，不用 `localStorage`（overlay props 含 overlay id，会按次分仓），不扫描整个 Documents，最多 300 张。
+- **后台系统通知（`system-toast`）**：通过增强布局根节点 `"toast": "system-toast"` 接管所有 Herdr 通知（包括 agent 任务完成/需要介入以及所有 `notify()`）。窗口聚焦且可见（`window()?.active && window()?.visible`）时照常渲染应用内 Toast；未聚焦、最小化或切换到其他桌面 Space 时，在 macOS 上优先通过 `terminal-notifier` 发送系统通知（通过 `-execute` 组合 `osascript` `activate` + `herdr-app` + `herdr-app do <action>` 跨全屏 Space 唤起并跳回对应 agent），缺失或权限拒绝时自动回退至参数化 `osascript`（Linux 回退 `notify-send`），发送完成后关闭应用内 overlay。
 
 ## 先读哪里
 
@@ -72,6 +73,8 @@
 | `scripts/agents_patch.py` | 对安装时克隆的 Agents 做可校验的局部补丁 |
 | `mods/sticky-notes/main.js` | 便签本悬浮窗、居中编辑、关闭保存/改名/废纸篓、草稿恢复 |
 | `mods/sticky-notes/model.js` | 便签文件名（首行 45 字 + 日期）、索引、网格与预览纯函数 |
+| `mods/system-toast/main.js` | 未聚焦/切桌面时将所有 Herdr 通知转为系统通知，聚焦时保持应用内 Toast |
+| `mods/system-toast/model.js` | 窗口焦点判定、通知格式化、`terminal-notifier`/`osascript` 派发与回退纯函数 |
 | `mods/remote-status/metrics.js` | SSH 远端 cgroup v2/v1 + `/proc` + `df` 探测脚本与解析格式化纯函数 |
 | `mods/remote-status/monitor.js` | 底部状态栏 2 秒轮询监控、窗口休眠/退避与精简 UI 渲染 |
 | `scripts/status_patch.py` | 对安装时克隆的 Workspace Status 做可校验的局部补丁 |
