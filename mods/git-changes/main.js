@@ -134,6 +134,8 @@ export default class GitChanges extends View {
     this.diffSerial = 0;
     this.diffRevision = 0;
     this.lastOpenReq = null;
+    this.lastRefreshAt = 0;
+    this.wasTabActive = true;
     this.handle = cx.focus_handle();
     this.fileScroll = VirtualListScrollHandle.new();
     this.diffScroll = VirtualListScrollHandle.new();
@@ -340,6 +342,7 @@ export default class GitChanges extends View {
     const serial = ++this.listSerial;
     this.branchSerial++;
     this.loading = true;
+    this.lastRefreshAt = Date.now();
     this.error = null;
     this.branchError = null;
     this.notice = '';
@@ -464,7 +467,12 @@ export default class GitChanges extends View {
         }
         this.diffRevision++;
       } catch (err) {
-        if (serial === this.diffSerial) this.diffError = `无法加载 diff：${err}`;
+        if (serial === this.diffSerial) {
+          const msg = String(err?.message ?? err);
+          this.diffError = /8\s*mib|output.*limit|too large|buffer/i.test(msg)
+            ? '该文件 Diff 超过 8 MiB 输出上限，请点击右上角「在 Files 打开」或在终端查看'
+            : `无法加载 diff：${msg}`;
+        }
       } finally {
         if (serial === this.diffSerial) {
           this.diffLoading = false;
@@ -654,6 +662,20 @@ export default class GitChanges extends View {
           this.handle.focus();
           this.refresh(cx);
         });
+      } else {
+        // Refresh automatically when the user switches back to this Changes tab via the tab strip.
+        const activeSpace = spaces().find(s => s.active);
+        const activeTab = activeSpace?.tabs?.find(tab => tab.active);
+        const isActiveHere = Boolean(
+          activeSpace && (!mySpace || activeSpace.id === mySpace)
+          && activeTab && panes().some(p => p.tab === activeTab.id && p.mod === 'git-changes'),
+        );
+        if (isActiveHere && !this.wasTabActive && !this.loading && Date.now() - this.lastRefreshAt > 1500) {
+          this.wasTabActive = true;
+          this.refresh(cx);
+        } else {
+          this.wasTabActive = isActiveHere;
+        }
       }
     }
     const t = theme();

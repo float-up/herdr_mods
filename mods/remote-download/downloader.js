@@ -19,11 +19,12 @@ export const REMOTE_STAT_AND_PACK_PY = [
   '        sys.stderr.write("远端目录不存在: " + target + "\\n")',
   '        sys.exit(2)',
   '    base = os.path.basename(target.rstrip("/")) or "archive"',
+  '    real_dir = os.path.realpath(target)',
   '    fd, tmp = tempfile.mkstemp(prefix="herdr-hget-", suffix=".tar.gz")',
   '    os.close(fd)',
   '    try:',
   '        with tarfile.open(tmp, "w:gz") as tf:',
-  '            tf.add(target, arcname=base)',
+  '            tf.add(real_dir, arcname=base)',
   '        size = os.path.getsize(tmp)',
   '        print(json.dumps({"tmp": tmp, "size": size}))',
   '    except BaseException:',
@@ -106,8 +107,9 @@ export const LOCAL_TRANSFER_PY = [
   '    try:',
   '        if kind == "dir":',
   '            base = os.path.basename(src_path.rstrip("/")) or "archive"',
+  '            real_dir = os.path.realpath(src_path)',
   '            with tarfile.open(part, "w:gz") as tf:',
-  '                tf.add(src_path, arcname=base)',
+  '                tf.add(real_dir, arcname=base)',
   '        else:',
   '            shutil.copy2(src_path, part)',
   '        os.replace(part, final_path)',
@@ -142,6 +144,13 @@ async function runRemotePy(exec, machine, args, timeout = 120000) {
   return parseLastJson(res.stdout);
 }
 
+export async function cleanupDownloadTemps({ machine, localPart, remoteTmpTar, exec }) {
+  const tasks = [];
+  if (localPart) tasks.push(runLocalPy(exec, ['abort', localPart], 5000).catch(() => null));
+  if (remoteTmpTar && machine) tasks.push(runRemotePy(exec, machine, ['rm', remoteTmpTar], 5000).catch(() => null));
+  if (tasks.length) await Promise.allSettled(tasks);
+}
+
 export async function downloadItem({
   item,
   machine,
@@ -150,6 +159,7 @@ export async function downloadItem({
   chunkBytes = DOWNLOAD_CHUNK_BYTES,
   isCancelled = () => false,
   onProgress = () => {},
+  onTempChange = () => {},
 }) {
   if (!machine) {
     const res = await runLocalPy(exec, ['local_copy', item.path, destDir, item.name, item.kind]);
@@ -159,7 +169,7 @@ export async function downloadItem({
 
   let remoteSourcePath = item.path;
   let remoteTmpTar = null;
-  let totalSize = item.size ?? 0;
+  let totalSize = item.size ?? null;
   let localPart = null;
 
   try {
@@ -169,15 +179,18 @@ export async function downloadItem({
       remoteTmpTar = packed.tmp;
       remoteSourcePath = packed.tmp;
       totalSize = packed.size ?? 0;
+      onTempChange({ localPart, remoteTmpTar });
     } else if (totalSize === null || totalSize === undefined) {
       const st = await runRemotePy(exec, machine, ['stat', item.path], 15000);
       totalSize = st.size ?? 0;
     }
+    totalSize = totalSize ?? 0;
 
     if (isCancelled()) throw new Error('已取消下载');
 
     const prep = await runLocalPy(exec, ['prepare', destDir], 15000);
     localPart = prep.part;
+    onTempChange({ localPart, remoteTmpTar });
 
     let offset = 0;
     onProgress({ phase: 'downloading', done: 0, total: totalSize });
@@ -194,23 +207,27 @@ export async function downloadItem({
       ]);
       offset += chunkRes.written ?? 0;
       onProgress({ phase: 'downloading', done: offset, total: Math.max(totalSize, offset) });
-      if (chunkRes.eof || (totalSize > 0 && offset >= totalSize)) break;
-      if (!chunkRes.written) break;
+      if (chunkRes.eof || !chunkRes.written) break;
     }
 
     if (isCancelled()) throw new Error('已取消下载');
 
     const committed = await runLocalPy(exec, ['commit', localPart, destDir, item.name], 15000);
     localPart = null;
+    onTempChange({ localPart, remoteTmpTar });
     return { path: committed.path, size: offset };
   } catch (err) {
     if (localPart) {
       await runLocalPy(exec, ['abort', localPart], 10000).catch(() => null);
+      localPart = null;
+      onTempChange({ localPart, remoteTmpTar });
     }
     throw err;
   } finally {
     if (remoteTmpTar) {
       await runRemotePy(exec, machine, ['rm', remoteTmpTar], 15000).catch(() => null);
+      remoteTmpTar = null;
+      onTempChange({ localPart, remoteTmpTar });
     }
   }
 }

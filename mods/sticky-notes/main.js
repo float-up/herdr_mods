@@ -24,6 +24,7 @@ export default class StickyNotes extends View {
     this.indexText = null;
     this.draftText = null;
     this.chain = Promise.resolve();
+    this.pendingSaves = new Set();
     this.handle = cx.focus_handle();
     if (checking()) { this.loading = false; return; }
     cx.spawn(async cx => {
@@ -203,16 +204,20 @@ export default class StickyNotes extends View {
     const note = this.editing, editor = this.editor;
     if (!note || !editor) return;
     this.draftTimer?.cancel();
+    this.draftTimer = null;
     note.text = editor.value();
     this.editing = null; this.editor = null;
     this.closedEditorAt = Date.now();
+    this.pendingSaves.add(note);
     editor.blur(); editor.release();
     this.handle.focus();
     cx.timer.after(40, () => { if (!this.editing) this.handle.focus(); });
     cx.spawn(async cx => {
       try {
+        if (note.text !== note.saved) await this.writeDraft(note, note.text);
         await this.save(note);
-        await this.clearDraft();
+        this.pendingSaves.delete(note);
+        if (this.pendingSaves.size === 0 && !this.editing) await this.clearDraft();
         this.message = note.path && this.notes.includes(note) ? `已保存 ${baseName(note.path)}` : '';
       } catch (error) {
         this.message = `保存失败：${error}`;
@@ -245,10 +250,36 @@ export default class StickyNotes extends View {
   }
 
   async close() {
-    // Closing the notepad (Esc, ✕, app quit) saves the open note.
-    if (!this.editing || !this.editor) return;
-    this.editing.text = this.editor.value();
-    try { await this.save(this.editing); await this.clearDraft(); } catch { /* draft keeps it */ }
+    // Closing the notepad (Esc, ✕, backdrop click, app quit) releases editor and saves any open/pending note.
+    // Start cleanup directly inside close() (earlier cx.spawn tasks are cancelled on overlay teardown).
+    this.draftTimer?.cancel();
+    this.draftTimer = null;
+    const toFlush = [...this.pendingSaves];
+    if (this.editing && this.editor) {
+      const note = this.editing;
+      const editor = this.editor;
+      this.editing = null;
+      this.editor = null;
+      try { note.text = editor.value(); } catch { /* ignore */ }
+      try { editor.release(); } catch { /* ignore */ }
+      if (!toFlush.includes(note)) toFlush.push(note);
+    }
+    if (!toFlush.length) return;
+    // Persist the latest note into draft.json first so even a 250ms close timeout never loses edits.
+    const latest = toFlush[toFlush.length - 1];
+    try { await this.writeDraft(latest, latest.text ?? ''); } catch { /* best effort */ }
+    let allSaved = true;
+    for (const note of toFlush) {
+      try {
+        await this.saveNow(note);
+        this.pendingSaves.delete(note);
+      } catch {
+        allSaved = false;
+      }
+    }
+    if (allSaved) {
+      try { await this.clearDraft(); } catch { /* ignore */ }
+    }
   }
 
   // ---------- UI ----------

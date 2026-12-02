@@ -37,6 +37,9 @@ export default class FileSearch extends CodeSearch {
         if (event.key === 'down' || event.key === 'up') {
           this.select(Math.max(0, Math.min(this.rows.length - 1, this.selected + (event.key === 'down' ? 1 : -1))), cx);
           cx.stop_propagation();
+        } else if (event.key === 'enter' && this.selected >= 0) {
+          this.openFile(this.selected, cx);
+          cx.stop_propagation();
         }
       })
       .child(h_flex().h(42).flex_none().px(18).gap(10).items_center().bg(t.chrome)

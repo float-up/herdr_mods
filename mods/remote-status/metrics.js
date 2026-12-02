@@ -18,25 +18,24 @@ export const PROBE_SCRIPT = [
   'dir="$1"',
   '[ -n "$dir" ] && [ -d "$dir" ] || dir="$HOME"',
   '[ -n "$dir" ] && [ -d "$dir" ] || dir="/"',
-  'printf "ts=%s\\n" "$(date +%s%N 2>/dev/null)"',
-  'if [ -r /proc/uptime ]; then read u _ < /proc/uptime; printf "up=%s\\n" "$u"; fi',
+  'if [ -r /proc/uptime ]; then read u _ < /proc/uptime; printf "up=%s\\n" "$u"; else printf "ts=%s\\n" "$(date +%s%N 2>/dev/null)"; fi',
   'if [ -r /sys/fs/cgroup/cgroup.controllers ]; then',
   '  printf "cg=2\\n"',
-  '  [ -r /sys/fs/cgroup/cpu.max ] && printf "c2_max=%s\\n" "$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)"',
+  '  [ -r /sys/fs/cgroup/cpu.max ] && read -r v < /sys/fs/cgroup/cpu.max 2>/dev/null && printf "c2_max=%s\\n" "$v"',
   '  [ -r /sys/fs/cgroup/cpu.stat ] && awk \'$1=="usage_usec"{printf "c2_us=%s\\n",$2}\' /sys/fs/cgroup/cpu.stat 2>/dev/null',
-  '  [ -r /sys/fs/cgroup/memory.max ] && printf "m2_max=%s\\n" "$(cat /sys/fs/cgroup/memory.max 2>/dev/null)"',
-  '  [ -r /sys/fs/cgroup/memory.current ] && printf "m2_cur=%s\\n" "$(cat /sys/fs/cgroup/memory.current 2>/dev/null)"',
+  '  [ -r /sys/fs/cgroup/memory.max ] && read -r v < /sys/fs/cgroup/memory.max 2>/dev/null && printf "m2_max=%s\\n" "$v"',
+  '  [ -r /sys/fs/cgroup/memory.current ] && read -r v < /sys/fs/cgroup/memory.current 2>/dev/null && printf "m2_cur=%s\\n" "$v"',
   '  [ -r /sys/fs/cgroup/memory.stat ] && awk \'$1=="inactive_file"||$1=="file"||$1=="anon"{printf "m2_%s=%s\\n",$1,$2}\' /sys/fs/cgroup/memory.stat 2>/dev/null',
   'elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] || [ -r /sys/fs/cgroup/cpuacct/cpuacct.usage ]; then',
   '  printf "cg=1\\n"',
-  '  [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && printf "c1_q=%s\\n" "$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null)"',
-  '  [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ] && printf "c1_p=%s\\n" "$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null)"',
-  '  [ -r /sys/fs/cgroup/cpuacct/cpuacct.usage ] && printf "c1_ns=%s\\n" "$(cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null)"',
-  '  [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && printf "m1_lim=%s\\n" "$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)"',
-  '  [ -r /sys/fs/cgroup/memory/memory.usage_in_bytes ] && printf "m1_use=%s\\n" "$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null)"',
+  '  [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && read -r v < /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null && printf "c1_q=%s\\n" "$v"',
+  '  [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ] && read -r v < /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null && printf "c1_p=%s\\n" "$v"',
+  '  [ -r /sys/fs/cgroup/cpuacct/cpuacct.usage ] && read -r v < /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null && printf "c1_ns=%s\\n" "$v"',
+  '  [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && read -r v < /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null && printf "m1_lim=%s\\n" "$v"',
+  '  [ -r /sys/fs/cgroup/memory/memory.usage_in_bytes ] && read -r v < /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null && printf "m1_use=%s\\n" "$v"',
   '  [ -r /sys/fs/cgroup/memory/memory.stat ] && awk \'$1=="total_inactive_file"||$1=="total_cache"||$1=="total_rss"||$1=="inactive_file"||$1=="cache"||$1=="rss"{printf "m1_%s=%s\\n",$1,$2}\' /sys/fs/cgroup/memory/memory.stat 2>/dev/null',
   'fi',
-  '[ -r /proc/stat ] && awk \'NR==1{print "pstat=" $0}\' /proc/stat 2>/dev/null',
+  '[ -r /proc/stat ] && read -r pstat < /proc/stat 2>/dev/null && printf "pstat=%s\\n" "$pstat"',
   '[ -r /proc/meminfo ] && awk \'$1=="MemTotal:"||$1=="MemAvailable:"||$1=="MemFree:"||$1=="Buffers:"||$1=="Cached:"{gsub(":","",$1);printf "pm_%s=%s\\n",$1,$2}\' /proc/meminfo 2>/dev/null',
   'printf "ncpu=%s\\n" "$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"',
   'df -kP "$dir" 2>/dev/null | awk \'NR==2{m=$6; for(i=7;i<=NF;i++) m=m " " $i; printf "df=%s\\t%s\\t%s\\t%s\\t%s\\n",$2,$3,$4,$5,m}\'',
@@ -56,12 +55,13 @@ export function parseProbeOutput(stdout, fallbackNowMs = Date.now()) {
     kv[rawLine.slice(0, idx).trim()] = rawLine.slice(idx + 1).trim();
   }
 
-  // Prefer monotonic /proc/uptime or nanosecond clock; fall back to local wall clock.
+  // Prefer monotonic /proc/uptime (fits safely within JS MAX_SAFE_INTEGER and immune to NTP jumps);
+  // fall back to nanosecond wall clock or local timestamp.
   let timeNs = null;
-  if (kv.ts && /^\d{15,}$/.test(kv.ts)) {
-    timeNs = Number(kv.ts);
-  } else if (kv.up && /^\d+(?:\.\d+)?$/.test(kv.up)) {
+  if (kv.up && /^\d+(?:\.\d+)?$/.test(kv.up)) {
     timeNs = Math.round(Number(kv.up) * 1e9);
+  } else if (kv.ts && /^\d{15,}$/.test(kv.ts)) {
+    timeNs = Number(kv.ts);
   } else {
     timeNs = fallbackNowMs * 1e6;
   }

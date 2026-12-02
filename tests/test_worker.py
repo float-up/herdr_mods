@@ -209,6 +209,15 @@ class WorkerTests(unittest.TestCase):
             matcher.feed(bytes([byte]))
         self.assertEqual(matcher.snapshot()[0]['path'], 'a\nb中文c.cc')
 
+    def test_parser_skips_non_utf8_filename_without_crashing(self):
+        parser = w.Parser()
+        raw = b'bad\xffname.txt\x001:1:hit in bad\nok.txt\x002:5:hit in ok\n'
+        rows = list(parser.feed(raw))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['path'], 'ok.txt')
+        self.assertEqual(rows[0]['line'], 2)
+        self.assertEqual(rows[0]['column'], 5)
+
 
 if __name__ == '__main__':
     unittest.main()

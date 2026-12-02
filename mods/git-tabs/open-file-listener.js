@@ -1,9 +1,11 @@
 // Listens for `herdr.open-file` and `herdr.download-file` terminal labels
 // written by the `hopen` / `hget` CLIs (local or SSH remote via herdr-core).
-import { spaces, panes, terminals, layout, run, setShared, openOverlay, hc, notify, checking } from 'herdr';
+import { spaces, panes, terminals, layout, run, setShared, openOverlay, hc, notify, window, checking } from 'herdr';
 import {
   OPEN_FILE_LABEL,
   DOWNLOAD_FILE_LABEL,
+  parseOpenFileLabel,
+  parseDownloadFileLabel,
   collectPendingOpenRequests,
   collectPendingDownloadRequests,
   resolveTerminalTarget,
@@ -53,14 +55,22 @@ function markSeen(id) {
   } catch { /* Non-fatal if storage is unavailable. */ }
 }
 
-async function clearLabel(address, labelName = OPEN_FILE_LABEL) {
+async function clearLabelIfSame(address, expectedId, labelName = OPEN_FILE_LABEL) {
   try {
+    // Only clear if the terminal label still holds the exact request we just consumed,
+    // preventing a slow SSH clear from wiping a newer consecutive `hopen`/`hget`.
+    const live = terminals().find(t => t.address === address);
+    const raw = live?.labels?.[labelName];
+    if (!raw) return;
+    const parsed = labelName === DOWNLOAD_FILE_LABEL
+      ? parseDownloadFileLabel(raw)
+      : parseOpenFileLabel(raw);
+    if (parsed && parsed.id !== expectedId) return;
     await hc(['label', address, `${labelName}=`]);
   } catch { /* Best-effort cleanup; SEEN_IDS prevents replay even if clear fails. */ }
 }
 
 async function applyDownloadRequest(term, request) {
-  const clearPromise = clearLabel(term.address, DOWNLOAD_FILE_LABEL);
   const allSpaces = spaces();
   const target = resolveTerminalTarget(term, terminals(), panes(), allSpaces);
   const machine = target?.on ?? (term.address?.includes('/') ? term.address.split('/')[0] : null);
@@ -87,13 +97,10 @@ async function applyDownloadRequest(term, request) {
       level: 'warning',
     });
   }
-  await clearPromise;
+  await clearLabelIfSame(term.address, request.id, DOWNLOAD_FILE_LABEL);
 }
 
 async function applyRequest(term, request, cx) {
-  // Clean up label early so app restarts or reloads stay tidy.
-  const clearPromise = clearLabel(term.address);
-
   const tree = layout();
   const panel = findNode(tree, 'panel');
   const body = findNode(tree, 'panel-body');
@@ -101,7 +108,7 @@ async function applyRequest(term, request, cx) {
 
   if (request.action === 'close') {
     if (panel && !panel.hidden) run('layout.hide', { id: 'panel' });
-    await clearPromise;
+    await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
     return;
   }
 
@@ -111,7 +118,7 @@ async function applyRequest(term, request, cx) {
       body: '当前布局未启用搜索增强 Files 面板，请切换到 *-code-search 布局或重新运行 scripts/install.py。',
       level: 'warning',
     });
-    await clearPromise;
+    await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
     return;
   }
 
@@ -123,7 +130,7 @@ async function applyRequest(term, request, cx) {
       body: `未找到终端 ${term.address} 对应的 Herdr Space。`,
       level: 'warning',
     });
-    await clearPromise;
+    await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
     return;
   }
 
@@ -172,7 +179,13 @@ async function applyRequest(term, request, cx) {
     }
   }
 
-  await clearPromise;
+  // Trigger a redraw right after Tabs.syncPanel's 1000ms pending window so the
+  // target space persists "files" in localStorage.
+  if (switchingSpace) {
+    cx.timer.after(1050, cx => cx.notify());
+  }
+
+  await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
 }
 
 export function consumeTerminalOpenRequests(cx) {
@@ -192,11 +205,20 @@ export function consumeTerminalOpenRequests(cx) {
 }
 
 // Arbitrary custom terminal labels update `terminals()` in memory without
-// forcing a mod redraw. Poll in-memory only (no exec/IO/redraw when idle)
-// so `hopen` responds within ~200ms on both local and SSH remote terminals.
+// forcing a mod redraw. Poll every 200ms while visible and back off to 2000ms
+// while hidden/minimized (labels persist in herdr-core until cleared, and
+// Tabs.render() immediately consumes on visibility wakeup).
 export function startTerminalOpenWatcher(cx) {
   if (checking() || !cx) return;
+  let hiddenTicks = 0;
   cx.timer.every(200, cx => {
+    if (window()?.visible === false) {
+      hiddenTicks++;
+      if (hiddenTicks < 10) return;
+      hiddenTicks = 0;
+    } else {
+      hiddenTicks = 0;
+    }
     consumeTerminalOpenRequests(cx);
   });
 }

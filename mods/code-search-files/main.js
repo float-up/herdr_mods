@@ -4,7 +4,7 @@
 // GitLab MR / GitHub PR links.
 import Files from './upstream.js';
 import { Editor, EditorState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
-import { appHome, layout, run, shared, setShared, spaces, readTextFile, writeTextFile, exec, theme, settings, checking } from 'herdr';
+import { appHome, layout, run, shared, setShared, spaces, readTextFile, writeTextFile, exec, theme, settings, window, checking } from 'herdr';
 import { div, svg } from 'gpui-kit';
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
@@ -99,6 +99,7 @@ export default class SearchFiles extends Files {
     this.saveConflict = false;
     this.saveNotice = null;
     this.saveNoticeTimer = null;
+    this.changeDebounceTimer = null;
     this.pendingAction = null;
     this.lineOffsets = [0];
     this.cursorLine = 1;
@@ -123,6 +124,22 @@ export default class SearchFiles extends Files {
       super.init(props, cx);
       cx.timer.every(160, cx => this.syncCursorLine(cx));
     }
+  }
+
+  refresh(cx) {
+    // Never wipe an open file with unsaved edits when terminal cwd/tab/space changes.
+    if (this.file && this.dirty) return;
+    super.refresh(cx);
+  }
+
+  close() {
+    this.clearBlameTimers();
+    this.changeDebounceTimer?.cancel();
+    this.changeDebounceTimer = null;
+    this.saveNoticeTimer?.cancel();
+    this.saveNoticeTimer = null;
+    this.code?.release();
+    this.code = null;
   }
 
   clearBlameTimers() {
@@ -163,6 +180,8 @@ export default class SearchFiles extends Files {
 
   show(path, cx, request = null) {
     this.clearBlameTimers();
+    this.changeDebounceTimer?.cancel();
+    this.changeDebounceTimer = null;
     this.saveNoticeTimer?.cancel();
     this.saveNoticeTimer = null;
     if (!path || !request?.blame) this.restorePanelAfterBlame();
@@ -230,8 +249,8 @@ export default class SearchFiles extends Files {
           if (request.focus !== false) this.code.focus();
         }
         if (target) {
-          if (this.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES) {
-            this.loadFullBlame(serial, context, target, on, cx);
+          if (this.blameMode || (this.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES)) {
+            this.loadFullBlame(serial, context, target, on, cx, this.blameMode);
           } else {
             this.blameFallbackSingle = true;
             this.loadSingleLineBlame(this.cursorLine, serial, context, cx);
@@ -365,6 +384,9 @@ export default class SearchFiles extends Files {
   }
 
   activeLineCommit() {
+    if (this.dirty) {
+      return { committed: false, uncommitted: true, line: this.cursorLine, fromLine: true, edited: true };
+    }
     const lineCommit = this.blameData?.lines?.[this.cursorLine] ?? null;
     if (lineCommit) return { ...lineCommit, line: this.cursorLine, fromLine: true };
     if (this.gitCommit) return { ...this.gitCommit, line: this.cursorLine, fromLine: false };
@@ -439,6 +461,9 @@ export default class SearchFiles extends Files {
 
   syncCursorLine(cx) {
     if (!this.file || !this.code || this.blameMode) return;
+    if (window()?.visible === false) return;
+    const panel = findLayoutNode(layout(), 'panel');
+    if (panel?.hidden) return;
     let range;
     try { range = this.code.selected_range(); } catch { return; }
     const line = offsetToLine(this.lineOffsets, range?.start ?? 0);
@@ -449,6 +474,7 @@ export default class SearchFiles extends Files {
   }
 
   onCursorLineChanged(cx) {
+    if (this.dirty) return;
     const line = this.cursorLine;
     if (this.blameData?.lines?.[line]) {
       this.scheduleReviewLookup(cx, 160);
@@ -554,7 +580,7 @@ export default class SearchFiles extends Files {
         .child(lineBadge)
         .child(div().px(6).py(1).rounded(4).border_1().border_color(alpha(p.greenFill, '66'))
           .bg(alpha(p.greenFill, p.dark ? '26' : '18')).text_color(p.green).font_semibold().text_size(10).child('NEW'))
-        .child(div().text_color(t.muted).child(info.fromLine ? '本地未提交修改' : '未提交到 Git'));
+        .child(div().text_color(t.muted).child(info.edited ? '本地未提交修改（保存后更新 Blame）' : info.fromLine ? '本地未提交修改' : '未提交到 Git'));
     }
 
     const timeText = info.authorTime ? formatRelativeTime(info.authorTime) : (info.date || '');
@@ -598,14 +624,11 @@ export default class SearchFiles extends Files {
 
   handleEditorChange(cx) {
     if (!this.code) return;
-    let value;
-    try { value = this.code.value(); } catch { return; }
-    this.fileText = value;
-    this.lineOffsets = buildLineOffsets(value);
-    const wasDirty = this.dirty;
-    const nextDirty = this.savedText !== null && value !== this.savedText;
-    this.dirty = nextDirty;
-    let shouldNotify = wasDirty !== nextDirty;
+    let shouldNotify = false;
+    if (!this.dirty && this.savedText !== null) {
+      this.dirty = true;
+      shouldNotify = true;
+    }
     if (this.saveNotice) {
       this.saveNotice = null;
       this.saveNoticeTimer?.cancel();
@@ -616,11 +639,29 @@ export default class SearchFiles extends Files {
       this.saveError = null;
       shouldNotify = true;
     }
-    if (this.pendingAction && !nextDirty) {
-      this.pendingAction = null;
-      shouldNotify = true;
-    }
     if (shouldNotify) cx.notify();
+
+    // Debounce full-buffer FFI copy and line-offset rebuild so fast typing in ~1 MiB files stays smooth.
+    const serial = this.openSerial;
+    const editor = this.code;
+    this.changeDebounceTimer?.cancel();
+    this.changeDebounceTimer = cx.timer.after(120, cx => {
+      this.changeDebounceTimer = null;
+      if (serial !== this.openSerial || this.code !== editor) return;
+      let value;
+      try { value = editor.value(); } catch { return; }
+      this.fileText = value;
+      this.lineOffsets = buildLineOffsets(value);
+      const wasDirty = this.dirty;
+      const nextDirty = this.savedText !== null && value !== this.savedText;
+      this.dirty = nextDirty;
+      let notify = wasDirty !== nextDirty;
+      if (this.pendingAction && !nextDirty) {
+        this.pendingAction = null;
+        notify = true;
+      }
+      if (notify) cx.notify();
+    });
   }
 
   saveFile(cx, { force = false, after = null } = {}) {
@@ -744,6 +785,8 @@ export default class SearchFiles extends Files {
       this.toggleBlameMode(cx);
     } else if (action.type === 'open') {
       const req = action.request;
+      // Now that dirty is cleared, sync upstream context before opening the new target.
+      super.refresh(cx);
       if (req.kind === 'dir') this.show(null);
       else this.show(req.path, cx, req);
       cx.notify();
@@ -811,10 +854,17 @@ export default class SearchFiles extends Files {
     // Let upstream run context-switch detection & folder polling FIRST so
     // `this.context` reflects any updated `code-search.files-context` before
     // consuming `code-search.open-file` (otherwise `refresh()` wipes `this.file`).
+    const prevSerial = this.openSerial ?? 0;
     const savedCode = this.file ? this.code : null;
     if (savedCode) this.code = null;
     const upstreamView = super.render(cx);
-    if (savedCode && this.file && !this.code) this.code = savedCode;
+    if (savedCode) {
+      if ((this.openSerial ?? 0) === prevSerial && this.file && !this.code) {
+        this.code = savedCode;
+      } else {
+        try { savedCode.release(); } catch { /* ignore */ }
+      }
+    }
 
     const request = shared('code-search.open-file');
     if (request && request.id !== this.lastRequest && spaces().some(s => s.active && s.id === request.space)) {
