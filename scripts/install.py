@@ -115,6 +115,11 @@ else:
 for file in files_source.iterdir():
     if file.is_file():
         shutil.copy2(file, files_mod / file.name)
+repo_env = source.parent.parent / '.env'
+if repo_env.is_file():
+    target_env = files_mod / '.env'
+    shutil.copy2(repo_env, target_env)
+    os.chmod(target_env, 0o600)
 # Pin an opened search file to its origin while this tab is shown. Native
 # editor focus otherwise makes upstream location() briefly lose the terminal.
 upstream = files_mod / 'upstream.js'
@@ -176,6 +181,11 @@ if agents_node and agents_node.get('content', {}).get('mod') == 'agents':
 tabs_node = find(tree, 'tabs')
 if tabs_node and tabs_node.get('content', {}).get('mod') == 'tabs':
     tabs_node['content']['mod'] = 'git-tabs'
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+panel_node = find(tree, 'panel')
+if panel_node and isinstance(panel_node.get('max'), (int, float)) and panel_node['max'] < 1200:
+    panel_node['max'] = 1200
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 keys_file = home / "keys.json"

@@ -4,11 +4,12 @@
 // GitLab MR / GitHub PR links.
 import Files from './upstream.js';
 import { Editor, EditorState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
-import { shared, setShared, spaces, readTextFile, exec, theme, settings, checking } from 'herdr';
+import { appHome, layout, run, shared, setShared, spaces, readTextFile, exec, theme, settings, checking } from 'herdr';
 import { div, svg } from 'gpui-kit';
 import { matchRange } from './selection.js';
 import {
   GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES, ZERO_SHA,
+  parseDotEnv, applyMrBaseUrl, computeBlamePanelWidth,
   splitFilePath, parseCommitInfo, formatCommitSummary,
   buildLineOffsets, offsetToLine, lineToRange,
   formatRelativeTime, formatIsoDate, parseBlamePorcelain,
@@ -16,9 +17,18 @@ import {
   buildBlameRows,
 } from './git-info.js';
 
-const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v1')] ??= new Map();
+const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
+
+function findLayoutNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
 
 function putBounded(map, key, value, limit) {
   if (map.size >= limit && !map.has(key)) {
@@ -80,6 +90,7 @@ export default class SearchFiles extends Files {
     this.lineOffsets = [0];
     this.cursorLine = 1;
     this.blameMode = false;
+    this.preBlamePanelPx = null;
     this.blameData = null;
     this.blameRows = EMPTY_BLAME_ROWS;
     this.blameRevision = 0;
@@ -108,13 +119,44 @@ export default class SearchFiles extends Files {
     this.reviewTimer = null;
   }
 
+  expandPanelForBlame() {
+    const panel = findLayoutNode(layout(), 'panel');
+    const currentPx = (this.width > 0 ? this.width : null) ?? panel?.size?.px ?? 368;
+    const targetPx = computeBlamePanelWidth(currentPx, panel?.max ?? 900);
+    if (targetPx) {
+      if (this.preBlamePanelPx == null) this.preBlamePanelPx = currentPx;
+      run('layout.resize', { id: 'panel', px: targetPx });
+    }
+  }
+
+  restorePanelAfterBlame() {
+    if (this.preBlamePanelPx != null) {
+      const prevPx = this.preBlamePanelPx;
+      this.preBlamePanelPx = null;
+      run('layout.resize', { id: 'panel', px: prevPx });
+    }
+  }
+
+  async readMrBaseUrl() {
+    const home = appHome();
+    for (const candidate of [`${home}/mods/code-search-files/.env`, `${home}/.env`]) {
+      const text = await readTextFile(candidate).catch(() => null);
+      if (!text) continue;
+      const env = parseDotEnv(text);
+      if (env.HERDR_GIT_MR_BASE_URL) return env.HERDR_GIT_MR_BASE_URL;
+    }
+    return '';
+  }
+
   show(path, cx, request = null) {
     this.clearBlameTimers();
+    if (!path || !request?.blame) this.restorePanelAfterBlame();
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
     this.fileText = null;
     this.lineOffsets = [0];
     this.cursorLine = Math.max(1, Number(request?.line) || 1);
     this.blameMode = Boolean(request?.blame);
+    if (this.blameMode) this.expandPanelForBlame();
     this.gitCommit = null; this.gitCommitLoading = Boolean(path);
     this.blameData = null;
     this.blameRows = EMPTY_BLAME_ROWS;
@@ -200,27 +242,29 @@ export default class SearchFiles extends Files {
 
   loadRemoteInfo(serial, context, target, on, cx) {
     const cacheKey = `${on ?? ''}\0${target.dir}`;
-    if (REMOTE_CACHE.has(cacheKey)) {
-      this.remoteInfo = REMOTE_CACHE.get(cacheKey);
-      return;
-    }
     cx.spawn(async cx => {
       try {
-        let res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', 'origin'],
-          { cwd: target.dir, on, timeout: 4000 }).catch(() => null);
+        const mrBaseUrl = await this.readMrBaseUrl();
         if (serial !== this.openSerial || !this.current(context)) return;
-        if (!res || res.code !== 0 || !res.stdout.trim()) {
-          const list = await exec('git', [...GIT_READ_FLAGS, 'remote'],
+        let rawInfo = REMOTE_CACHE.has(cacheKey) ? REMOTE_CACHE.get(cacheKey) : undefined;
+        if (rawInfo === undefined) {
+          let res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', 'origin'],
             { cwd: target.dir, on, timeout: 4000 }).catch(() => null);
-          const first = list?.code === 0 ? list.stdout.trim().split('\n')[0]?.trim() : '';
-          if (first) {
-            res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', first],
+          if (serial !== this.openSerial || !this.current(context)) return;
+          if (!res || res.code !== 0 || !res.stdout.trim()) {
+            const list = await exec('git', [...GIT_READ_FLAGS, 'remote'],
               { cwd: target.dir, on, timeout: 4000 }).catch(() => null);
+            const first = list?.code === 0 ? list.stdout.trim().split('\n')[0]?.trim() : '';
+            if (first) {
+              res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', first],
+                { cwd: target.dir, on, timeout: 4000 }).catch(() => null);
+            }
           }
+          if (serial !== this.openSerial || !this.current(context)) return;
+          rawInfo = res?.code === 0 ? parseRemoteInfo(res.stdout) : null;
+          putBounded(REMOTE_CACHE, cacheKey, rawInfo, 64);
         }
-        if (serial !== this.openSerial || !this.current(context)) return;
-        const info = res?.code === 0 ? parseRemoteInfo(res.stdout) : null;
-        putBounded(REMOTE_CACHE, cacheKey, info, 64);
+        const info = applyMrBaseUrl(rawInfo, mrBaseUrl);
         this.remoteInfo = info;
         if (info) this.scheduleReviewLookup(cx, 20);
         cx.notify();
@@ -395,6 +439,7 @@ export default class SearchFiles extends Files {
     if (!this.file) return;
     this.blameMode = !this.blameMode;
     if (this.blameMode) {
+      this.expandPanelForBlame();
       if (this.fileText !== null && this.blameData && !this.blameRows.rows.length) {
         this.blameRows = buildBlameRows(this.fileText, this.blameData);
         this.blameRevision++;
@@ -404,9 +449,12 @@ export default class SearchFiles extends Files {
       this.blameHandle.focus();
       const targetIdx = Math.max(0, this.cursorLine - 1);
       cx.timer.after(20, () => this.blameScroll.scroll_to_item(targetIdx));
-    } else if (this.code) {
-      this.code.set_selected_range(lineToRange(this.lineOffsets, this.cursorLine));
-      this.code.focus();
+    } else {
+      this.restorePanelAfterBlame();
+      if (this.code) {
+        this.code.set_selected_range(lineToRange(this.lineOffsets, this.cursorLine));
+        this.code.focus();
+      }
     }
     cx.notify();
   }

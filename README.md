@@ -39,8 +39,9 @@
 ### 4. Files 联动、逐行 Git Blame / MR 链接与快捷键切换（`code-search-files` / `files-panel`）
 - **`code-search-files`**：克隆官方 `files` 模块并保留原目录树、Git 装饰和只读预览（沿用 Herdr 1 MiB 读取上限），扩展按请求打开指定文件并完成 UTF-8 字节列号到编辑器 UTF-16 偏移的定位；打开期间固定原机器/目录上下文，返回目录树时清除。
   - **当前行实时 Blame（默认编辑器模式）**：保留原生语法高亮、折叠与自由复制，随着光标所在行实时在底部栏展示该行的行号、短 hash、作者、相对时间与提交标题（未提交修改行显示 `NEW · 本地未提交修改`）；超大文件（>3,000 行或 >512 KiB）或超时自动降级为单行按需 `git blame -L`。
-  - **可切换整页逐行 Blame 视图**：点击顶栏 **`Blame`** 按钮可切换为虚拟列表逐行 Blame 视图（左侧固定 Blame 列展示时间热度条、短 hash、作者与紧凑时间，同提交连续行自动合并弱化；支持点击或 `↑`/`↓` 切行、`Esc` 返回编辑器）。
+  - **可切换整页逐行 Blame 视图**：点击顶栏 **`Blame`** 按钮可切换为虚拟列表逐行 Blame 视图（左侧固定 Blame 列展示时间热度条、短 hash、作者与紧凑时间，同提交连续行自动合并弱化；支持点击或 `↑`/`↓` 切行、`Esc` 返回编辑器）；打开整体 Blame 时会自动向左扩展右侧 Files 面板宽度（最多至 `1040px`，挤压主窗口留出充足代码空间），退出 Blame 或返回目录树时自动恢复原宽度。
   - **关联 GitLab MR / GitHub PR 与提交链接**：基于 `origin` 远端 URL 与提交/合并记录（`git log --ancestry-path --merges`）自动识别对应 **GitLab MR (`MR !xxx ↗`)** 或 **GitHub PR (`PR #xxx ↗`)**，点击底部栏的 MR/PR 徽标或 commit hash 可直接调用系统浏览器打开。
+  - **私有 GitLab / 自托管 MR 基础域名配置（`.env`）**：若公司内网仓库的 SSH 域名与网页 MR 域名不同，可将根目录的 `.env.example` 复制为 `.env`（已加入 `.gitignore`，不会提交到仓库）并配置 `HERDR_GIT_MR_BASE_URL=https://<你的GitLab或代码平台域名>`，运行 `python3 scripts/install.py` 会自动以 `0600` 权限同步到 `~/.config/herdr-app/mods/code-search-files/.env`（也可直接编辑该文件）；GitHub 仓库不受影响，仍自动打开 `github.com`。
 - **`files-panel`**：按 `⌘⇧E` 切换右侧 Files 面板——当 Files 已展开且处于当前激活 tab 时隐藏；当面板隐藏或当前显示 Changes 时，先切换到 Files 再显示。
 
 ### 5. Agents 会话标题侧边栏（`session-agents`）
