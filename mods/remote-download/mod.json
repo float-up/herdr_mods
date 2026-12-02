@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Remote Download",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "modal": true,
+    "width": 540,
+    "height": 390
+  }
+}

@@ -28,10 +28,16 @@ cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
 hopen_source = repo_root / "bin" / "hopen"
+hget_source = repo_root / "bin" / "hget"
 
 if cli_args.sync_cli is not None:
     sync_cli(
         hopen_source,
+        include_remote=not cli_args.skip_remote_cli,
+        remote_targets=cli_args.sync_cli or None,
+    )
+    sync_cli(
+        hget_source,
         include_remote=not cli_args.skip_remote_cli,
         remote_targets=cli_args.sync_cli or None,
     )
@@ -100,6 +106,19 @@ for name in ('main.js', 'model.js', 'mod.json'):
     shutil.copy2(git_source / name, git_destination / name)
 (git_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(git_destination)], check=True)
+
+dl_source = source.parent / 'remote-download'
+dl_destination = home / 'mods/remote-download'
+subprocess.run(['herdr-app', 'check', str(dl_source)], check=True)
+if dl_destination.exists():
+    if not (dl_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('remote-download name already taken; refusing to overwrite')
+    shutil.copytree(dl_destination, backup / 'remote-download')
+dl_destination.mkdir(parents=True, exist_ok=True)
+for name in ('main.js', 'model.js', 'downloader.js', 'mod.json'):
+    shutil.copy2(dl_source / name, dl_destination / name)
+(dl_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(dl_destination)], check=True)
 
 notes_source = source.parent / 'sticky-notes'
 notes_destination = home / 'mods/sticky-notes'
@@ -317,5 +336,6 @@ temporary.write_text(json.dumps(keys, indent=2, ensure_ascii=False) + "\n")
 temporary.replace(keys_file)
 subprocess.run(["herdr-app", "check", str(destination)], check=True)
 sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
+sync_cli(hget_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 print("Installed:", destination)
 print("Backup:", backup)

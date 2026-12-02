@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# herdr-code-search-owned
+"""Request Herdr App to download files/directories from this terminal's machine to the local host."""
+
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+
+VERSION = "1.0.0"
+DOWNLOAD_FILE_LABEL = "herdr.download-file"
+MAX_ITEMS = 20
+
+HELP_TEXT = f"""hget {VERSION} — 在 Herdr 远端 SSH（或本机）终端将文件/目录下载到本机
+
+用法:
+  hget <文件或目录> [...]        在 Herdr App 弹出确认窗口并下载到本机（默认 ~/Downloads）
+  hget -o <保存名> <文件>        指定下载后的默认文件名（仅单文件）
+  hget --check                   自检当前终端的 Herdr 环境（HC_TERMINAL_ID 与 hc）
+
+说明:
+  - 支持任意类型与大小的普通文件（二进制安全，分片流式传输）
+  - 传入目录时会自动在远端打包为 <目录名>.tar.gz 后下载
+  - 弹出确认窗口后可自由选择保存目录，默认不覆盖同名文件
+
+选项:
+  -o, --name <名称>   指定保存文件名（仅单个文件时有效）
+  -q, --quiet         静默模式，成功时不打印提示
+  --check, --doctor   诊断当前终端环境
+  -V, --version       显示版本号
+  -h, --help          显示本帮助
+"""
+
+
+def format_size(num_bytes):
+    if num_bytes is None or num_bytes < 0:
+        return ""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        num_bytes /= 1024.0
+        if num_bytes < 1024.0 or unit == "TiB":
+            return f"{num_bytes:.1f} {unit}"
+    return f"{num_bytes:.1f} TiB"
+
+
+def parse_cli_args(argv):
+    opts = {
+        "action": "download",
+        "targets": [],
+        "save_name": None,
+        "quiet": False,
+    }
+    after_double_dash = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        if after_double_dash:
+            opts["targets"].append(arg)
+            continue
+        if arg == "--":
+            after_double_dash = True
+            continue
+        if arg in ("-h", "--help"):
+            opts["action"] = "help"
+            return opts
+        if arg in ("-V", "--version"):
+            opts["action"] = "version"
+            return opts
+        if arg in ("--check", "--doctor"):
+            opts["action"] = "doctor"
+            return opts
+        if arg in ("-q", "--quiet"):
+            opts["quiet"] = True
+            continue
+        if arg in ("-o", "--name"):
+            if i >= len(argv):
+                raise ValueError(f"{arg} 缺少文件名参数")
+            opts["save_name"] = argv[i]
+            i += 1
+            continue
+        if arg.startswith("--name="):
+            opts["save_name"] = arg.split("=", 1)[1]
+            continue
+        if arg.startswith("-") and arg != "-":
+            raise ValueError(f"未知选项: {arg}（运行 hget --help 查看用法）")
+        opts["targets"].append(arg)
+
+    if not opts["targets"]:
+        raise ValueError("缺少要下载的文件或目录路径（运行 hget --help 查看用法）")
+    if len(opts["targets"]) > MAX_ITEMS:
+        raise ValueError(f"一次最多下载 {MAX_ITEMS} 个文件/目录，当前指定了 {len(opts['targets'])} 个")
+    if opts["save_name"] is not None:
+        if len(opts["targets"]) > 1:
+            raise ValueError("-o/--name 仅支持单个下载目标")
+        cleaned = opts["save_name"].strip()
+        if not cleaned or "/" in cleaned or "\\" in cleaned or cleaned in (".", ".."):
+            raise ValueError(f"无效的保存文件名: {opts['save_name']}")
+        opts["save_name"] = cleaned
+    return opts
+
+
+def inspect_targets(raw_targets, cwd=None, save_name=None):
+    base_dir = cwd or os.getcwd()
+    items = []
+    for raw in raw_targets:
+        expanded = os.path.expanduser(raw)
+        abs_path = os.path.abspath(os.path.join(base_dir, expanded))
+        if not os.path.exists(abs_path):
+            raise FileNotFoundError(f"路径不存在: {abs_path}")
+        if os.path.isdir(abs_path):
+            name = os.path.basename(abs_path.rstrip(os.sep)) or "archive"
+            out_name = save_name or f"{name}.tar.gz"
+            items.append({
+                "path": abs_path,
+                "name": out_name,
+                "kind": "dir",
+                "size": None,
+            })
+        elif os.path.isfile(abs_path):
+            size = os.path.getsize(abs_path)
+            name = save_name or os.path.basename(abs_path)
+            items.append({
+                "path": abs_path,
+                "name": name,
+                "kind": "file",
+                "size": size,
+            })
+        else:
+            raise ValueError(f"仅支持普通文件或目录: {abs_path}")
+    return items
+
+
+def find_hc(env=None):
+    env = env if env is not None else os.environ
+    from_path = shutil.which("hc", path=env.get("PATH", ""))
+    if from_path:
+        return from_path
+    home = Path(env.get("HOME", str(Path.home())))
+    for candidate in (
+        home / ".local" / "bin" / "hc",
+        home / ".herdr" / "bin" / "hc",
+        Path("/opt/homebrew/bin/hc"),
+        Path("/usr/local/bin/hc"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def build_payload(items, cwd=None, req_id=None):
+    payload = {
+        "v": 1,
+        "id": req_id or secrets.token_hex(8),
+        "action": "download",
+        "items": items,
+    }
+    if cwd:
+        payload["cwd"] = cwd
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def send_label(hc_bin, terminal_id, payload_json, runner=subprocess.run):
+    result = runner(
+        [hc_bin, "label", terminal_id, f"{DOWNLOAD_FILE_LABEL}={payload_json}"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"hc label 执行失败 (exit {result.returncode}): {detail or '未知错误'}")
+
+
+def run_doctor(env=None):
+    env = env if env is not None else os.environ
+    tid = env.get("HC_TERMINAL_ID", "").strip()
+    sock = env.get("HC_TERMINAL_SOCKET", "").strip()
+    hc_bin = find_hc(env)
+    ok = True
+    print(f"hget {VERSION} 环境自检")
+    print(f"  HC_TERMINAL_ID    : {tid or '未设置 ✗'}")
+    if not tid:
+        ok = False
+    print(f"  HC_TERMINAL_SOCKET: {sock or '未设置'}")
+    print(f"  hc 可执行文件      : {hc_bin or '未找到 ✗'}")
+    if not hc_bin:
+        ok = False
+    if ok:
+        print("状态: 就绪 ✓（可执行 hget <文件或目录> 触发本机下载确认窗口）")
+        return 0
+    print("状态: 未就绪 ✗（请在 Herdr App 打开的终端内运行 hget）")
+    return 1
+
+
+def main(argv=None, env=None, runner=subprocess.run):
+    argv = sys.argv[1:] if argv is None else argv
+    env = os.environ if env is None else env
+    try:
+        opts = parse_cli_args(argv)
+    except ValueError as exc:
+        print(f"hget: {exc}", file=sys.stderr)
+        return 2
+
+    if opts["action"] == "help":
+        print(HELP_TEXT.rstrip())
+        return 0
+    if opts["action"] == "version":
+        print(f"hget {VERSION}")
+        return 0
+    if opts["action"] == "doctor":
+        return run_doctor(env)
+
+    terminal_id = env.get("HC_TERMINAL_ID", "").strip()
+    if not terminal_id:
+        print(
+            "hget: 当前终端未设置 HC_TERMINAL_ID，请在 Herdr App 打开的终端中运行（可运行 hget --check 诊断）",
+            file=sys.stderr,
+        )
+        return 1
+
+    hc_bin = find_hc(env)
+    if not hc_bin:
+        print("hget: 未找到 hc 命令，请确认 herdr-core 已安装并在 PATH 中", file=sys.stderr)
+        return 1
+
+    cwd = os.getcwd()
+    try:
+        items = inspect_targets(opts["targets"], cwd=cwd, save_name=opts["save_name"])
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"hget: {exc}", file=sys.stderr)
+        return 1
+
+    payload = build_payload(items, cwd=cwd)
+    try:
+        send_label(hc_bin, terminal_id, payload, runner=runner)
+    except Exception as exc:
+        print(f"hget: {exc}", file=sys.stderr)
+        return 1
+
+    if not opts["quiet"]:
+        if len(items) == 1:
+            it = items[0]
+            meta = "目录 → .tar.gz" if it["kind"] == "dir" else format_size(it["size"])
+            print(f"已在 Herdr 弹出下载确认窗口: {it['name']}" + (f" ({meta})" if meta else ""))
+        else:
+            print(f"已在 Herdr 弹出下载确认窗口: 共 {len(items)} 项 ({', '.join(i['name'] for i in items[:3])}{'…' if len(items) > 3 else ''})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

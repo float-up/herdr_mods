@@ -13,6 +13,7 @@
 | 查看 Git 改动（两栏独立 Tab） | 顶栏 **Changes** 按钮 / `⌘⇧G` / `Ctrl⇧G` | 查看 Git 改动 / Git Changes | `git-changes` + `git-tabs` |
 | 切换 Files 面板 | `⌘⇧E` | 切换 Files 面板 / Toggle Files | `files-panel` |
 | 终端命令行直开 Files | `hopen <文件[:行[:列]]>` | — | `bin/hopen` + `git-tabs` |
+| 远端 SSH 下载文件到本机 | `hget <文件或目录> [...]` | — | `bin/hget` + `remote-download` |
 | 原标签页切换（迁移） | `⌘⌥P` (`cmd-alt-p`) | 切换标签页 / Go to a tab | 官方 `picker` |
 | 搜索跳转 Files 定位 & 提交信息 | 点击结果或 `Enter` | — | `code-search-files` |
 | Agents 会话标题侧边栏 | — | — | `session-agents` |
@@ -55,6 +56,14 @@
   - `hopen .` / `hopen path/to/dir`：在 Files 面板直接切换浏览目标目录树
   - `hopen -c`：收起右侧 Files 面板；`hopen --check`：一键自检当前终端的 `HC_TERMINAL_ID` 与 `hc` 连通性
 - **安装友好**：运行 `python3 scripts/install.py` 会自动将 `hopen` 安装到本机 `~/.local/bin/hopen`，并通过已有 `herdr-core` 连接自动同步到所有已连通的 SSH 远端机器（带所有权校验，绝不覆盖第三方同名文件）；后续新增 SSH 机器时只需运行 `python3 scripts/install.py --sync-cli`（或 `npm run sync-cli`）即可秒级同步。
+
+### 5.1 远端 SSH 命令行下载到本机（`hget` + `remote-download`）
+- 在任意 SSH 远端（或本机）Herdr 终端中执行 `hget`，Herdr App 会立即弹出**居中下载确认窗口**，显示来源机器、文件名、远端路径、文件大小与本机保存目录（默认 `~/Downloads`，可点击「更改目录…」切换并记住），确认后流式下载到本机：
+  - `hget xxx.txt` / `hget a.bin b.png`：支持单个或多个任意类型/大小的普通文件（通过 `hc exec` 按 4 MiB 二进制分片流式传输，实时进度条、支持中途取消，同名默认自动重命名不覆盖）。
+  - `hget ./logs`：传入目录时自动在远端打包为 `<目录名>.tar.gz` 后分片下载，完成后自动清理远端临时包。
+  - `hget -o custom.txt xxx.txt`：自定义保存文件名；`hget --check`：环境自检。
+  - 下载完成后弹窗提供「在 Finder 中显示」与「复制路径」按钮，并发送系统通知。
+- `python3 scripts/install.py`（及 `--sync-cli`）会自动将 `hget` 安装到本机 `~/.local/bin/hget` 并同步到所有已连通的 SSH 远端机器。
 
 ### 6. Agents 会话标题侧边栏（`session-agents`）
 - 克隆官方 `agents` 模块，保留状态、优先级/分组排序、pin、键盘导航与子 agent 树；侧边栏条目与子 agent 采用更紧凑的 11px 字号。
