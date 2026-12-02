@@ -14,6 +14,7 @@
 - 新增 **⌘P 文件模糊搜索**：文件名/路径的连续片段或顺序字符缩写，空格分词全部匹配；文件名匹配优先。回车或点击仍走 Files 联动，不跳到外部编辑器。用户明确授权将官方 `cmd-p` picker 迁移为文件搜索，原 picker 保留命令面板入口；无关自定义绑定不覆盖。
 - 用户补充要求：空输入（含纯空格）不启动搜索，打开面板也不枚举文件；清空输入立即取消任务并清空结果。原 picker 快捷键改为 **Cmd+Option+P**，Herdr 配置键名为 `cmd-alt-p`。
 - **Cmd+Shift+E** 切换 Files：Files 可见且 panel-body.active 为 files 时 hide；其他情况先 select Files 再 show。`files-panel` 瞬时入口执行后关闭自身。不要只 toggle panel（可能仍显示 Changes），也不要向隐藏 Files 发送 mod command（只送达可见实例）。
+- **Files 文件查看器在线编辑与原子保存（本机 + SSH 远端）**：`code-search-files` 打开文件时默认可编辑（`EditorState.new({ readonly: false })`），监听 `change` 事件维护 `dirty` 状态与行偏移，顶栏展示未保存标记 `●` 及 `保存`（`⌘S` / `Ctrl+S`）/ `还原` 按钮。本机保存直接调用原生 `writeTextFile(path, text, expected)`；SSH 远端因 `writeTextFile` 不支持 `on`，通过 `file-save.js` 使用 `exec('python3', ...)` 按 48 KiB base64 分片写同目录临时文件、校验原文件 SHA-256（CAS 冲突检测）并保留权限与软链接后 `os.replace` 原子替换。外部修改冲突时弹出内联提示栏（支持「重新加载」/「强制覆盖」）；未保存时返回目录树、切换 Blame 或打开其他文件均弹出保存确认栏；再次 `hopen` 同一文件时仅跳转行号不丢失未保存改动。
 - **Files 文件查看器逐行 Git Blame 与 MR/PR 链接（方案 C）**：打开文件时并行执行只读 `git log -n 1`、`git remote get-url` 与有界全文件 `git blame --porcelain`（≤3,000 行 / ≤512 KiB，超时或超限自动降级为当前光标行按需 `git blame -L N,N --porcelain`，全程带 `--no-optional-locks -c core.fsmonitor=false`）：
   1. 默认编辑器模式下通过轻量光标跟踪（160ms 检查 `selected_range()`）实时在底部 34px 信息栏显示**当前光标行**的行号、短 hash、作者、相对时间、提交标题（未提交修改行显示 `NEW / 本地未提交修改`，非 Git 仓库静默不显示）；
   2. 顶栏提供 **`Blame`** 开关按钮，可一键切换至虚拟列表整页逐行 Blame 视图（左侧 Blame 列含时间热度条、连续同提交弱化、点击/`↑↓`切行、`Esc` 切回编辑器）；打开整页 Blame 时自动调用 `layout.resize` 将右侧 `panel` 向左扩展（目标 `1040px`，上限由安装器将增强布局 `panel.max` 提升至 `1200px`），退出 Blame 或返回目录树时自动恢复扩展前宽度；
@@ -48,7 +49,8 @@
 | `mods/code-search/mod.json` | overlay 尺寸、命令面板入口 |
 | `mods/code-search/worker.py` | Python 标准库辅助进程：运行/回收 rg、有界解析与队列、Unix socket 服务 |
 | `mods/code-search/rpc.py` | 一次性 socket 客户端，拉取或停止搜索 |
-| `mods/code-search-files/main.js` | 继承接收方 Files 副本，消费打开请求、读取文件、设置选区并显示最近 Git 提交信息 |
+| `mods/code-search-files/main.js` | 继承接收方 Files 副本，消费打开请求、在线编辑保存、设置选区并显示 Git Blame / 提交信息 |
+| `mods/code-search-files/file-save.js` | 纯 JS UTF-8/Base64/SHA-256 编码与本机/SSH 远端原子 CAS 保存逻辑 |
 | `mods/code-search-files/git-info.js` | 单文件最近 Git 提交信息解析与路径拆分纯函数 |
 | `mods/code-search-files/selection.js` | UTF-8 字节列号转 EditorState 的 UTF-16 偏移 |
 | `mods/git-changes/main.js` | 独立 Tab 两栏 Git 改动查看器（左文件列表 + 右虚拟 Diff，含 `git add` 暂存区） |

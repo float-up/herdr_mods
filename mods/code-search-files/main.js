@@ -4,9 +4,10 @@
 // GitLab MR / GitHub PR links.
 import Files from './upstream.js';
 import { Editor, EditorState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
-import { appHome, layout, run, shared, setShared, spaces, readTextFile, exec, theme, settings, checking } from 'herdr';
+import { appHome, layout, run, shared, setShared, spaces, readTextFile, writeTextFile, exec, theme, settings, checking } from 'herdr';
 import { div, svg } from 'gpui-kit';
 import { matchRange } from './selection.js';
+import { saveTextFile } from './file-save.js';
 import {
   GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES, ZERO_SHA,
   parseDotEnv, applyMrBaseUrl, computeBlamePanelWidth,
@@ -55,6 +56,7 @@ function palette(t) {
   const blue = (dark ? t.ansi12 : null) ?? t.ansi4;
   const green = (dark ? t.ansi10 : null) ?? t.ansi2;
   const amber = (dark ? t.ansi11 : null) ?? t.ansi3 ?? t.blocked;
+  const red = (dark ? t.ansi9 : null) ?? t.ansi1;
   const purple = (dark ? t.ansi13 : null) ?? t.ansi5;
   const cyan = (dark ? t.ansi14 : null) ?? t.ansi6;
   return {
@@ -62,11 +64,13 @@ function palette(t) {
     blue,
     green,
     amber,
+    red,
     purple,
     cyan,
     blueFill: t.ansi4,
     greenFill: t.ansi2,
     amberFill: t.ansi3 ?? t.blocked,
+    redFill: t.ansi1,
     purpleFill: t.ansi5,
     cyanFill: t.ansi6,
     selectedBg: alpha(t.ansi4, dark ? '2c' : '1d'),
@@ -86,7 +90,16 @@ export default class SearchFiles extends Files {
   init(props, cx) {
     this.width = 760;
     this.height = 720;
+    this.fileAbsolute = null;
     this.fileText = null;
+    this.savedText = null;
+    this.dirty = false;
+    this.saving = false;
+    this.saveError = null;
+    this.saveConflict = false;
+    this.saveNotice = null;
+    this.saveNoticeTimer = null;
+    this.pendingAction = null;
     this.lineOffsets = [0];
     this.cursorLine = 1;
     this.blameMode = false;
@@ -150,9 +163,19 @@ export default class SearchFiles extends Files {
 
   show(path, cx, request = null) {
     this.clearBlameTimers();
+    this.saveNoticeTimer?.cancel();
+    this.saveNoticeTimer = null;
     if (!path || !request?.blame) this.restorePanelAfterBlame();
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
+    this.fileAbsolute = null;
     this.fileText = null;
+    this.savedText = null;
+    this.dirty = false;
+    this.saving = false;
+    this.saveError = null;
+    this.saveConflict = false;
+    this.saveNotice = null;
+    this.pendingAction = null;
     this.lineOffsets = [0];
     this.cursorLine = Math.max(1, Number(request?.line) || 1);
     this.blameMode = Boolean(request?.blame);
@@ -176,6 +199,7 @@ export default class SearchFiles extends Files {
     const context = this.context, on = request ? request.on : this.on;
     const absolute = path.startsWith('/') ? path : `${this.root}/${path}`;
     const target = splitFilePath(absolute);
+    this.fileAbsolute = absolute;
     this.blameTarget = target;
     this.blameOn = on;
 
@@ -186,14 +210,17 @@ export default class SearchFiles extends Files {
         if (text === null) throw new Error('文件已不存在');
         if (text.includes('\0')) throw new Error('二进制文件不支持预览');
         this.fileText = text;
+        this.savedText = text;
+        this.dirty = false;
         this.lineOffsets = buildLineOffsets(text);
         this.cursorLine = Math.max(1, Math.min(this.lineOffsets.length, this.cursorLine));
         const t = theme(), ext = path.split('.').pop();
         const lang = { ts: 'js', tsx: 'js', jsx: 'js', h: 'cpp', cc: 'cpp', cxx: 'cpp' };
-        this.code = EditorState.new({ language: lang[ext] ?? ext, readonly: true,
+        this.code = EditorState.new({ language: lang[ext] ?? ext, readonly: false,
           value: text, font_family: settings().font_family,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4,
             type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
+        this.code.on('change', (_ev, cx) => this.handleEditorChange(cx));
         if (request) {
           if (request.line != null && Number(request.line) >= 1) {
             this.code.set_selected_range(matchRange(text, Number(request.line), Number(request.column) || 1));
@@ -569,8 +596,217 @@ export default class SearchFiles extends Files {
       .when(Boolean(subject), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(subject)));
   }
 
+  handleEditorChange(cx) {
+    if (!this.code) return;
+    let value;
+    try { value = this.code.value(); } catch { return; }
+    this.fileText = value;
+    this.lineOffsets = buildLineOffsets(value);
+    const wasDirty = this.dirty;
+    const nextDirty = this.savedText !== null && value !== this.savedText;
+    this.dirty = nextDirty;
+    let shouldNotify = wasDirty !== nextDirty;
+    if (this.saveNotice) {
+      this.saveNotice = null;
+      this.saveNoticeTimer?.cancel();
+      this.saveNoticeTimer = null;
+      shouldNotify = true;
+    }
+    if (this.saveError && !this.saveConflict) {
+      this.saveError = null;
+      shouldNotify = true;
+    }
+    if (this.pendingAction && !nextDirty) {
+      this.pendingAction = null;
+      shouldNotify = true;
+    }
+    if (shouldNotify) cx.notify();
+  }
+
+  saveFile(cx, { force = false, after = null } = {}) {
+    if (!this.code || !this.file || !this.fileAbsolute || this.saving) return;
+    let currentText;
+    try { currentText = this.code.value(); } catch { return; }
+    if (!force && currentText === this.savedText) {
+      this.dirty = false;
+      this.saveError = null;
+      this.saveConflict = false;
+      if (after) this.runPendingAction(after, cx);
+      else cx.notify();
+      return;
+    }
+    const serial = this.openSerial;
+    const context = this.context;
+    const absolute = this.fileAbsolute;
+    const on = this.blameOn;
+    const expected = this.savedText;
+    this.saving = true;
+    this.saveError = null;
+    this.saveConflict = false;
+    this.saveNotice = null;
+    this.saveNoticeTimer?.cancel();
+    this.saveNoticeTimer = null;
+    cx.notify();
+
+    cx.spawn(async cx => {
+      try {
+        await saveTextFile({
+          path: absolute,
+          text: currentText,
+          expected,
+          on,
+          force,
+          readTextFile,
+          writeTextFile,
+          exec,
+        });
+        if (serial !== this.openSerial || !this.current(context)) return;
+        this.saving = false;
+        this.savedText = currentText;
+        let latest = currentText;
+        try { if (this.code) latest = this.code.value(); } catch { /* ignore */ }
+        this.dirty = latest !== this.savedText;
+        this.saveError = null;
+        this.saveConflict = false;
+        this.saveNotice = '已保存';
+        this.saveNoticeTimer?.cancel();
+        this.saveNoticeTimer = cx.timer.after(2200, cx => {
+          if (serial === this.openSerial) {
+            this.saveNotice = null;
+            cx.notify();
+          }
+        });
+        if (this.context) this.context.dirtyAt = Date.now() + 1;
+        if (this.inGitRepo && this.blameTarget && !this.dirty) {
+          if (this.lineOffsets.length <= MAX_FULL_BLAME_LINES && currentText.length <= MAX_FULL_BLAME_BYTES) {
+            this.loadFullBlame(serial, context, this.blameTarget, on, cx, true);
+          } else {
+            this.loadSingleLineBlame(this.cursorLine, serial, context, cx);
+          }
+        }
+        if (after && !this.dirty) {
+          this.pendingAction = null;
+          this.runPendingAction(after, cx);
+          return;
+        }
+        cx.notify();
+      } catch (err) {
+        if (serial !== this.openSerial || !this.current(context)) return;
+        this.saving = false;
+        if (err?.code === 'CONFLICT') {
+          this.saveConflict = true;
+          this.saveError = err.message || '文件已被外部修改，请重新加载或选择强制覆盖';
+        } else {
+          this.saveConflict = false;
+          this.saveError = String(err?.message ?? err);
+        }
+        cx.notify();
+      }
+    });
+  }
+
+  revertFile(cx) {
+    if (!this.code || this.savedText === null || this.saving) return;
+    this.code.set_value(this.savedText);
+    this.fileText = this.savedText;
+    this.lineOffsets = buildLineOffsets(this.savedText);
+    this.dirty = false;
+    this.saveError = null;
+    this.saveConflict = false;
+    this.pendingAction = null;
+    this.code.focus();
+    cx.notify();
+  }
+
+  reloadFromDisk(cx) {
+    if (!this.file || this.saving) return;
+    this.show(this.file, cx, { on: this.blameOn, line: this.cursorLine, column: 1, focus: true });
+    cx.notify();
+  }
+
+  requestAction(action, cx) {
+    if (!this.dirty) {
+      this.runPendingAction(action, cx);
+      return;
+    }
+    this.pendingAction = action;
+    cx.notify();
+  }
+
+  runPendingAction(action, cx) {
+    if (!action) return;
+    this.pendingAction = null;
+    if (action.type === 'back') {
+      setShared('code-search.files-context', null);
+      this.show(null);
+      cx.notify();
+    } else if (action.type === 'blame') {
+      this.toggleBlameMode(cx);
+    } else if (action.type === 'open') {
+      const req = action.request;
+      if (req.kind === 'dir') this.show(null);
+      else this.show(req.path, cx, req);
+      cx.notify();
+    }
+  }
+
+  editBanner(t, p) {
+    if (this.saveConflict) {
+      return h_flex().id('files-conflict-banner').h(36).flex_none().px(12).gap(8).items_center()
+        .bg(alpha(p.amberFill, p.dark ? '24' : '16')).border_b(1).border_color(alpha(p.amberFill, '66')).text_size(11)
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(p.amber)
+          .child(this.saveError || '文件已被外部修改，是否重新加载或强制覆盖？'))
+        .child(div().id('files-conflict-reload').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground).cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.reloadFromDisk(cx)).child('重新加载'))
+        .child(div().id('files-conflict-force').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(alpha(p.redFill, p.dark ? '34' : '20')).border_1().border_color(alpha(p.redFill, '88'))
+          .text_color(p.red).font_semibold().cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.saveFile(cx, { force: true, after: this.pendingAction })).child('强制覆盖'))
+        .child(div().id('files-conflict-dismiss').px(6).h(22).flex_none().flex().items_center().rounded(5)
+          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.saveConflict = false; this.saveError = null; cx.notify(); }).child('✕'));
+    }
+    if (this.saveError) {
+      return h_flex().id('files-save-error').h(36).flex_none().px(12).gap(8).items_center()
+        .bg(alpha(p.redFill, p.dark ? '22' : '14')).border_b(1).border_color(alpha(p.redFill, '66')).text_size(11)
+        .child(div().flex_1().min_w(0).truncate().text_color(p.red).child(this.saveError))
+        .child(div().id('files-save-retry').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground).cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.saveFile(cx, { after: this.pendingAction })).child('重试'))
+        .child(div().id('files-save-dismiss').px(6).h(22).flex_none().flex().items_center().rounded(5)
+          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.saveError = null; cx.notify(); }).child('✕'));
+    }
+    if (this.pendingAction) {
+      const action = this.pendingAction;
+      return h_flex().id('files-unsaved-banner').h(36).flex_none().px(12).gap(8).items_center()
+        .bg(alpha(p.amberFill, p.dark ? '24' : '16')).border_b(1).border_color(alpha(p.amberFill, '66')).text_size(11)
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(p.amber)
+          .child('当前文件有未保存修改'))
+        .child(div().id('files-pending-save').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(alpha(p.blueFill, p.dark ? '34' : '20')).border_1().border_color(alpha(p.blueFill, '88'))
+          .text_color(p.blue).font_semibold().cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.saveFile(cx, { after: action })).child('保存并继续'))
+        .child(div().id('files-pending-discard').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(t.raised).border_1().border_color(t.border).text_color(p.red).cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            if (action.type === 'blame') this.revertFile(cx);
+            this.dirty = false;
+            this.runPendingAction(action, cx);
+          }).child('放弃修改'))
+        .child(div().id('files-pending-cancel').px(6).h(22).flex_none().flex().items_center().rounded(5)
+          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.pendingAction = null; cx.notify(); }).child('取消'));
+    }
+    return null;
+  }
+
   render(cx) {
-    if (checking()) return div().child('Files · Search & Blame integration');
+    if (checking()) return div().child('Files · Search, Edit & Blame integration');
 
     // Let upstream run context-switch detection & folder polling FIRST so
     // `this.context` reflects any updated `code-search.files-context` before
@@ -587,12 +823,22 @@ export default class SearchFiles extends Files {
       cx.spawn(async cx => {
         if (shared('code-search.open-file')?.id !== request.id) return;
         setShared('code-search.open-file', null);
-        if (request.kind === 'dir') {
-          this.show(null);
-        } else {
-          this.show(request.path, cx, request);
+        const sameFile = request.kind !== 'dir'
+          && this.file && this.code
+          && (request.path === this.file || request.path === this.fileAbsolute)
+          && (request.on ?? null) === (this.blameOn ?? null);
+        if (sameFile) {
+          if (request.line != null && Number(request.line) >= 1) {
+            const text = this.fileText ?? '';
+            this.cursorLine = Math.max(1, Math.min(this.lineOffsets.length, Number(request.line)));
+            this.code.set_selected_range(matchRange(text, Number(request.line), Number(request.column) || 1));
+          }
+          if (request.blame && !this.blameMode) this.requestAction({ type: 'blame' }, cx);
+          else if (request.focus !== false && !this.blameMode) this.code.focus();
+          cx.notify();
+          return;
         }
-        cx.notify();
+        this.requestAction({ type: 'open', request }, cx);
       });
     }
 
@@ -605,9 +851,11 @@ export default class SearchFiles extends Files {
     const fontSize = Math.min(14, Math.max(11, Number(cfg.font_size) || 12));
     const rowH = Math.ceil(fontSize * 1.75);
     const charW = fontSize * 0.64;
+    const banner = this.editBanner(t, p);
+    const bannerH = banner ? 36 : 0;
     const bar = this.commitBar(t, p);
     const barH = bar ? 34 : 0;
-    const bodyH = Math.max(120, (this.height ?? 720) - 42 - barH);
+    const bodyH = Math.max(120, (this.height ?? 720) - 42 - bannerH - barH);
     const blameColW = Math.min(240, Math.max(180, Math.round((this.width ?? 760) * 0.30)));
     const gutterW = Math.ceil(this.blameRows.gutterChars * charW) + 14;
     const blameContentW = Math.max((this.width ?? 760) - 2, blameColW + gutterW + Math.ceil(this.blameRows.longest * charW) + 32);
@@ -619,6 +867,13 @@ export default class SearchFiles extends Files {
 
     return v_flex().id('files').size_full().min_h(0).rounded(10).overflow_hidden()
       .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      .on_key_down((event, cx) => {
+        const chord = event.keystroke ?? event.key;
+        if ((chord === 'cmd-s' || chord === 'ctrl-s') && this.file && !this.blameMode) {
+          cx.stop_propagation();
+          this.saveFile(cx);
+        }
+      })
       .on_size_change((size, cx) => {
         const zoom = settings().zoom ?? 1;
         const height = Math.round(size.height / zoom);
@@ -632,19 +887,41 @@ export default class SearchFiles extends Files {
       .child(h_flex().h(42).flex_none().px(12).gap(8).items_center().bg(t.surface).border_b(1).border_color(t.border)
         .child(div().id('files-back').w(22).h(24).flex().items_center().justify_center().rounded(5)
           .cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => { setShared('code-search.files-context', null); this.show(null); cx.notify(); }).child('←'))
+          .on_click((_e, cx) => this.requestAction({ type: 'back' }, cx)).child('←'))
         .child(div().font_semibold().flex_none().child('Files'))
-        .child(h_flex().flex_1().min_w(0).justify_end().gap(3).items_center()
+        .child(h_flex().flex_1().min_w(0).justify_end().gap(4).items_center()
           .when(Boolean(fileDir), el => el.child(div().truncate().text_size(11).text_color(t.muted).child(`${fileDir}/`)))
-          .child(div().flex_none().font_semibold().text_size(12).text_color(t.foreground).child(fileName)))
+          .child(div().flex_none().font_semibold().text_size(12).text_color(t.foreground).child(fileName))
+          .when(this.dirty, el => el.child(div().flex_none().text_size(10).text_color(p.amber)
+            .tooltip('有未保存修改（⌘S 保存）').child('●')))
+          .when(Boolean(this.saveNotice && !this.dirty && !this.saving), el => el.child(div().flex_none()
+            .px(6).py(1).rounded(4).bg(alpha(p.greenFill, p.dark ? '26' : '18'))
+            .border_1().border_color(alpha(p.greenFill, '66'))
+            .text_size(10).font_semibold().text_color(p.green).child(this.saveNotice))))
+        .when(this.dirty || this.saving, el => el
+          .child(div().id('files-save').px(8).h(24).flex_none().flex().items_center().rounded(6)
+            .border_1().border_color(alpha(p.blueFill, '88'))
+            .bg(alpha(p.blueFill, p.dark ? '30' : '1e'))
+            .text_color(p.blue).font_semibold().text_size(11)
+            .when(!this.saving, b => b.cursor_pointer().hover(s => s.bg(t.hover))
+              .on_click((_e, cx) => this.saveFile(cx)))
+            .tooltip('保存修改 (⌘S / Ctrl+S)')
+            .child(this.saving ? '保存中…' : '保存'))
+          .when(!this.saving, e => e.child(div().id('files-revert').px(7).h(24).flex_none().flex().items_center().rounded(6)
+            .border_1().border_color(t.border).bg(t.raised).text_color(t.muted).text_size(11)
+            .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip('放弃未保存修改并恢复到上次保存内容')
+            .on_click((_e, cx) => this.revertFile(cx))
+            .child('还原'))))
         .when(showBlameBtn, el => el.child(div().id('files-toggle-blame').px(8).h(24).flex_none().flex().items_center().rounded(6)
           .border_1().border_color(this.blameMode ? alpha(p.blueFill, '99') : t.border)
           .bg(this.blameMode ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
           .text_color(this.blameMode ? p.blue : t.foreground)
           .font_semibold().text_size(11).cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip(this.blameMode ? '切回代码编辑器视图（支持语法高亮与复制）' : '切换整页逐行 Git Blame 视图')
-          .on_click((_e, cx) => this.toggleBlameMode(cx))
+          .tooltip(this.blameMode ? '切回代码编辑器视图（支持编辑与语法高亮）' : '切换整页逐行 Git Blame 视图')
+          .on_click((_e, cx) => this.blameMode ? this.toggleBlameMode(cx) : this.requestAction({ type: 'blame' }, cx))
           .child(this.blameMode ? '✓ Blame' : 'Blame'))))
+      .when(Boolean(banner), el => el.child(banner))
       .when(!this.blameMode, el => el.child(this.code
         ? Editor.new(this.code).font_family(font).text_size(fontSize).flex_1().min_h(0)
         : div().flex_1().p(12).text_color(t.muted).child(this.fileError || 'Loading file…')))
