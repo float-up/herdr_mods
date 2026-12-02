@@ -3,6 +3,8 @@ import { v_flex, h_flex, InputState, Input, v_virtual_list, Scrollbar, VirtualLi
 import { exec, appHome, readTextFile, spaces, panes, focused, theme, settings, checking, closeOverlay, run, nextCommand, props as modProps, setShared, layout } from "herdr";
 import { filters, token, location, label, groupResults, literalParts } from "./model.js";
 
+const SEARCH_DEBOUNCE_MS = 800;
+
 export default class CodeSearch extends View {
   init(props, cx) {
     props = modProps() ?? props ?? {};
@@ -74,13 +76,13 @@ export default class CodeSearch extends View {
     });
   }
 
-  schedule(cx, delay = 350) {
+  schedule(cx, delay = SEARCH_DEBOUNCE_MS) {
     this.stop(cx);
     const revision = this.revision;
     this.rows = []; this.selected = -1;
     this.collapsed.clear(); this.grouped = groupResults([]);
     const hasQuery = Boolean(this.query.value().trim());
-    this.message = hasQuery ? "等待搜索…" : "输入关键字搜索当前目录";
+    this.message = hasQuery ? "等待搜索（Enter 立即开始）…" : "输入关键字搜索当前目录";
     if (!hasQuery) { cx.notify(); return; }
     this.timer = cx.timer.after(delay, cx => {
       if (revision === this.revision) this.search(cx, revision);
