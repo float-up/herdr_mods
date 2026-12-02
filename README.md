@@ -16,6 +16,7 @@
 | 原标签页切换（迁移） | `⌘⌥P` (`cmd-alt-p`) | 切换标签页 / Go to a tab | 官方 `picker` |
 | 搜索跳转 Files 定位 & 提交信息 | 点击结果或 `Enter` | — | `code-search-files` |
 | Agents 会话标题侧边栏 | — | — | `session-agents` |
+| 便签本（悬浮窗，自动存到 ~/Documents） | `⌘⇧N`；窗内 `⌘N` 新建 / `Esc`·`⌘W` 完成 | 便签本 / Sticky Notes | `sticky-notes` |
 
 ### 1. 代码文本搜索（`code-search`）
 - 自动绑定打开面板时的机器（SSH 或本机）、当前目录与 space/tab；可在“筛选”中修改搜索目录。
@@ -65,6 +66,12 @@
 - **完全懒加载**：仅在当前窗口可见/激活且聚焦在 SSH 远端 space 时才启动 2 秒定时器并采样（首次切入 450ms 自动补采一次快速算出 CPU%）；切回本机空间、窗口失焦/隐藏或聚焦本地浮窗终端时自动停止定时器，零后台轮询、无需安装远端脚本。
 - 自动适配 **cgroup v2 → cgroup v1 → Linux `/proc`**，在容器化开发空间中准确读取容器配额与 Working Set 内存（`usage - inactive_file`），磁盘按当前工作目录挂载点统计；支持阈值着色（≥75% 琥珀警告、≥90% 红色高亮），悬浮显示核数、内存明细与磁盘剩余空间，点击立即刷新，远端离线时自动退避至 10 秒重试。
 
+### 8. 便签本（`sticky-notes`）
+- `⌘⇧N` 或命令面板「便签本」打开悬浮窗（应用窗口 88%），所有便签以卡片平铺（首行标题 + 正文预览 + 文件名/修改时间，按最近修改排序）。
+- 点「＋ 新便签」或按 `⌘N`：在**窗口正中**弹出大号编辑卡片并自动聚焦，15px 字号、软换行；顶栏实时预览将保存的文件名，可选 6 种卡片颜色。点击已有卡片在同一位置编辑。
+- **关闭即保存**：`Esc` / `⌘W` / `⌘Enter` / 点「完成」/ 点遮罩关闭编辑卡片，或关闭整个便签本（含退出 App）时，自动写入 `~/Documents/<首行前 45 字>_<创建日期 YYYY-MM-DD>.txt`；首行中 `/ \ : * ? " < > |` 与控制字符替换为空格，重名追加 ` (2)`。修改首行会改名（旧文件内容未被外部改动时才删除）；外部改过的文件不覆盖，另存新名。
+- 清空内容后关闭或「删除」（二次确认）会将文件移到废纸篓；空白新便签不保存。编辑中每 0.9s 写一份草稿到 `~/.config/herdr-app/data/sticky-notes/draft.json`，崩溃后下次打开自动恢复；便签列表索引在同目录 `index.json`（不会扫描整个 Documents）。
+
 ## 项目结构
 
 ```text
@@ -99,6 +106,10 @@
 │   │   └── mod.json          # 命令面板入口定义
 │   ├── session-agents/       # 克隆官方 agents 后的会话标题解析逻辑
 │   │   └── names.js          # 终端标题 / OSC 7501 report.msg 解析与安全回退
+│   ├── sticky-notes/         # 便签本悬浮窗：平铺卡片、居中编辑、关闭即存 ~/Documents
+│   │   ├── main.js           # GPUI 视图、编辑生命周期、文件保存/改名/废纸篓与草稿恢复
+│   │   ├── model.js          # 文件名（首行 45 字 + 日期）、索引解析、网格与预览纯函数
+│   │   └── mod.json          # dialog overlay 尺寸与命令面板入口
 │   └── remote-status/        # 克隆官方 workspace-status 后的 SSH 远端资源状态栏
 │       ├── metrics.js        # cgroup v2/v1 + /proc 只读探测脚本、解析与格式化纯函数
 │       └── monitor.js        # 2 秒轮询调度、失焦休眠、退避重试与状态栏渲染
@@ -118,7 +129,8 @@
 │   ├── agent-names.test.js   # Codex 标题、agy report.msg 缓存与回退规则测试
 │   ├── git-changes.test.js   # 文件提交信息解析、暂存/工作区 status 与 diff 解析测试
 │   ├── git-blame.test.js     # 逐行 Blame、MR/PR 链接解析与 .env 覆盖测试
-│   └── remote-status.test.js # 远端 cgroup v2/v1、/proc 与磁盘指标解析测试
+│   ├── remote-status.test.js # 远端 cgroup v2/v1、/proc 与磁盘指标解析测试
+│   └── sticky-notes.test.js  # 便签文件名截断/清洗、重名后缀、索引容错与网格预览测试
 ├── package.json              # npm scripts（test / install-mod / sync-cli）
 ├── AGENTS.md                 # 开发约定、架构边界与维护指南
 └── README.md

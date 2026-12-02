@@ -101,6 +101,19 @@ for name in ('main.js', 'model.js', 'mod.json'):
 (git_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(git_destination)], check=True)
 
+notes_source = source.parent / 'sticky-notes'
+notes_destination = home / 'mods/sticky-notes'
+subprocess.run(['herdr-app', 'check', str(notes_source)], check=True)
+if notes_destination.exists():
+    if not (notes_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('sticky-notes name already taken; refusing to overwrite')
+    shutil.copytree(notes_destination, backup / 'sticky-notes')
+notes_destination.mkdir(parents=True, exist_ok=True)
+for name in ('main.js', 'model.js', 'mod.json'):
+    shutil.copy2(notes_source / name, notes_destination / name)
+(notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
+
 # Official mods/layouts are replaced by Herdr updates. Clone before extending.
 agents_mod = home / 'mods/session-agents'
 if not agents_mod.exists():
@@ -281,6 +294,22 @@ for key in ('cmd-shift-g', 'ctrl-shift-g'):
         print('Shortcut skipped:', key, 'already customized in', conflicts)
     else:
         bindings[key] = git_action
+notes_action = 'mod.open:sticky-notes'
+if bindings.get('cmd-shift-m') == notes_action:
+    del bindings['cmd-shift-m']
+conflicts = [section for section, values in keys.items()
+             if 'cmd-shift-n' in values and values['cmd-shift-n'] != notes_action]
+if conflicts:
+    print('Shortcut skipped: cmd-shift-n already customized in', conflicts)
+else:
+    bindings['cmd-shift-n'] = notes_action
+# Inside the notepad, ⌘N / ⌘W act on notes instead of spaces/tabs.
+notes_keys = keys.setdefault('mod:sticky-notes', {})
+for key, value in (('cmd-n', 'sticky-notes.new'), ('cmd-w', 'sticky-notes.close-note')):
+    if notes_keys.get(key, value) != value:
+        print('Shortcut skipped:', key, 'already customized in mod:sticky-notes')
+    else:
+        notes_keys[key] = value
 if keys_file.exists():
     shutil.copy2(keys_file, backup / "keys.json")
 temporary = home / "keys.code-search.tmp"

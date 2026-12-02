@@ -1,0 +1,357 @@
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
+import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps } from "herdr";
+import {
+  COLORS, MAX_NOTES, noteFileName, nameMatches, baseName, parseIndex, serializeIndex,
+  gridColumns, firstLine, previewBody, relativeTime, dateStamp,
+} from "./model.js";
+
+const DRAFT_DELAY_MS = 900;
+const CARD_HEIGHT = 196;
+const GAP = 14;
+
+export default class StickyNotes extends View {
+  init(props, cx) {
+    this.props = modProps() ?? props ?? {};
+    this.notes = [];
+    this.editing = null;
+    this.editor = null;
+    this.loading = true;
+    this.message = '';
+    this.size = { width: 1100, height: 760 };
+    this.folder = `${home()}/Documents`;
+    this.stateDir = `${appHome()}/data/sticky-notes`;
+    this.indexText = null;
+    this.draftText = null;
+    this.chain = Promise.resolve();
+    this.handle = cx.focus_handle();
+    if (checking()) { this.loading = false; return; }
+    cx.spawn(async cx => {
+      try { await this.load(); } catch (error) { this.message = `读取便签失败：${error}`; }
+      this.loading = false;
+      if (typeof this.props.text === 'string' || this.props.create === true) {
+        this.newNote(cx, typeof this.props.text === 'string' ? this.props.text : '');
+      }
+      cx.notify();
+    });
+    cx.spawn(async cx => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === 'focus') { if (this.editor) this.editor.focus(); else this.handle.focus(); }
+        else if (/(^|\.)new$/.test(command)) this.newNote(cx);
+        else if (/(^|\.)close-note$/.test(command)) this.closeEditor(cx);
+        cx.notify();
+      }
+    });
+    this.handle.focus();
+  }
+
+  // ---------- persistence ----------
+
+  async load() {
+    await exec('mkdir', ['-p', this.stateDir]).catch(() => null);
+    this.indexText = await readTextFile(`${this.stateDir}/index.json`);
+    const entries = parseIndex(this.indexText);
+    const texts = await Promise.all(entries.map(entry => readTextFile(entry.path).catch(() => null)));
+    this.notes = entries.map((entry, i) => texts[i] == null ? null : { ...entry, text: texts[i], saved: texts[i] })
+      .filter(Boolean);
+    const missing = entries.length - this.notes.length;
+    // A draft survives a crash or forced quit while a note was open.
+    this.draftText = await readTextFile(`${this.stateDir}/draft.json`);
+    let draft = null;
+    try { draft = this.draftText ? JSON.parse(this.draftText) : null; } catch { draft = null; }
+    if (draft && typeof draft.text === 'string') {
+      let note = this.notes.find(n => n.id === draft.id);
+      if (!note && draft.text.trim()) {
+        note = { id: draft.id ?? this.newId(), path: null, created: draft.created ?? Date.now(), updated: Date.now(), color: draft.color ?? 0, text: '', saved: null };
+        this.notes.push(note);
+      }
+      if (note && draft.text !== note.text) { note.text = draft.text; await this.save(note); }
+    }
+    await this.clearDraft();
+    if (missing) await this.writeIndex();
+    if (missing) this.message = `${missing} 个便签文件已不在原位置，已从列表移除`;
+  }
+
+  newId() {
+    return `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  async writeIndex() {
+    const text = serializeIndex(this.notes) + '\n';
+    if (text === this.indexText) return;
+    try {
+      await writeTextFile(`${this.stateDir}/index.json`, text, this.indexText);
+    } catch {
+      // Another copy wrote meanwhile: the newest list wins.
+      const current = await readTextFile(`${this.stateDir}/index.json`);
+      await writeTextFile(`${this.stateDir}/index.json`, text, current);
+    }
+    this.indexText = text;
+  }
+
+  async writeDraft(note, text) {
+    const value = JSON.stringify({ id: note.id, created: note.created, color: note.color, text });
+    try {
+      const current = await readTextFile(`${this.stateDir}/draft.json`);
+      await writeTextFile(`${this.stateDir}/draft.json`, value, current);
+      this.draftText = value;
+    } catch { /* Draft is a best-effort safety net. */ }
+  }
+
+  async clearDraft() {
+    try {
+      const current = await readTextFile(`${this.stateDir}/draft.json`);
+      if (current != null && current !== '') await writeTextFile(`${this.stateDir}/draft.json`, '', current);
+    } catch { /* ignore */ }
+    this.draftText = '';
+  }
+
+  /** Serialized: every file operation for all notes runs one at a time. */
+  save(note) {
+    const run = this.chain.then(() => this.saveNow(note));
+    this.chain = run.catch(() => null);
+    return run;
+  }
+
+  async saveNow(note) {
+    const text = note.text ?? '';
+    if (!text.trim()) {
+      if (note.path) await this.trash(note);
+      this.notes = this.notes.filter(n => n !== note);
+      await this.writeIndex();
+      return;
+    }
+    if (note.path && text === note.saved && nameMatches(note.path, text, note.created)) return;
+    note.updated = Date.now();
+    if (note.path && nameMatches(note.path, text, note.created)) {
+      try {
+        await writeTextFile(note.path, text, note.saved);
+        note.saved = text;
+        await this.writeIndex();
+        return;
+      } catch {
+        // Edited elsewhere since we read it: keep both, save ours under a new name.
+        note.path = null; note.saved = null;
+      }
+    }
+    const previous = note.path ? { path: note.path, saved: note.saved } : null;
+    let written = null;
+    for (let attempt = 1; attempt <= 50 && !written; attempt++) {
+      const path = `${this.folder}/${noteFileName(text, note.created, attempt)}`;
+      if (previous && path === previous.path) continue;
+      if (await readTextFile(path).catch(() => null) != null) continue;
+      try { await writeTextFile(path, text, null); written = path; } catch { /* taken: try next */ }
+    }
+    if (!written) throw new Error('无法在 ~/Documents 中创建便签文件');
+    note.path = written; note.saved = text;
+    await this.writeIndex();
+    // The first line changed: drop the old file only if nobody else edited it.
+    if (previous) {
+      const current = await readTextFile(previous.path).catch(() => null);
+      if (current === previous.saved) await exec('rm', ['-f', '--', previous.path]).catch(() => null);
+    }
+  }
+
+  async trash(note) {
+    const name = baseName(note.path);
+    const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '.');
+    const target = `${home()}/.Trash/${name.replace(/\.txt$/, '')} ${stamp}.txt`;
+    let result = await exec('mv', ['-n', '--', note.path, target]).catch(() => null);
+    if (result?.code === 0) return;
+    result = await exec('osascript', ['-e', 'on run argv', '-e', 'tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)', '-e', 'end run', note.path]).catch(() => null);
+    if (result?.code !== 0) throw new Error(`无法移到废纸篓：${note.path}`);
+  }
+
+  // ---------- editing ----------
+
+  newNote(cx, text = '') {
+    if (this.editing) this.closeEditor(cx);
+    if (this.notes.length >= MAX_NOTES) { this.message = `最多 ${MAX_NOTES} 个便签，请先删除一些`; cx.notify(); return; }
+    const used = this.notes.length ? this.notes.reduce((a, n) => Math.max(a, n.updated), 0) : 0;
+    const last = this.notes.find(n => n.updated === used);
+    const note = { id: this.newId(), path: null, created: Date.now(), updated: Date.now(), color: ((last?.color ?? -1) + 1) % COLORS.length, text, saved: null };
+    this.notes.push(note);
+    this.openEditor(note, cx);
+  }
+
+  openEditor(note, cx) {
+    if (this.editing === note) return;
+    if (this.editing) this.closeEditor(cx);
+    this.editing = note;
+    this.editor = TextareaState.new({ value: note.text, rows: this.editorRows(), placeholder: '写点什么… 首行将作为文件名（最多 45 字）' });
+    this.editor.set_soft_wrap(true);
+    this.editor.set_rows(this.editorRows());
+    this.editor.on('change', (_e, cx) => {
+      this.draftTimer?.cancel();
+      const editor = this.editor;
+      this.draftTimer = cx.timer.after(DRAFT_DELAY_MS, cx => {
+        if (this.editor !== editor || this.editing !== note) return;
+        const text = editor.value();
+        cx.spawn(async () => { await this.writeDraft(note, text); });
+        cx.notify();
+      });
+      cx.notify();
+    });
+    this.editor.focus();
+    cx.timer.after(60, () => this.editor?.focus());
+    cx.notify();
+  }
+
+  closeEditor(cx) {
+    const note = this.editing, editor = this.editor;
+    if (!note || !editor) return;
+    this.draftTimer?.cancel();
+    note.text = editor.value();
+    this.editing = null; this.editor = null;
+    editor.blur(); editor.release();
+    this.handle.focus();
+    cx.spawn(async cx => {
+      try {
+        await this.save(note);
+        await this.clearDraft();
+        this.message = note.path && this.notes.includes(note) ? `已保存 ${baseName(note.path)}` : '';
+      } catch (error) {
+        this.message = `保存失败：${error}`;
+      }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  deleteEditing(cx) {
+    if (!this.editing) return;
+    if (!this.confirmDelete) {
+      this.confirmDelete = true;
+      cx.timer.after(2500, cx => { this.confirmDelete = false; cx.notify(); });
+      cx.notify();
+      return;
+    }
+    this.confirmDelete = false;
+    this.editor.set_value('');
+    this.closeEditor(cx);
+  }
+
+  async close() {
+    // Closing the notepad (Esc, ✕, app quit) saves the open note.
+    if (!this.editing || !this.editor) return;
+    this.editing.text = this.editor.value();
+    try { await this.save(this.editing); await this.clearDraft(); } catch { /* draft keeps it */ }
+  }
+
+  // ---------- UI ----------
+
+  button(id, text, fn, { primary = false, danger = false, enabled = true } = {}) {
+    const t = theme();
+    return div().id(id).px(12).h(30).flex_none().flex().items_center().rounded(7).text_size(12)
+      .bg(primary ? t.solid : danger ? t.blocked : t.surface)
+      .text_color(primary ? t.solid_foreground : danger ? t.background : t.muted)
+      .when(enabled, el => el.cursor_pointer().hover(s => s.opacity(0.85)).on_click((_e, cx) => fn(cx)))
+      .child(text);
+  }
+
+  card(note, width, t, active) {
+    const color = COLORS[note.color % COLORS.length];
+    const title = firstLine(note.text) || '（空白便签）';
+    const body = previewBody(note.text);
+    return v_flex().id(`note-${note.id}`).w(width).h(CARD_HEIGHT).flex_none().overflow_hidden().rounded(10)
+      .bg(t.surface).border_1().border_color(active ? color : t.border)
+      .when(!this.editing, el => el.cursor_pointer().hover(s => s.border_color(color).bg(t.raised))
+        .on_click((_e, cx) => this.openEditor(note, cx)))
+      .child(div().h(5).w_full().flex_none().bg(color))
+      .child(v_flex().flex_1().min_h(0).px(14).pt(10).pb(8).gap(6)
+        .child(div().w_full().truncate().text_size(14).font_semibold().text_color(t.foreground).child(title))
+        .child(v_flex().flex_1().min_h(0).overflow_hidden().gap(2).text_size(12).text_color(t.muted)
+          .children(body.split('\n').map(line => div().w_full().truncate().child(line || ' ')))))
+      .child(h_flex().h(28).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border)
+        .child(div().w(8).h(8).rounded(4).flex_none().bg(color))
+        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(note.path ? baseName(note.path) : '未保存'))
+        .child(div().flex_none().text_size(10).text_color(t.dim).child(relativeTime(note.updated))));
+  }
+
+  newCard(width, t) {
+    return v_flex().id('note-new').w(width).h(CARD_HEIGHT).flex_none().rounded(10).items_center().justify_center().gap(8)
+      .border_1().border_dashed().border_color(t.input).text_color(t.dim)
+      .when(!this.editing, el => el.cursor_pointer().hover(s => s.border_color(t.accent).text_color(t.accent))
+        .on_click((_e, cx) => this.newNote(cx)))
+      .child(div().text_size(30).child('＋'))
+      .child(div().text_size(12).child('新便签  ⌘N'));
+  }
+
+  editorBox() {
+    return { width: Math.min(780, this.size.width - 80), height: Math.min(620, this.size.height - 70) };
+  }
+
+  editorRows() {
+    return Math.max(4, Math.floor((this.editorBox().height - 6 - 46 - 34 - 16) / 24));
+  }
+
+  editorLayer(t) {
+    const note = this.editing, color = COLORS[note.color % COLORS.length];
+    const { width, height } = this.editorBox();
+    const text = this.editor.value();
+    const target = text.trim() ? `→ ~/Documents/${noteFileName(text, note.created)}` : '空白便签关闭后不保存';
+    const chars = Array.from(text).length;
+    return div().absolute().inset_0().flex().items_center().justify_center().bg('#000000a6')
+      .id('note-backdrop').on_click((_e, cx) => this.closeEditor(cx))
+      .child(v_flex().id('note-editor').w(width).h(height).rounded(14).overflow_hidden().bg(t.background)
+        .border_1().border_color(color).shadow_lg()
+        .on_mouse_down('left', (_e, cx) => cx.stop_propagation())
+        .child(div().h(6).w_full().flex_none().bg(color))
+        .child(h_flex().h(46).flex_none().px(18).gap(10).items_center()
+          .child(div().flex_none().text_size(13).font_semibold().text_color(t.foreground).child(note.path ? '编辑便签' : '新便签'))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(dateStamp(note.created)))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(target))
+          .child(h_flex().flex_none().gap(5).children(COLORS.map((c, i) => div().id(`note-color-${i}`).w(14).h(14).rounded(7).bg(c)
+            .cursor_pointer().border_2().border_color(i === note.color ? t.foreground : c)
+            .on_click((_e, cx) => { note.color = i; cx.spawn(async () => { if (note.path) await this.writeIndex(); }); cx.notify(); }))))
+          .when(Boolean(note.path), el => el.child(this.button('note-delete', this.confirmDelete ? '再点一次删除' : '删除', cx => this.deleteEditing(cx), { danger: this.confirmDelete })))
+          .child(this.button('note-done', '完成  Esc', cx => this.closeEditor(cx), { primary: true })))
+        .child(div().flex_1().min_h(0).px(18).pb(6)
+          .child(Textarea.new(this.editor).w_full().h(height - 6 - 46 - 34 - 8).text_size(15)
+            .text_color(t.foreground).bg(t.background).border_0()))
+        .child(h_flex().h(34).flex_none().px(18).gap(14).items_center().bg(t.chrome).border_t(1).border_color(t.border)
+          .text_size(11).text_color(t.dim)
+          .child(div().flex_1().child('关闭即自动保存 · Esc / ⌘W / ⌘Enter 完成 · ⌘N 再写一张'))
+          .child(div().child(`${chars} 字`))));
+  }
+
+  render(cx) {
+    const t = theme();
+    const zoom = settings().zoom ?? 1;
+    const gridWidth = Math.max(260, this.size.width - 48);
+    const { cardWidth } = gridColumns(gridWidth, 230, GAP);
+    const sorted = [...this.notes].filter(n => n.path || n === this.editing).sort((a, b) => b.updated - a.updated);
+    const shown = sorted.filter(n => n.path);
+    return div().id('sticky-notes').relative().size_full().overflow_hidden().bg(t.canvas).text_color(t.foreground)
+      .track_focus(this.handle)
+      .on_size_change((size, cx) => {
+        const next = { width: Math.round(size.width / zoom), height: Math.round(size.height / zoom) };
+        if (next.width !== this.size.width || next.height !== this.size.height) {
+          this.size = next;
+          this.editor?.set_rows(this.editorRows());
+          cx.notify();
+        }
+      })
+      .on_key_down((event, cx) => {
+        const key = event.keystroke;
+        if (this.editing && (key === 'escape' || key === 'cmd-enter' || key === 'cmd-w')) { this.closeEditor(cx); cx.stop_propagation(); }
+        else if (key === 'cmd-n') { this.newNote(cx); cx.stop_propagation(); }
+      })
+      .child(v_flex().size_full()
+        .child(h_flex().h(52).flex_none().px(24).gap(12).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+          .child(div().w(14).h(16).rounded(3).bg(COLORS[0]).border_t(4).border_color('#d4a72c'))
+          .child(div().text_size(15).font_semibold().child('便签本'))
+          .child(div().px(8).py(2).rounded(10).bg(t.selected).text_color(t.accent).text_size(11).child(`${shown.length} 张`))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(this.message.startsWith('保存失败') ? t.blocked : t.dim)
+            .child(this.message || '保存在 ~/Documents · 文件名 = 首行 45 字 + 日期'))
+          .child(this.button('note-add', '＋ 新便签  ⌘N', cx => this.newNote(cx), { primary: true, enabled: !this.editing }))
+          .when(Boolean(this.props.overlay), el => el.child(this.button('note-close', '关闭', () => closeOverlay(this.props.overlay), { enabled: !this.editing }))))
+        .child(div().id('note-grid').flex_1().min_h(0).overflow_y_scroll()
+          .child(div().flex().flex_wrap().gap(GAP).p(24).w_full()
+            .child(this.newCard(cardWidth, t))
+            .children(shown.map(note => this.card(note, cardWidth, t, note === this.editing)))))
+        .when(this.loading, el => el.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(t.dim).child('正在读取便签…'))))
+      .when(Boolean(this.editing && this.editor), el => el.child(this.editorLayer(t)));
+  }
+}
