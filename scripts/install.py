@@ -303,9 +303,9 @@ if conflicts:
     print('Shortcut skipped: cmd-shift-n already customized in', conflicts)
 else:
     bindings['cmd-shift-n'] = notes_action
-# Inside the notepad, ⌘N / ⌘W act on notes instead of spaces/tabs.
+# Inside the notepad, ⌘N / ⌘W / Esc act on notes instead of spaces/tabs/closing immediately.
 notes_keys = keys.setdefault('mod:sticky-notes', {})
-for key, value in (('cmd-n', 'sticky-notes.new'), ('cmd-w', 'sticky-notes.close-note')):
+for key, value in (('cmd-n', 'sticky-notes.new'), ('cmd-w', 'sticky-notes.close-note'), ('escape', 'sticky-notes.escape')):
     if notes_keys.get(key, value) != value:
         print('Shortcut skipped:', key, 'already customized in mod:sticky-notes')
     else:

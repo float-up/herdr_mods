@@ -40,6 +40,7 @@ export default class StickyNotes extends View {
         if (command === 'focus') { if (this.editor) this.editor.focus(); else this.handle.focus(); }
         else if (/(^|\.)new$/.test(command)) this.newNote(cx);
         else if (/(^|\.)close-note$/.test(command)) this.closeEditor(cx);
+        else if (/(^|\.)escape$/.test(command)) this.handleEscape(cx);
         cx.notify();
       }
     });
@@ -204,8 +205,10 @@ export default class StickyNotes extends View {
     this.draftTimer?.cancel();
     note.text = editor.value();
     this.editing = null; this.editor = null;
+    this.closedEditorAt = Date.now();
     editor.blur(); editor.release();
     this.handle.focus();
+    cx.timer.after(40, () => { if (!this.editing) this.handle.focus(); });
     cx.spawn(async cx => {
       try {
         await this.save(note);
@@ -217,6 +220,15 @@ export default class StickyNotes extends View {
       cx.notify();
     });
     cx.notify();
+  }
+
+  handleEscape(cx) {
+    if (this.editing) {
+      this.closeEditor(cx);
+      return;
+    }
+    if (Date.now() - (this.closedEditorAt ?? 0) < 150) return;
+    if (this.props.overlay) closeOverlay(this.props.overlay);
   }
 
   deleteEditing(cx) {
@@ -335,7 +347,8 @@ export default class StickyNotes extends View {
       })
       .on_key_down((event, cx) => {
         const key = event.keystroke;
-        if (this.editing && (key === 'escape' || key === 'cmd-enter' || key === 'cmd-w')) { this.closeEditor(cx); cx.stop_propagation(); }
+        if (event.key === 'escape' || key === 'escape') { this.handleEscape(cx); cx.stop_propagation(); }
+        else if (this.editing && (key === 'cmd-enter' || key === 'cmd-w')) { this.closeEditor(cx); cx.stop_propagation(); }
         else if (key === 'cmd-n') { this.newNote(cx); cx.stop_propagation(); }
       })
       .child(v_flex().size_full()
