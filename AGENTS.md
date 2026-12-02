@@ -25,6 +25,7 @@
   UI 采用高对比清晰风格（彩色状态徽标、分组与选中色条、着色行号槽、红绿左侧边栏、鲜明蓝色 hunk 栏、有界行内字符级差异高亮），顶部显示文件最近提交信息，并支持在当前 Tab 右侧展开 Files 查看全文。所有 git 读命令均带 `--no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false`，不常驻轮询。
 - Agents 使用 `session-agents` 官方克隆：优先展示 agent 自己上报的实时终端标题（如 Codex）或 OSC 7501 `report.msg`（如 Antigravity `agy`，在内存里按 `address + created_ms + app` 记住本会话最后一次非通用状态的标题以防 idle/blocked 闪回），主机放入 tooltip；保留状态、分组/优先级、pin、导航和子 agent。未上报标题时优先回退到手动标签名或程序名（不把自动标签数字如 `1` 当名称），不按 cwd/最近会话猜测名称，不新增会话历史读取或后台轮询。
 - Agents 列表和子 agent 字体使用 11px（用户要求缩小）；只调整克隆面板，不改终端和全局字体。
+- **终端命令行直开 Files 面板（`bin/hopen` + `git-tabs/open-file-listener.js`）**：通过 `hc label "$HC_TERMINAL_ID" "herdr.open-file=<JSON>"` 将本机或 SSH 远端终端的文件/目录打开请求实时经 `herdr-core` 同步到本机 Herdr App（无需 SSH 端口转发、不使用 OSC 7501 以免将普通终端误标为 Agent）。常驻顶栏 `git-tabs` 在 `init()` 启动 200ms 纯内存扫描（不跑外部命令、空闲不重绘；因自定义 label 变更不会自动触发 mod `render()`，且不可用 `window()?.visible` 跳过以免被遮挡/后台触发丢请求），并用 `localStorage` + `globalThis` 记录已消费 ID（避免跨机时钟偏差与重启回放），消费后调用 `hc label <addr> herdr.open-file=` 清理。支持 `file[:line[:col]]`、`#Lline`、`+line`、`file://`、`-b/--blame`、`-k/--keep-focus`、目录树（`hopen .`）、`-c/--close` 与 `--check`。`code-search-files` 必须先执行 `super.render(cx)` 更新上下文再消费 `code-search.open-file`，否则首次切换目录上下文时 `upstream.refresh()` 会清空刚打开的文件。`scripts/install.py` 默认安装本机 `~/.local/bin/hopen` 并经 `hc exec -i` 自动同步到所有已连通的非临时 SSH 远端（带 `# herdr-code-search-owned` 所有权校验），同时支持 `--sync-cli` 与 `--skip-remote-cli`。
 
 ## 先读哪里
 
@@ -52,8 +53,12 @@
 | `mods/git-changes/main.js` | 独立 Tab 两栏 Git 改动查看器（左文件列表 + 右虚拟 Diff，含 `git add` 暂存区） |
 | `mods/git-changes/model.js` | git status/numstat/diff 解析、分组筛选、Tab 查找与行号计算 |
 | `mods/git-changes/mod.json` | Tab 标题与命令面板入口 |
+| `bin/hopen` | 单文件 Python 3 CLI：在 Herdr 本机/SSH 远端终端通过 `hc label` 打开 Files 面板 |
 | `mods/git-tabs/changes-tab.js` | 顶栏 Changes 按钮新建/切换独立 Changes Tab 逻辑 |
-| `scripts/tabs_patch.py` | 对安装时克隆的 Tabs 做可校验的局部补丁 |
+| `mods/git-tabs/open-file-model.js` | `herdr.open-file` label 解析、终端/子 agent 来源映射与上下文目录计算纯函数 |
+| `mods/git-tabs/open-file-listener.js` | 常驻顶栏监听 `herdr.open-file` label、投递给 Files 面板并清理 label |
+| `scripts/tabs_patch.py` | 对安装时克隆的 Tabs 做可校验的局部补丁（Changes 按钮 + `hopen` 监听） |
+| `scripts/cli_installer.py` | 本机与 SSH 远端 `hopen` CLI 安装与同步逻辑 |
 | `mods/file-search/main.js` | 文件名快速打开 UI，继承安装时打包的 search-base.js |
 | `mods/file-search/mod.json` | ⌘P 文件搜索及原 picker 的命令面板入口 |
 | `mods/files-panel/` | ⌘⇧E 与命令面板的 Files 打开入口 |

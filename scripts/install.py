@@ -1,4 +1,5 @@
 """Install only our mod and unused shortcuts; back up any existing keys."""
+import argparse
 import datetime
 import json
 import os
@@ -7,9 +8,35 @@ import shutil
 import subprocess
 import tempfile
 from agents_patch import patch_agents
+from cli_installer import sync_cli
 from tabs_patch import patch_tabs
 
-source = Path(__file__).resolve().parents[1] / "mods" / "code-search"
+parser = argparse.ArgumentParser(description="Install Herdr Mods and the hopen CLI.")
+parser.add_argument(
+    "--sync-cli",
+    nargs="*",
+    metavar="MACHINE",
+    help="Only install/sync the `hopen` CLI locally and to connected (or specified) SSH remote machines.",
+)
+parser.add_argument(
+    "--skip-remote-cli",
+    action="store_true",
+    help="Skip syncing `hopen` to connected SSH remote machines.",
+)
+cli_args = parser.parse_args()
+
+repo_root = Path(__file__).resolve().parents[1]
+hopen_source = repo_root / "bin" / "hopen"
+
+if cli_args.sync_cli is not None:
+    sync_cli(
+        hopen_source,
+        include_remote=not cli_args.skip_remote_cli,
+        remote_targets=cli_args.sync_cli or None,
+    )
+    raise SystemExit(0)
+
+source = repo_root / "mods" / "code-search"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
 destination = home / "mods/code-search"
 subprocess.run(["herdr-app", "check", str(source)], check=True)
@@ -98,7 +125,8 @@ elif not (tabs_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(tabs_mod, backup / 'git-tabs')
 patched_tabs = patch_tabs((tabs_mod / 'upstream.js').read_text())
-shutil.copy2(source.parent / 'git-tabs/changes-tab.js', tabs_mod / 'changes-tab.js')
+for name in ('changes-tab.js', 'open-file-model.js', 'open-file-listener.js'):
+    shutil.copy2(source.parent / 'git-tabs' / name, tabs_mod / name)
 (tabs_mod / 'main.js').write_text(patched_tabs)
 subprocess.run(['herdr-app', 'check', str(tabs_mod)], check=True)
 
@@ -238,5 +266,6 @@ temporary = home / "keys.code-search.tmp"
 temporary.write_text(json.dumps(keys, indent=2, ensure_ascii=False) + "\n")
 temporary.replace(keys_file)
 subprocess.run(["herdr-app", "check", str(destination)], check=True)
+sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 print("Installed:", destination)
 print("Backup:", backup)

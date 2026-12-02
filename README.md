@@ -12,6 +12,7 @@
 | 快速打开文件 | `⌘P` | 快速打开文件 / Quick Open | `file-search` |
 | 查看 Git 改动（两栏独立 Tab） | 顶栏 **Changes** 按钮 / `⌘⇧G` / `Ctrl⇧G` | 查看 Git 改动 / Git Changes | `git-changes` + `git-tabs` |
 | 切换 Files 面板 | `⌘⇧E` | 切换 Files 面板 / Toggle Files | `files-panel` |
+| 终端命令行直开 Files | `hopen <文件[:行[:列]]>` | — | `bin/hopen` + `git-tabs` |
 | 原标签页切换（迁移） | `⌘⌥P` (`cmd-alt-p`) | 切换标签页 / Go to a tab | 官方 `picker` |
 | 搜索跳转 Files 定位 & 提交信息 | 点击结果或 `Enter` | — | `code-search-files` |
 | Agents 会话标题侧边栏 | — | — | `session-agents` |
@@ -44,7 +45,16 @@
   - **私有 GitLab / 自托管 MR 基础域名配置（`.env`）**：若公司内网仓库的 SSH 域名与网页 MR 域名不同，可将根目录的 `.env.example` 复制为 `.env`（已加入 `.gitignore`，不会提交到仓库）并配置 `HERDR_GIT_MR_BASE_URL=https://<你的GitLab或代码平台域名>`，运行 `python3 scripts/install.py` 会自动以 `0600` 权限同步到 `~/.config/herdr-app/mods/code-search-files/.env`（也可直接编辑该文件）；GitHub 仓库不受影响，仍自动打开 `github.com`。
 - **`files-panel`**：按 `⌘⇧E` 切换右侧 Files 面板——当 Files 已展开且处于当前激活 tab 时隐藏；当面板隐藏或当前显示 Changes 时，先切换到 Files 再显示。
 
-### 5. Agents 会话标题侧边栏（`session-agents`）
+### 5. 终端命令行直开 Files 面板（`hopen` + `git-tabs`）
+- 在 Herdr App 打开的**本机或任意 SSH 远端终端**中，直接通过 `hopen` 命令在右侧 **Files** 面板预览文件、跳转行号或打开整页 Git Blame，无需 SSH 端口转发、不污染 Agents 列表：
+  - `hopen path/to/file` / `hopen path/to/file:42` / `hopen path/to/file:42:10`（兼容 `file#L42`、`+42 file`、`file://` URI 与含冒号/中文/空格的真实文件名）
+  - `hopen -b path/to/file[:42]`：直接以整页逐行 Git Blame 视图打开（自动扩宽右侧面板）
+  - `hopen -k path/to/file[:42]`：在右侧打开预览同时**保持终端键盘焦点**
+  - `hopen .` / `hopen path/to/dir`：在 Files 面板直接切换浏览目标目录树
+  - `hopen -c`：收起右侧 Files 面板；`hopen --check`：一键自检当前终端的 `HC_TERMINAL_ID` 与 `hc` 连通性
+- **安装友好**：运行 `python3 scripts/install.py` 会自动将 `hopen` 安装到本机 `~/.local/bin/hopen`，并通过已有 `herdr-core` 连接自动同步到所有已连通的 SSH 远端机器（带所有权校验，绝不覆盖第三方同名文件）；后续新增 SSH 机器时只需运行 `python3 scripts/install.py --sync-cli`（或 `npm run sync-cli`）即可秒级同步。
+
+### 6. Agents 会话标题侧边栏（`session-agents`）
 - 克隆官方 `agents` 模块，保留状态、优先级/分组排序、pin、键盘导航与子 agent 树；侧边栏条目与子 agent 采用更紧凑的 11px 字号。
 - 优先显示 agent 自己上报的实时终端标题（如 Codex session name）或 OSC 7501 状态消息中的会话标题（如 Antigravity `agy` 的 `report.msg`，在内存中按存活终端实例缓存以防 `idle`/`blocked` 闪回）；完整标题、space 名与主机名放入悬浮提示（tooltip），不再挤占标题宽度。
 - 未上报有效标题时优先回退到手动命名的标签名或程序名（避免显示自动标签序号 `1`）；不猜测 cwd/历史会话，不读取会话历史文件，不新增后台轮询。
@@ -53,6 +63,8 @@
 
 ```text
 .
+├── bin/
+│   └── hopen                 # 单文件 Python 3 CLI：在 Herdr 终端（本机/SSH 远端）通过 hc label 打开 Files 面板
 ├── mods/
 │   ├── code-search/          # 全局代码文本搜索 UI、纯逻辑模型、远端 rg worker 与 RPC 客户端
 │   │   ├── main.js           # 原生 GPUI 搜索界面、防抖、分批拉取、Files 跳转
@@ -71,25 +83,30 @@
 │   │   ├── main.js           # 左侧文件列表 + 右侧虚拟滚动 Diff 视图（兼 ⌘⇧G 瞬时跳转入口）
 │   │   ├── model.js          # git status/numstat/diff 解析、分组筛选、Tab 查找与行号计算
 │   │   └── mod.json          # Tab 标题与命令面板入口
-│   ├── git-tabs/             # 克隆官方 tabs 后的顶栏 Changes 按钮扩展
-│   │   └── changes-tab.js    # 复用顶栏 Changes 按钮：新建/切换独立 Changes Tab
+│   ├── git-tabs/             # 克隆官方 tabs 后的顶栏 Changes 按钮与终端 hopen 监听扩展
+│   │   ├── changes-tab.js    # 复用顶栏 Changes 按钮：新建/切换独立 Changes Tab
+│   │   ├── open-file-model.js # hopen label 解析、终端来源/子 agent 定位与上下文计算纯函数
+│   │   └── open-file-listener.js # 监听 herdr.open-file label 并联动 Files 面板与清理 label
 │   ├── files-panel/          # ⌘⇧E 与命令面板的 Files 面板切换入口
 │   │   ├── main.js           # 瞬时切换 layout 并关闭自身 overlay
 │   │   └── mod.json          # 命令面板入口定义
 │   └── session-agents/       # 克隆官方 agents 后的会话标题解析逻辑
 │       └── names.js          # 终端标题 / OSC 7501 report.msg 解析与安全回退
 ├── scripts/
-│   ├── install.py            # 检查、备份、安装全部模块、克隆接入布局与合并快捷键
+│   ├── install.py            # 检查、备份、安装全部模块、克隆接入布局、合并快捷键与同步 hopen CLI
+│   ├── cli_installer.py      # 本机与 SSH 远端 hopen CLI 安全安装/同步器（基于 hc exec -i）
 │   ├── agents_patch.py       # 对克隆后的官方 agents 源码执行可校验的局部补丁
 │   ├── tabs_patch.py         # 对克隆后的官方 tabs 源码执行可校验的局部补丁
 │   └── benchmark.py          # 通过 Herdr 远端通道执行只读搜索并统计耗时/传输量/RSS
 ├── tests/
 │   ├── test_worker.py        # Python worker 集成测试（内容搜索、文件名模糊排序、取消、失联回收等）
+│   ├── test_hopen.py         # hopen CLI 解析、预检、tabs 补丁与本机/远端安装器测试
+│   ├── open-file-listener.test.js # herdr.open-file label 解析、终端/子 agent 来源映射与去重测试
 │   ├── model.test.js         # 搜索过滤、分组、高亮与 UTF-8/UTF-16 定位测试
 │   ├── search-lifecycle.test.js # 空输入抑制、防抖取消与停止 worker 测试
 │   ├── agent-names.test.js   # Codex 标题、agy report.msg 缓存与回退规则测试
 │   └── git-changes.test.js   # 文件提交信息解析、暂存/工作区 status 与 diff 解析测试
-├── package.json              # npm scripts（test / install-mod）
+├── package.json              # npm scripts（test / install-mod / sync-cli）
 ├── AGENTS.md                 # 开发约定、架构边界与维护指南
 └── README.md
 ```
@@ -119,6 +136,7 @@ python3 scripts/install.py
 2. 通过 `herdr-app do mod.clone` 克隆接收方当前版本的官方 `files`（为 `code-search-files`）、`agents`（为 `session-agents`）和 `tabs`（为 `git-tabs`），保留原始入口为 `upstream.js` 再应用局部扩展。
 3. 克隆当前布局为 `<原布局>-code-search`（冲突时自动加序号），在副本中将 `files` 替换为 `code-search-files`、将官方 `agents` 替换为 `session-agents`、将官方 `tabs` 替换为 `git-tabs`，并切换到该增强布局。官方布局与官方模块保持不变，可随时切换回原版。
 4. 合并未占用的快捷键（`cmd-shift-f`、`ctrl-shift-f`、`cmd-p`、`cmd-alt-p`、`cmd-shift-e`、`cmd-shift-g`、`ctrl-shift-g`）；升级前旧模块与 `keys.json` 会备份至 `code-search-backups/<timestamp>/`。若检测到同名第三方模块、自定义 Files 面板或缺失标准布局节点，安装器会拒绝覆盖并退出。
+5. 将 `bin/hopen` 安装到本机 `~/.local/bin/hopen`，并通过 `hc machine ls --json` 与 `hc exec -i` 自动同步到所有已连通的 SSH 远端机器（仅更新含本项目所有权标记的 `hopen`，不覆盖第三方同名文件）。后续新增 SSH 远端机器时可单独运行 `python3 scripts/install.py --sync-cli`（或 `npm run sync-cli`）；也可传 `--skip-remote-cli` 仅做本机安装。
 
 快速打开模块验证：
 
