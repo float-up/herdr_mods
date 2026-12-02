@@ -2,7 +2,7 @@
   "place": "none",
   "title": "便签本",
   "focusable": true,
-  "overlay": { "kind": "dialog", "width": 0.88, "height": 0.88 },
+  "overlay": { "kind": "dialog", "width": 0.68, "height": 0.72 },
   "palette": [
     { "title": "便签本 / Sticky Notes", "command": "mod.open", "args": { "name": "sticky-notes" }, "words": "note notes memo sticky 便签 笔记 记事 备忘" }
   ]

@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Close Scratch Or Tab",
+  "overlay": {
+    "kind": "popup",
+    "width": 1,
+    "height": 1
+  }
+}

@@ -322,7 +322,7 @@ export default class StickyNotes extends View {
   }
 
   editorBox() {
-    return { width: Math.min(780, this.size.width - 80), height: Math.min(620, this.size.height - 70) };
+    return { width: Math.min(640, this.size.width - 64), height: Math.min(500, this.size.height - 64) };
   }
 
   editorRows() {

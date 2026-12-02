@@ -133,6 +133,32 @@ for name in ('main.js', 'model.js', 'mod.json'):
 (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
 
+scratch_source = source.parent / 'scratch-terminal'
+scratch_destination = home / 'mods/scratch-terminal'
+subprocess.run(['herdr-app', 'check', str(scratch_source)], check=True)
+if scratch_destination.exists():
+    if not (scratch_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('scratch-terminal name already taken; refusing to overwrite')
+    shutil.copytree(scratch_destination, backup / 'scratch-terminal')
+scratch_destination.mkdir(parents=True, exist_ok=True)
+for name in ('main.js', 'model.js', 'mod.json'):
+    shutil.copy2(scratch_source / name, scratch_destination / name)
+(scratch_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(scratch_destination)], check=True)
+
+scratch_close_source = source.parent / 'scratch-close'
+scratch_close_destination = home / 'mods/scratch-close'
+subprocess.run(['herdr-app', 'check', str(scratch_close_source)], check=True)
+if scratch_close_destination.exists():
+    if not (scratch_close_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('scratch-close name already taken; refusing to overwrite')
+    shutil.copytree(scratch_close_destination, backup / 'scratch-close')
+scratch_close_destination.mkdir(parents=True, exist_ok=True)
+for name in ('main.js', 'model.js', 'mod.json'):
+    shutil.copy2(scratch_close_source / name, scratch_close_destination / name)
+(scratch_close_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(scratch_close_destination)], check=True)
+
 toast_source = source.parent / 'system-toast'
 toast_destination = home / 'mods/system-toast'
 subprocess.run(['herdr-app', 'check', str(toast_source)], check=True)
@@ -346,6 +372,25 @@ for key, value in (('cmd-n', 'sticky-notes.new'), ('cmd-w', 'sticky-notes.close-
         print('Shortcut skipped:', key, 'already customized in mod:sticky-notes')
     else:
         notes_keys[key] = value
+# Floating scratch terminal: ⌘⇧\ to open/focus, ⌘W inside terminal/titlebar to destroy.
+scratch_action = 'mod.open:scratch-terminal'
+conflicts = [section for section, values in keys.items()
+             if 'cmd-shift-\\' in values and values['cmd-shift-\\'] != scratch_action]
+if conflicts:
+    print('Shortcut skipped: cmd-shift-\\ already customized in', conflicts)
+else:
+    bindings['cmd-shift-\\'] = scratch_action
+terminal_keys = keys.setdefault('terminal', {})
+scratch_close_action = 'mod.open:scratch-close'
+if terminal_keys.get('cmd-w', scratch_close_action) != scratch_close_action:
+    print('Shortcut skipped: cmd-w already customized in terminal')
+else:
+    terminal_keys['cmd-w'] = scratch_close_action
+scratch_mod_keys = keys.setdefault('mod:scratch-terminal', {})
+if scratch_mod_keys.get('cmd-w', 'scratch-terminal.close') != 'scratch-terminal.close':
+    print('Shortcut skipped: cmd-w already customized in mod:scratch-terminal')
+else:
+    scratch_mod_keys['cmd-w'] = 'scratch-terminal.close'
 if keys_file.exists():
     shutil.copy2(keys_file, backup / "keys.json")
 temporary = home / "keys.code-search.tmp"
