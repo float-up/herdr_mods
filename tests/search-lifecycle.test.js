@@ -31,6 +31,22 @@ for (const query of ['', '   ', '\t\n']) {
   });
 }
 
+test('non-blank input uses 800ms default debounce and allows immediate 0ms override', () => {
+  const view = new Search();
+  const delays = [];
+  Object.assign(view, {
+    query: { value: () => 'render' }, rows: [], selected: -1,
+    collapsed: new Set(), revision: 0, ready: true, fileMode: false,
+  });
+  const cx = {
+    notify() {},
+    timer: { after: delay => { delays.push(delay); return { cancel() {} }; } },
+  };
+  view.schedule(cx);
+  view.schedule(cx, 0);
+  assert.deepEqual(delays, [800, 0]);
+});
+
 test('clearing an active search sends stop to its existing worker', async () => {
   const view = new Search(), job = { id: 'existing-worker', exited: false };
   let stopCount = 0;
