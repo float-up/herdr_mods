@@ -1,0 +1,17 @@
+{
+  "place": "none",
+  "title": "Scratch Terminal",
+  "overlay": {
+    "kind": "popup",
+    "width": 1,
+    "height": 1
+  },
+  "palette": [
+    {
+      "title": "临时悬浮终端 / Scratch Terminal",
+      "command": "mod.open",
+      "args": { "name": "scratch-terminal" },
+      "words": "scratch floating popup temp terminal shell 临时 悬浮 终端"
+    }
+  ]
+}
