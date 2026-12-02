@@ -1,5 +1,6 @@
-// Pure helpers for terminal-driven file-open requests delivered via `hc label`.
+// Pure helpers for terminal-driven file-open and download requests delivered via `hc label`.
 export const OPEN_FILE_LABEL = 'herdr.open-file';
+export const DOWNLOAD_FILE_LABEL = 'herdr.download-file';
 
 function positiveInt(value) {
   const num = Number(value);
@@ -121,6 +122,52 @@ export function collectPendingOpenRequests(allTerminals, seenIds) {
     const raw = term?.labels?.[OPEN_FILE_LABEL];
     if (!raw) continue;
     const request = parseOpenFileLabel(raw);
+    if (!request || seenIds?.has(request.id)) continue;
+    pending.push({ term, request });
+  }
+  return pending;
+}
+
+export function parseDownloadFileLabel(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const id = typeof data.id === 'string' ? data.id.trim() : '';
+  if (!id || id.length > 128) return null;
+  if (data.action !== 'download' || !Array.isArray(data.items) || !data.items.length) return null;
+
+  const items = [];
+  for (const rawItem of data.items.slice(0, 20)) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const path = typeof rawItem.path === 'string' ? rawItem.path.trim() : '';
+    if (!path.startsWith('/')) continue;
+    const kind = rawItem.kind === 'dir' ? 'dir' : 'file';
+    const rawName = typeof rawItem.name === 'string' ? rawItem.name.trim() : '';
+    const fallbackName = path.split('/').filter(Boolean).pop() || (kind === 'dir' ? 'archive.tar.gz' : 'download');
+    const name = rawName && !rawName.includes('/') && !rawName.includes('\\') && rawName !== '.' && rawName !== '..'
+      ? rawName
+      : (kind === 'dir' ? `${fallbackName}.tar.gz` : fallbackName);
+    const size = kind === 'file' && Number.isFinite(Number(rawItem.size)) && Number(rawItem.size) >= 0
+      ? Math.floor(Number(rawItem.size))
+      : null;
+    items.push({ path, name, kind, size });
+  }
+  if (!items.length) return null;
+  const cwd = typeof data.cwd === 'string' && data.cwd.startsWith('/') ? data.cwd : null;
+  return { id, action: 'download', items, cwd };
+}
+
+export function collectPendingDownloadRequests(allTerminals, seenIds) {
+  const pending = [];
+  for (const term of allTerminals ?? []) {
+    const raw = term?.labels?.[DOWNLOAD_FILE_LABEL];
+    if (!raw) continue;
+    const request = parseDownloadFileLabel(raw);
     if (!request || seenIds?.has(request.id)) continue;
     pending.push({ term, request });
   }

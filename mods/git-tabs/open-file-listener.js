@@ -1,9 +1,11 @@
-// Listens for `herdr.open-file` terminal labels written by the `hopen` CLI
-// (local or SSH remote via herdr-core) and routes them to `code-search-files`.
-import { spaces, panes, terminals, layout, run, setShared, hc, notify, checking } from 'herdr';
+// Listens for `herdr.open-file` and `herdr.download-file` terminal labels
+// written by the `hopen` / `hget` CLIs (local or SSH remote via herdr-core).
+import { spaces, panes, terminals, layout, run, setShared, openOverlay, hc, notify, checking } from 'herdr';
 import {
   OPEN_FILE_LABEL,
+  DOWNLOAD_FILE_LABEL,
   collectPendingOpenRequests,
+  collectPendingDownloadRequests,
   resolveTerminalTarget,
   computeContextCwd,
 } from './open-file-model.js';
@@ -51,10 +53,41 @@ function markSeen(id) {
   } catch { /* Non-fatal if storage is unavailable. */ }
 }
 
-async function clearLabel(address) {
+async function clearLabel(address, labelName = OPEN_FILE_LABEL) {
   try {
-    await hc(['label', address, `${OPEN_FILE_LABEL}=`]);
+    await hc(['label', address, `${labelName}=`]);
   } catch { /* Best-effort cleanup; SEEN_IDS prevents replay even if clear fails. */ }
+}
+
+async function applyDownloadRequest(term, request) {
+  const clearPromise = clearLabel(term.address, DOWNLOAD_FILE_LABEL);
+  const allSpaces = spaces();
+  const target = resolveTerminalTarget(term, terminals(), panes(), allSpaces);
+  const machine = target?.on ?? (term.address?.includes('/') ? term.address.split('/')[0] : null);
+  const spaceObj = target?.space ? allSpaces.find(s => s.id === target.space) : null;
+  const spaceName = spaceObj?.name ?? machine ?? '本机';
+
+  try {
+    openOverlay({
+      mod: 'remote-download',
+      kind: 'dialog',
+      modal: true,
+      width: 540,
+      height: 390,
+      props: {
+        request,
+        machine,
+        spaceName,
+      },
+    });
+  } catch (err) {
+    notify({
+      title: '无法打开下载确认窗口',
+      body: `请先运行 python3 scripts/install.py 安装 remote-download 模块：${err?.message ?? err}`,
+      level: 'warning',
+    });
+  }
+  await clearPromise;
 }
 
 async function applyRequest(term, request, cx) {
@@ -145,11 +178,16 @@ async function applyRequest(term, request, cx) {
 export function consumeTerminalOpenRequests(cx) {
   if (checking() || !cx) return;
   const seen = loadSeenIds();
-  const pending = collectPendingOpenRequests(terminals(), seen);
-  if (!pending.length) return;
-  for (const { term, request } of pending) {
+  const allTerms = terminals();
+  const pendingOpen = collectPendingOpenRequests(allTerms, seen);
+  for (const { term, request } of pendingOpen) {
     markSeen(request.id);
     cx.spawn(async cx => applyRequest(term, request, cx));
+  }
+  const pendingDownload = collectPendingDownloadRequests(allTerms, seen);
+  for (const { term, request } of pendingDownload) {
+    markSeen(request.id);
+    cx.spawn(async () => applyDownloadRequest(term, request));
   }
 }
 

@@ -11,6 +11,7 @@ REMOTE_INSTALL_SCRIPT = r"""
 import json, os, pathlib, sys
 
 marker = "# herdr-code-search-owned"
+cli_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "hopen"
 content = sys.stdin.read()
 if marker not in content:
     print(json.dumps({"status": "failed", "reason": "invalid source content"}))
@@ -19,7 +20,7 @@ if marker not in content:
 home = pathlib.Path.home()
 bin_dir = home / ".local" / "bin"
 bin_dir.mkdir(parents=True, exist_ok=True)
-dest = bin_dir / "hopen"
+dest = bin_dir / cli_name
 
 if dest.exists() or dest.is_symlink():
     try:
@@ -34,7 +35,7 @@ if dest.exists() or dest.is_symlink():
         }, ensure_ascii=False))
         raise SystemExit(0)
 
-tmp = bin_dir / f".hopen.tmp.{os.getpid()}"
+tmp = bin_dir / f".{cli_name}.tmp.{os.getpid()}"
 tmp.write_text(content, encoding="utf-8")
 os.chmod(tmp, 0o755)
 os.replace(tmp, dest)
@@ -88,15 +89,16 @@ def is_dir_in_path(bin_dir, env=None):
     return False
 
 
-def install_local_cli(source_path, bin_dir=None, backup_dir=None, env=None):
+def install_local_cli(source_path, bin_dir=None, backup_dir=None, env=None, cli_name=None):
     source = Path(source_path)
+    name = cli_name or source.name
     content = source.read_text(encoding="utf-8")
     if OWNED_MARKER not in content:
         raise ValueError(f"Missing ownership marker in {source}")
 
     target_dir = Path(bin_dir) if bin_dir is not None else (Path.home() / ".local" / "bin")
     target_dir.mkdir(parents=True, exist_ok=True)
-    dest = target_dir / "hopen"
+    dest = target_dir / name
 
     if dest.exists() or dest.is_symlink():
         try:
@@ -111,11 +113,11 @@ def install_local_cli(source_path, bin_dir=None, backup_dir=None, env=None):
                 "in_path": is_dir_in_path(target_dir, env),
             }
         if backup_dir is not None:
-            backup_path = Path(backup_dir) / "hopen"
+            backup_path = Path(backup_dir) / name
             backup_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(dest, backup_path)
 
-    tmp = target_dir / f".hopen.tmp.{os.getpid()}"
+    tmp = target_dir / f".{name}.tmp.{os.getpid()}"
     tmp.write_text(content, encoding="utf-8")
     os.chmod(tmp, 0o755)
     os.replace(tmp, dest)
@@ -152,13 +154,13 @@ def list_connected_remote_machines(hc_bin=None, runner=subprocess.run):
     return machines, None
 
 
-def install_remote_cli(machine, source_text, hc_bin=None, runner=subprocess.run):
+def install_remote_cli(machine, source_text, hc_bin=None, runner=subprocess.run, cli_name="hopen"):
     hc_cmd = hc_bin or find_hc()
     if not hc_cmd:
         return {"machine": machine, "status": "failed", "reason": "未找到 hc 命令"}
     try:
         res = runner(
-            [hc_cmd, "exec", "-i", "--on", machine, "--", "python3", "-c", REMOTE_INSTALL_SCRIPT],
+            [hc_cmd, "exec", "-i", "--on", machine, "--", "python3", "-c", REMOTE_INSTALL_SCRIPT, cli_name],
             input=source_text,
             capture_output=True,
             text=True,
@@ -180,17 +182,18 @@ def install_remote_cli(machine, source_text, hc_bin=None, runner=subprocess.run)
     return data
 
 
-def sync_cli(source_path, include_remote=True, remote_targets=None, backup_dir=None, print_fn=print):
+def sync_cli(source_path, include_remote=True, remote_targets=None, backup_dir=None, print_fn=print, cli_name=None):
     source = Path(source_path)
+    name = cli_name or source.name
     source_text = source.read_text(encoding="utf-8")
-    local_result = install_local_cli(source, backup_dir=backup_dir)
+    local_result = install_local_cli(source, backup_dir=backup_dir, cli_name=name)
     if local_result["status"] == "installed":
-        print_fn(f"hopen (本机): ✓ 已安装到 {local_result['path']}")
+        print_fn(f"{name} (本机): ✓ 已安装到 {local_result['path']}")
         if not local_result.get("in_path"):
             print_fn('  提示: ~/.local/bin 尚未在 PATH 中，可添加到 ~/.zshrc 或 ~/.bashrc:')
             print_fn('        export PATH="$HOME/.local/bin:$PATH"')
     else:
-        print_fn(f"hopen (本机): ⊘ {local_result.get('reason')} ({local_result['path']})")
+        print_fn(f"{name} (本机): ⊘ {local_result.get('reason')} ({local_result['path']})")
 
     remote_results = []
     if include_remote:
@@ -200,20 +203,23 @@ def sync_cli(source_path, include_remote=True, remote_targets=None, backup_dir=N
         else:
             machines, warn = list_connected_remote_machines(hc_bin=hc_bin)
         if warn:
-            print_fn(f"hopen (远端): ⊘ {warn}")
+            print_fn(f"{name} (远端): ⊘ {warn}")
         elif not machines:
-            print_fn("hopen (远端): 当前无已连通的 SSH 远端机器（后续新增机器可运行 python3 scripts/install.py --sync-cli）")
+            print_fn(f"{name} (远端): 当前无已连通的 SSH 远端机器（后续新增机器可运行 python3 scripts/install.py --sync-cli）")
         else:
             for machine in machines:
-                result = install_remote_cli(machine, source_text, hc_bin=hc_bin)
+                result = install_remote_cli(machine, source_text, hc_bin=hc_bin, cli_name=name)
                 remote_results.append(result)
                 if result["status"] == "installed":
                     note = "" if result.get("in_path", True) else '（提示：请将 ~/.local/bin 加入远端 PATH）'
-                    print_fn(f"hopen ({machine}): ✓ 已同步到 {result.get('path')}{note}")
+                    print_fn(f"{name} ({machine}): ✓ 已同步到 {result.get('path')}{note}")
                 elif result["status"] == "skipped":
-                    print_fn(f"hopen ({machine}): ⊘ {result.get('reason')} ({result.get('path')})")
+                    print_fn(f"{name} ({machine}): ⊘ {result.get('reason')} ({result.get('path')})")
                 else:
-                    print_fn(f"hopen ({machine}): ✗ 同步失败: {result.get('reason')}")
+                    print_fn(f"{name} ({machine}): ✗ 同步失败: {result.get('reason')}")
 
-    print_fn("快速用法: hopen <文件[:行[:列]]> | hopen -b <文件> (Blame) | hopen -k <文件> (保持终端焦点) | hopen . | hopen -c")
+    if name == "hopen":
+        print_fn("快速用法: hopen <文件[:行[:列]]> | hopen -b <文件> (Blame) | hopen -k <文件> (保持终端焦点) | hopen . | hopen -c")
+    elif name == "hget":
+        print_fn("快速用法: hget <远端文件或目录> [...] | hget -o <保存名> <文件> | hget --check")
     return {"local": local_result, "remotes": remote_results}
