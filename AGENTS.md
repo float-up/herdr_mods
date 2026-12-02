@@ -26,6 +26,7 @@
 - Agents 使用 `session-agents` 官方克隆：优先展示 agent 自己上报的实时终端标题（如 Codex）或 OSC 7501 `report.msg`（如 Antigravity `agy`，在内存里按 `address + created_ms + app` 记住本会话最后一次非通用状态的标题以防 idle/blocked 闪回），主机放入 tooltip；保留状态、分组/优先级、pin、导航和子 agent。未上报标题时优先回退到手动标签名或程序名（不把自动标签数字如 `1` 当名称），不按 cwd/最近会话猜测名称，不新增会话历史读取或后台轮询。
 - Agents 列表和子 agent 字体使用 11px（用户要求缩小）；只调整克隆面板，不改终端和全局字体。
 - **终端命令行直开 Files 面板（`bin/hopen` + `git-tabs/open-file-listener.js`）**：通过 `hc label "$HC_TERMINAL_ID" "herdr.open-file=<JSON>"` 将本机或 SSH 远端终端的文件/目录打开请求实时经 `herdr-core` 同步到本机 Herdr App（无需 SSH 端口转发、不使用 OSC 7501 以免将普通终端误标为 Agent）。常驻顶栏 `git-tabs` 在 `init()` 启动 200ms 纯内存扫描（不跑外部命令、空闲不重绘；因自定义 label 变更不会自动触发 mod `render()`，且不可用 `window()?.visible` 跳过以免被遮挡/后台触发丢请求），并用 `localStorage` + `globalThis` 记录已消费 ID（避免跨机时钟偏差与重启回放），消费后调用 `hc label <addr> herdr.open-file=` 清理。支持 `file[:line[:col]]`、`#Lline`、`+line`、`file://`、`-b/--blame`、`-k/--keep-focus`、目录树（`hopen .`）、`-c/--close` 与 `--check`。`code-search-files` 必须先执行 `super.render(cx)` 更新上下文再消费 `code-search.open-file`，否则首次切换目录上下文时 `upstream.refresh()` 会清空刚打开的文件。`scripts/install.py` 默认安装本机 `~/.local/bin/hopen` 并经 `hc exec -i` 自动同步到所有已连通的非临时 SSH 远端（带 `# herdr-code-search-owned` 所有权校验），同时支持 `--sync-cli` 与 `--skip-remote-cli`。
+- **远端 SSH 底部状态栏资源监控（`remote-status`）**：克隆官方 `workspace-status` 为 `remote-status`（通过 `scripts/status_patch.py` 做锚点校验补丁，仅替换增强布局中官方 `workspace-status` 引用）。**仅在 SSH 远端 space（`space.machine` 非空）底部左侧（紧邻主机名）显示**精简指标 `CPU xx% · MEM xx% · DISK xx%`，切回本机时完全隐藏。**完全懒加载**：仅在窗口可见/聚焦且当前聚焦于 SSH 远端 space 时按需启动 2 秒轮询（首次切入 450ms 自动补采一次出 CPU%），无聚焦 SSH 空间或窗口失焦/隐藏时立即取消定时器（零空转、不安装远端脚本、单飞防重入、连续失败自动退避至 10s）。优先读取 **cgroup v2 / cgroup v1 容器配额**（内存按 Working Set = `usage - inactive_file` 计算），回退普通 Linux `/proc/stat` + `/proc/meminfo`；磁盘按当前工作目录执行 `df -kP`。阈值 ≥75% 琥珀警告、≥90% 红色预警，悬浮 tooltip 展示详细核数、内存明细与磁盘剩余空间，点击立即刷新。
 
 ## 先读哪里
 
@@ -64,6 +65,9 @@
 | `mods/files-panel/` | ⌘⇧E 与命令面板的 Files 打开入口 |
 | `mods/session-agents/names.js` | agent 上报标题选择与安全回退 |
 | `scripts/agents_patch.py` | 对安装时克隆的 Agents 做可校验的局部补丁 |
+| `mods/remote-status/metrics.js` | SSH 远端 cgroup v2/v1 + `/proc` + `df` 探测脚本与解析格式化纯函数 |
+| `mods/remote-status/monitor.js` | 底部状态栏 2 秒轮询监控、窗口休眠/退避与精简 UI 渲染 |
+| `scripts/status_patch.py` | 对安装时克隆的 Workspace Status 做可校验的局部补丁 |
 | `scripts/install.py` | 检查、备份、安装模块、克隆并接入布局、合并快捷键 |
 | `scripts/benchmark.py` | 在目标机器运行只读搜索，记录分批时间、传输量与 RSS |
 | `tests/` | Python worker 集成测试与 JS 纯函数测试 |

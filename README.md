@@ -59,6 +59,11 @@
 - 优先显示 agent 自己上报的实时终端标题（如 Codex session name）或 OSC 7501 状态消息中的会话标题（如 Antigravity `agy` 的 `report.msg`，在内存中按存活终端实例缓存以防 `idle`/`blocked` 闪回）；完整标题、space 名与主机名放入悬浮提示（tooltip），不再挤占标题宽度。
 - 未上报有效标题时优先回退到手动命名的标签名或程序名（避免显示自动标签序号 `1`）；不猜测 cwd/历史会话，不读取会话历史文件，不新增后台轮询。
 
+### 7. 远端 SSH 资源状态栏（`remote-status`）
+- 克隆官方 `workspace-status` 底部状态栏，在 **SSH 远端 space** 底部左侧（紧邻远端主机名）精简展示 `CPU xx% · MEM xx% · DISK xx%`（切回本机 `This computer` 时自动隐藏）。
+- **完全懒加载**：仅在当前窗口可见/激活且聚焦在 SSH 远端 space 时才启动 2 秒定时器并采样（首次切入 450ms 自动补采一次快速算出 CPU%）；切回本机空间、窗口失焦/隐藏或聚焦本地浮窗终端时自动停止定时器，零后台轮询、无需安装远端脚本。
+- 自动适配 **cgroup v2 → cgroup v1 → Linux `/proc`**，在容器化开发空间中准确读取容器配额与 Working Set 内存（`usage - inactive_file`），磁盘按当前工作目录挂载点统计；支持阈值着色（≥75% 琥珀警告、≥90% 红色高亮），悬浮显示核数、内存明细与磁盘剩余空间，点击立即刷新，远端离线时自动退避至 10 秒重试。
+
 ## 项目结构
 
 ```text
@@ -90,13 +95,17 @@
 │   ├── files-panel/          # ⌘⇧E 与命令面板的 Files 面板切换入口
 │   │   ├── main.js           # 瞬时切换 layout 并关闭自身 overlay
 │   │   └── mod.json          # 命令面板入口定义
-│   └── session-agents/       # 克隆官方 agents 后的会话标题解析逻辑
-│       └── names.js          # 终端标题 / OSC 7501 report.msg 解析与安全回退
+│   ├── session-agents/       # 克隆官方 agents 后的会话标题解析逻辑
+│   │   └── names.js          # 终端标题 / OSC 7501 report.msg 解析与安全回退
+│   └── remote-status/        # 克隆官方 workspace-status 后的 SSH 远端资源状态栏
+│       ├── metrics.js        # cgroup v2/v1 + /proc 只读探测脚本、解析与格式化纯函数
+│       └── monitor.js        # 2 秒轮询调度、失焦休眠、退避重试与状态栏渲染
 ├── scripts/
 │   ├── install.py            # 检查、备份、安装全部模块、克隆接入布局、合并快捷键与同步 hopen CLI
 │   ├── cli_installer.py      # 本机与 SSH 远端 hopen CLI 安全安装/同步器（基于 hc exec -i）
 │   ├── agents_patch.py       # 对克隆后的官方 agents 源码执行可校验的局部补丁
 │   ├── tabs_patch.py         # 对克隆后的官方 tabs 源码执行可校验的局部补丁
+│   ├── status_patch.py       # 对克隆后的官方 workspace-status 源码执行可校验的局部补丁
 │   └── benchmark.py          # 通过 Herdr 远端通道执行只读搜索并统计耗时/传输量/RSS
 ├── tests/
 │   ├── test_worker.py        # Python worker 集成测试（内容搜索、文件名模糊排序、取消、失联回收等）
@@ -105,7 +114,9 @@
 │   ├── model.test.js         # 搜索过滤、分组、高亮与 UTF-8/UTF-16 定位测试
 │   ├── search-lifecycle.test.js # 空输入抑制、防抖取消与停止 worker 测试
 │   ├── agent-names.test.js   # Codex 标题、agy report.msg 缓存与回退规则测试
-│   └── git-changes.test.js   # 文件提交信息解析、暂存/工作区 status 与 diff 解析测试
+│   ├── git-changes.test.js   # 文件提交信息解析、暂存/工作区 status 与 diff 解析测试
+│   ├── git-blame.test.js     # 逐行 Blame、MR/PR 链接解析与 .env 覆盖测试
+│   └── remote-status.test.js # 远端 cgroup v2/v1、/proc 与磁盘指标解析测试
 ├── package.json              # npm scripts（test / install-mod / sync-cli）
 ├── AGENTS.md                 # 开发约定、架构边界与维护指南
 └── README.md
