@@ -3,8 +3,64 @@ export const GIT_READ_FLAGS = ['--no-optional-locks', '-c', 'core.fsmonitor=fals
 export const MAX_FULL_BLAME_LINES = 3000;
 export const MAX_FULL_BLAME_BYTES = 512 * 1024;
 export const ZERO_SHA = '0000000000000000000000000000000000000000';
+export const BLAME_TARGET_PANEL_PX = 1040;
 
 const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
+
+export function parseDotEnv(text) {
+  const env = {};
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    let value = match[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      const commentIdx = value.indexOf(' #');
+      if (commentIdx >= 0) value = value.slice(0, commentIdx).trim();
+    }
+    env[match[1]] = value;
+  }
+  return env;
+}
+
+export function normalizeBaseUrl(rawUrl) {
+  const raw = String(rawUrl ?? '').trim().replace(/\/+$/, '');
+  const match = /^(https?:\/\/)([^/\s]+)(\/[^\s]*)?$/i.exec(raw);
+  if (!match) return null;
+  const host = match[2].toLowerCase().replace(/^[^@]+@/, '');
+  const prefix = (match[3] ?? '').replace(/\/+$/, '');
+  return {
+    host,
+    origin: `${match[1].toLowerCase()}${host}${prefix}`,
+  };
+}
+
+export function applyMrBaseUrl(remoteInfo, mrBaseUrl) {
+  if (!remoteInfo) return null;
+  if (remoteInfo.provider === 'github') return remoteInfo;
+  const normalized = normalizeBaseUrl(mrBaseUrl);
+  if (!normalized) return remoteInfo;
+  const provider = normalized.host.includes('gitlab') ? 'gitlab' : 'gitlab-compat';
+  return {
+    ...remoteInfo,
+    host: normalized.host,
+    webBase: `${normalized.origin}/${remoteInfo.path}`,
+    provider,
+  };
+}
+
+export function computeBlamePanelWidth(currentPx, maxPx = 900) {
+  const cap = Number(maxPx) > 0 ? Number(maxPx) : 900;
+  const target = Math.min(cap, BLAME_TARGET_PANEL_PX);
+  const current = Number(currentPx) || 0;
+  return current >= target ? null : target;
+}
 
 export function splitFilePath(absolutePath) {
   if (typeof absolutePath !== 'string' || !absolutePath.startsWith('/')) return null;

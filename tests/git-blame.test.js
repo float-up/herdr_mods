@@ -5,11 +5,44 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  ZERO_SHA, buildLineOffsets, offsetToLine, lineToRange,
+  ZERO_SHA, parseDotEnv, normalizeBaseUrl, applyMrBaseUrl, computeBlamePanelWidth,
+  buildLineOffsets, offsetToLine, lineToRange,
   formatRelativeTime, parseBlamePorcelain, parseRemoteInfo,
   buildCommitUrl, buildReviewUrl, extractReviewRef, extractReviewRefFromHistory,
   buildBlameRows,
 } from '../mods/code-search-files/git-info.js';
+
+test('parseDotEnv, applyMrBaseUrl, and computeBlamePanelWidth handle private .env config and panel resize', () => {
+  const parsed = parseDotEnv([
+    '# comment',
+    'export HERDR_GIT_MR_BASE_URL="https://git.internal.example/"',
+    "OTHER_KEY='value'",
+    'INLINE_COMMENT=abc # trailing note',
+  ].join('\n'));
+  assert.equal(parsed.HERDR_GIT_MR_BASE_URL, 'https://git.internal.example/');
+  assert.equal(parsed.OTHER_KEY, 'value');
+  assert.equal(parsed.INLINE_COMMENT, 'abc');
+  assert.deepEqual(normalizeBaseUrl('https://git.internal.example///'), {
+    host: 'git.internal.example',
+    origin: 'https://git.internal.example',
+  });
+
+  const sshAlias = parseRemoteInfo('ssh://git@ssh-gateway.internal:2222/team/service.git');
+  const rewritten = applyMrBaseUrl(sshAlias, parsed.HERDR_GIT_MR_BASE_URL);
+  assert.equal(rewritten.webBase, 'https://git.internal.example/team/service');
+  assert.equal(buildReviewUrl(rewritten, '3984'), 'https://git.internal.example/team/service/merge_requests/3984');
+  assert.equal(buildCommitUrl(rewritten, 'abc1234'), 'https://git.internal.example/team/service/commit/abc1234');
+
+  // GitHub repositories preserve github.com PR URLs even when HERDR_GIT_MR_BASE_URL is set.
+  const gh = parseRemoteInfo('git@github.com:owner/repo.git');
+  const ghResult = applyMrBaseUrl(gh, parsed.HERDR_GIT_MR_BASE_URL);
+  assert.equal(ghResult.webBase, 'https://github.com/owner/repo');
+  assert.equal(buildReviewUrl(ghResult, '7'), 'https://github.com/owner/repo/pull/7');
+
+  assert.equal(computeBlamePanelWidth(368, 1200), 1040);
+  assert.equal(computeBlamePanelWidth(368, 900), 900);
+  assert.equal(computeBlamePanelWidth(1100, 1200), null);
+});
 
 test('line offsets map UTF-16 editor cursor positions to 1-based line numbers', () => {
   const text = 'line1\n中文行2\nline3';
