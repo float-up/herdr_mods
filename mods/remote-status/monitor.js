@@ -1,0 +1,182 @@
+import { div } from 'gpui-kit';
+import { h_flex } from 'gpui-base';
+import { spaces, panes, focused, exec, window, checking } from 'herdr';
+import {
+  POLL_INTERVAL_MS, COLD_FOLLOWUP_MS, BACKOFF_INTERVAL_MS, EXEC_TIMEOUT_MS,
+  PROBE_SCRIPT, shouldPollRemote, parseProbeOutput, computeCpuPercent, formatMetricsSummary,
+} from './metrics.js';
+
+function alpha(hex, aa) {
+  return typeof hex === 'string' && hex.length === 7 ? hex + aa : hex;
+}
+
+function levelColor(level, t) {
+  if (level === 'crit') return alpha(t.ansi1, 'e0');
+  if (level === 'warn') return alpha(t.blocked ?? t.ansi3, 'd8');
+  return alpha(t.foreground, 'b8');
+}
+
+function activeRemoteTarget(space) {
+  const f = focused();
+  if (!shouldPollRemote(space, f, window())) return null;
+  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  const tabIds = new Set((space.tabs ?? []).map(tab => tab.id));
+  const fallback = panes().find(p => tabIds.has(p.tab) && p.cwd);
+  return {
+    machine: space.machine,
+    cwd: pane?.cwd || f?.cwd || fallback?.cwd || space.folder || '',
+  };
+}
+
+export class RemoteMetricsMonitor {
+  constructor(cx) {
+    this.cache = new Map();
+    this.activeMachine = null;
+    this.inFlight = false;
+    this.wasInactive = false;
+    this.pollTimer = null;
+    this.followupTimer = null;
+    if (!checking() && cx) {
+      this.sync(spaces().find(s => s.active), cx);
+    }
+  }
+
+  getState(machine) {
+    let state = this.cache.get(machine);
+    if (!state) {
+      state = { prevSample: null, snapshot: null, failures: 0, nextPollAt: 0 };
+      if (this.cache.size >= 16) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest !== undefined) this.cache.delete(oldest);
+      }
+      this.cache.set(machine, state);
+    }
+    return state;
+  }
+
+  stopPolling() {
+    this.pollTimer?.cancel();
+    this.pollTimer = null;
+    this.followupTimer?.cancel();
+    this.followupTimer = null;
+  }
+
+  ensurePolling(cx) {
+    if (this.pollTimer || checking()) return;
+    this.pollTimer = cx.timer.every(POLL_INTERVAL_MS, cx => this.tick(cx));
+  }
+
+  sync(space, cx) {
+    if (checking()) return;
+    const w = window();
+    if (!space?.active || !space?.machine || w?.visible === false) {
+      this.activeMachine = null;
+      this.wasInactive = false;
+      this.stopPolling();
+      return;
+    }
+    // Keep the lightweight timer armed while an SSH space is visible so returning
+    // OS focus (`window().active` false -> true) resumes polling even without a re-render.
+    const wasStopped = !this.pollTimer;
+    const switched = space.machine !== this.activeMachine;
+    this.activeMachine = space.machine;
+    if (wasStopped) this.ensurePolling(cx);
+    if ((wasStopped || switched) && activeRemoteTarget(space)) {
+      this.getState(space.machine).nextPollAt = 0;
+      this.tick(cx, true);
+    }
+  }
+
+  refreshNow(cx) {
+    const space = spaces().find(s => s.active);
+    if (!activeRemoteTarget(space)) return;
+    this.getState(space.machine).nextPollAt = 0;
+    this.ensurePolling(cx);
+    this.tick(cx, true);
+  }
+
+  tick(cx, force = false) {
+    if (checking() || this.inFlight) return;
+    const space = spaces().find(s => s.active);
+    const w = window();
+    if (!space?.active || !space?.machine || w?.visible === false) {
+      this.activeMachine = null;
+      this.wasInactive = false;
+      this.stopPolling();
+      return;
+    }
+    const target = activeRemoteTarget(space);
+    if (!target) {
+      this.wasInactive = true;
+      return;
+    }
+    const resumed = this.wasInactive;
+    this.wasInactive = false;
+    this.activeMachine = target.machine;
+    const state = this.getState(target.machine);
+    const now = Date.now();
+    if (!force && !resumed && now < state.nextPollAt) return;
+
+    this.inFlight = true;
+    const { machine, cwd } = target;
+    cx.spawn(async cx => {
+      try {
+        const res = await exec('sh', ['-c', PROBE_SCRIPT, 'herdr-metrics', cwd], {
+          on: machine,
+          timeout: EXEC_TIMEOUT_MS,
+        });
+        if (res.code !== 0) throw new Error(res.stderr?.trim() || `exit ${res.code}`);
+        const sample = parseProbeOutput(res.stdout, Date.now());
+        const hadPrev = Boolean(state.prevSample);
+        const cpuPct = computeCpuPercent(state.prevSample, sample);
+        state.prevSample = sample;
+        state.failures = 0;
+        state.nextPollAt = Date.now() + POLL_INTERVAL_MS - 150;
+        state.snapshot = {
+          cpu: sample.cpu,
+          mem: sample.mem,
+          disk: sample.disk,
+          cpuPct: cpuPct ?? state.snapshot?.cpuPct ?? null,
+          updatedAt: Date.now(),
+          error: null,
+        };
+        if (!hadPrev && sample.cpu && this.activeMachine === machine && this.pollTimer) {
+          this.followupTimer?.cancel();
+          this.followupTimer = cx.timer.after(COLD_FOLLOWUP_MS, cx => {
+            if (this.activeMachine === machine) this.tick(cx, true);
+          });
+        }
+      } catch (err) {
+        state.failures++;
+        state.nextPollAt = Date.now() + (state.failures >= 2 ? BACKOFF_INTERVAL_MS : POLL_INTERVAL_MS);
+        state.snapshot = {
+          ...(state.snapshot ?? {}),
+          error: `采集失败（${state.failures >= 2 ? '已降频至 10s 重试' : '稍后重试'}）：${String(err).slice(0, 80)}`,
+        };
+      } finally {
+        this.inFlight = false;
+        cx.notify();
+      }
+    });
+  }
+
+  snapshotFor(machine) {
+    if (!machine) return null;
+    return this.cache.get(machine)?.snapshot ?? null;
+  }
+}
+
+export function renderRemoteMetrics(monitor, space, t, cx) {
+  const machine = space?.machine;
+  if (!machine || !monitor) return null;
+  const snapshot = monitor.snapshotFor(machine);
+  const { items, tooltip } = formatMetricsSummary(snapshot, machine);
+  return h_flex().id('remote-metrics').gap(12).px(4).h(20).items_center().rounded(4)
+    .text_size(11.5).cursor_pointer().hover(s => s.bg(t.hover))
+    .tooltip(tooltip)
+    .on_click((_e, cx) => monitor.refreshNow(cx))
+    .children(items.map(item => h_flex().gap(4).items_center()
+      .child(div().text_size(11).text_color(t.muted).child(item.label))
+      .child(div().text_color(item.text === '—' ? t.muted : levelColor(item.level, t))
+        .child(item.text))));
+}

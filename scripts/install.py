@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from agents_patch import patch_agents
 from cli_installer import sync_cli
+from status_patch import patch_status
 from tabs_patch import patch_tabs
 
 parser = argparse.ArgumentParser(description="Install Herdr Mods and the hopen CLI.")
@@ -130,6 +131,21 @@ for name in ('changes-tab.js', 'open-file-model.js', 'open-file-listener.js'):
 (tabs_mod / 'main.js').write_text(patched_tabs)
 subprocess.run(['herdr-app', 'check', str(tabs_mod)], check=True)
 
+status_mod = home / 'mods/remote-status'
+if not status_mod.exists():
+    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'workspace-status', 'as': 'remote-status'})], check=True)
+    shutil.copy2(status_mod / 'main.js', status_mod / 'upstream.js')
+    (status_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+elif not (status_mod / '.herdr-code-search-owned').exists():
+    raise SystemExit('remote-status name already taken; refusing to overwrite')
+else:
+    shutil.copytree(status_mod, backup / 'remote-status')
+patched_status = patch_status((status_mod / 'upstream.js').read_text())
+for name in ('metrics.js', 'monitor.js'):
+    shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
+(status_mod / 'main.js').write_text(patched_status)
+subprocess.run(['herdr-app', 'check', str(status_mod)], check=True)
+
 files_mod = home / 'mods/code-search-files'
 files_source = source.parent / 'code-search-files'
 if not files_mod.exists():
@@ -209,6 +225,11 @@ if agents_node and agents_node.get('content', {}).get('mod') == 'agents':
 tabs_node = find(tree, 'tabs')
 if tabs_node and tabs_node.get('content', {}).get('mod') == 'tabs':
     tabs_node['content']['mod'] = 'git-tabs'
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+status_node = find(tree, 'status')
+if status_node and status_node.get('content', {}).get('mod') == 'workspace-status':
+    status_node['content']['mod'] = 'remote-status'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 panel_node = find(tree, 'panel')
