@@ -2,7 +2,23 @@
 
 
 def patch_tabs(source):
-    source = 'import { openChangesTab, isChangesTabActive } from "./changes-tab.js";\n' + source
+    source = (
+        'import { openChangesTab, isChangesTabActive } from "./changes-tab.js";\n'
+        'import { consumeTerminalOpenRequests, startTerminalOpenWatcher } from "./open-file-listener.js";\n'
+        + source
+    )
+    init_before = '  init() {\n'
+    init_after = '  init(_props, cx) {\n    startTerminalOpenWatcher(cx);\n'
+    if source.count(init_before) != 1:
+        raise ValueError('Installed Tabs version is incompatible with terminal open-file watcher: ' + init_before.strip())
+    source = source.replace(init_before, init_after, 1)
+
+    render_before = '  render() {\n'
+    render_after = '  render(cx) {\n    consumeTerminalOpenRequests(cx);\n'
+    if source.count(render_before) != 1:
+        raise ValueError('Installed Tabs version is incompatible with terminal open-file listener: ' + render_before.strip())
+    source = source.replace(render_before, render_after, 1)
+
     before = '.when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))'
     after = (
         '.when(enabled.includes("changes"), el => el.child('

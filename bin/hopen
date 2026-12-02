@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+# herdr-code-search-owned
+"""Open a file or folder from a Herdr terminal directly in the Herdr App Files panel."""
+
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import urllib.parse
+
+VERSION = "1.0.0"
+OPEN_FILE_LABEL = "herdr.open-file"
+MAX_PREVIEW_BYTES = 1024 * 1024
+BINARY_SNIFF_BYTES = 8192
+
+HELP_TEXT = f"""hopen {VERSION} — 在当前 Herdr 终端命令行中将文件/目录打开到 Herdr App 的 Files 面板
+
+用法:
+  hopen <文件[:行[:列]]>        在右侧 Files 面板打开文件（支持相对路径、绝对路径、~、file://）
+  hopen <文件#L行[-L行]>        支持 GitHub/GitLab 风格行号锚点
+  hopen +<行> <文件>            支持 vim/less 风格行号参数
+  hopen <目录>                  在 Files 面板直接浏览目标目录（如 hopen .）
+  hopen -b <文件[:行]>          直接以整页逐行 Git Blame 视图打开
+  hopen -k <文件[:行]>          打开预览但保持键盘焦点留在终端
+  hopen -c                      收起右侧 Files 面板
+  hopen --check                 自检当前终端的 Herdr 环境（HC_TERMINAL_ID 与 hc）
+
+选项:
+  -b, --blame         以整页逐行 Git Blame 视图打开文件
+  -k, --keep-focus    不切换键盘焦点，继续留在终端输入
+  -c, --close         关闭/收起右侧 Files 面板
+  -q, --quiet         静默模式，成功时不打印提示
+  --force             跳过 1 MiB 大小上限与二进制检测（仍受 Herdr App 预览上限约束）
+  --check, --doctor   诊断当前终端环境
+  -V, --version       显示版本号
+  -h, --help          显示本帮助
+"""
+
+_COLON_LOC_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+)(?::(?P<col>\d+))?:?$")
+_COLON_RANGE_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+)-\d+:?$")
+_HASH_LINE_RE = re.compile(r"^(?P<path>.+?)#L(?P<line>\d+)(?:-L?\d+)?$")
+
+
+def decode_file_uri(raw):
+    if not raw.startswith("file://"):
+        return raw
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.netloc not in ("", "localhost"):
+        return raw
+    return urllib.parse.unquote(parsed.path)
+
+
+def _positive_int(value):
+    num = int(value)
+    return num if num >= 1 else None
+
+
+def parse_target_spec(raw, cwd=None, exists_fn=os.path.exists):
+    """Parse file[:line[:col]] / file#Lline / file:// URI into normalized target."""
+    if not raw:
+        raise ValueError("请指定要打开的文件或目录路径")
+    base_dir = cwd or os.getcwd()
+    candidate = decode_file_uri(raw)
+    expanded = os.path.expanduser(candidate)
+    direct = os.path.abspath(os.path.join(base_dir, expanded))
+    if exists_fn(direct):
+        return {"path": direct, "line": None, "col": None}
+
+    for pattern in (_COLON_LOC_RE, _COLON_RANGE_RE, _HASH_LINE_RE):
+        match = pattern.match(candidate)
+        if not match:
+            continue
+        path_part = os.path.expanduser(match.group("path"))
+        line = _positive_int(match.group("line"))
+        col = _positive_int(match.group("col")) if "col" in match.groupdict() and match.group("col") else None
+        resolved = os.path.abspath(os.path.join(base_dir, path_part))
+        if line is not None:
+            return {"path": resolved, "line": line, "col": col}
+
+    return {"path": direct, "line": None, "col": None}
+
+
+def parse_cli_args(argv):
+    opts = {
+        "action": "open",
+        "target": None,
+        "plus_line": None,
+        "blame": False,
+        "keep_focus": False,
+        "quiet": False,
+        "force": False,
+    }
+    positional = []
+    after_double_dash = False
+    for arg in argv:
+        if after_double_dash:
+            positional.append(arg)
+            continue
+        if arg == "--":
+            after_double_dash = True
+            continue
+        if arg in ("-h", "--help"):
+            opts["action"] = "help"
+            return opts
+        if arg in ("-V", "--version"):
+            opts["action"] = "version"
+            return opts
+        if arg in ("--check", "--doctor"):
+            opts["action"] = "doctor"
+            return opts
+        if arg in ("-c", "--close"):
+            opts["action"] = "close"
+            continue
+        if arg in ("-b", "--blame"):
+            opts["blame"] = True
+            continue
+        if arg in ("-k", "--keep-focus"):
+            opts["keep_focus"] = True
+            continue
+        if arg in ("-q", "--quiet"):
+            opts["quiet"] = True
+            continue
+        if arg == "--force":
+            opts["force"] = True
+            continue
+        if re.fullmatch(r"\+\d+", arg):
+            line = _positive_int(arg[1:])
+            if line is None:
+                raise ValueError(f"无效行号: {arg}")
+            opts["plus_line"] = line
+            continue
+        if arg.startswith("-") and arg != "-":
+            # Support combined short flags like -bk or -kq.
+            if not arg.startswith("--") and set(arg[1:]).issubset({"b", "k", "c", "q"}):
+                if "b" in arg[1:]:
+                    opts["blame"] = True
+                if "k" in arg[1:]:
+                    opts["keep_focus"] = True
+                if "c" in arg[1:]:
+                    opts["action"] = "close"
+                if "q" in arg[1:]:
+                    opts["quiet"] = True
+                continue
+            raise ValueError(f"未知选项: {arg}（运行 hopen --help 查看用法）")
+        positional.append(arg)
+
+    if opts["action"] == "close":
+        if positional:
+            raise ValueError("-c/--close 不需要文件路径参数")
+        return opts
+
+    if not positional:
+        raise ValueError("缺少文件路径参数（运行 hopen --help 查看用法）")
+    if len(positional) > 1:
+        raise ValueError(f"一次仅支持打开一个路径，收到多余参数: {' '.join(positional[1:])}")
+    opts["target"] = positional[0]
+    return opts
+
+
+def inspect_path(abs_path, force=False):
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"路径不存在: {abs_path}")
+    if os.path.isdir(abs_path):
+        return "dir"
+    if not os.path.isfile(abs_path):
+        raise ValueError(f"仅支持普通文本文件或目录: {abs_path}")
+    if not force:
+        size = os.path.getsize(abs_path)
+        if size > MAX_PREVIEW_BYTES:
+            mib = size / (1024 * 1024)
+            raise ValueError(
+                f"文件大小 {mib:.2f} MiB，超过 Herdr Files 的 1 MiB 预览上限（可加 --force 强制尝试）"
+            )
+        try:
+            with open(abs_path, "rb") as handle:
+                chunk = handle.read(BINARY_SNIFF_BYTES)
+        except OSError as exc:
+            raise ValueError(f"无法读取文件 {abs_path}: {exc}") from exc
+        if b"\x00" in chunk:
+            raise ValueError("检测到二进制文件，Herdr Files 仅支持 UTF-8 文本预览（可加 --force 忽略）")
+    return "file"
+
+
+def find_hc(env=None):
+    env = env if env is not None else os.environ
+    from_path = shutil.which("hc", path=env.get("PATH", ""))
+    if from_path:
+        return from_path
+    home = Path(env.get("HOME", str(Path.home())))
+    candidates = [
+        home / ".local" / "bin" / "hc",
+        home / ".herdr" / "bin" / "hc",
+        Path("/opt/homebrew/bin/hc"),
+        Path("/usr/local/bin/hc"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def build_payload(action, kind=None, path=None, cwd=None, line=None, col=None, blame=False, focus=True, req_id=None):
+    payload = {
+        "v": 1,
+        "id": req_id or secrets.token_hex(8),
+        "action": action,
+    }
+    if action == "open":
+        payload["kind"] = kind
+        payload["path"] = path
+        if cwd:
+            payload["cwd"] = cwd
+        if kind == "file":
+            if line is not None:
+                payload["line"] = line
+            if col is not None:
+                payload["col"] = col
+            if blame:
+                payload["blame"] = True
+            if not focus:
+                payload["focus"] = False
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def send_label(hc_bin, terminal_id, payload_json, runner=subprocess.run):
+    result = runner(
+        [hc_bin, "label", terminal_id, f"{OPEN_FILE_LABEL}={payload_json}"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"hc label 执行失败 (exit {result.returncode}): {detail or '未知错误'}")
+
+
+def run_doctor(env=None):
+    env = env if env is not None else os.environ
+    tid = env.get("HC_TERMINAL_ID", "").strip()
+    sock = env.get("HC_TERMINAL_SOCKET", "").strip()
+    hc_bin = find_hc(env)
+    ok = True
+    print(f"hopen {VERSION} 环境自检")
+    print(f"  HC_TERMINAL_ID    : {tid or '未设置 ✗'}")
+    if not tid:
+        ok = False
+        print("    提示：请在 Herdr App 打开的终端中运行；若在 tmux/子 shell 中，请透传 HC_TERMINAL_ID 与 HC_TERMINAL_SOCKET。")
+    sock_note = sock if sock else "未设置"
+    if sock and not os.path.exists(sock):
+        sock_note += "（路径不存在）"
+    print(f"  HC_TERMINAL_SOCKET: {sock_note}")
+    print(f"  hc 可执行文件     : {hc_bin or '未找到 ✗'}")
+    if not hc_bin:
+        ok = False
+        print("    提示：未在 PATH 或 ~/.local/bin 中找到 hc（herdr-core）。")
+    if ok and hc_bin and tid:
+        try:
+            ver = subprocess.run([hc_bin, "--version"], capture_output=True, text=True, timeout=3)
+            if ver.returncode == 0 and ver.stdout.strip():
+                print(f"  hc 版本           : {ver.stdout.strip()}")
+            probe = subprocess.run([hc_bin, "get", tid, "--json"], capture_output=True, text=True, timeout=3)
+            if probe.returncode == 0:
+                print("  终端连通性        : 正常 ✓")
+            else:
+                ok = False
+                print(f"  终端连通性        : 失败 ✗ ({(probe.stderr or probe.stdout).strip()})")
+        except Exception as exc:
+            ok = False
+            print(f"  终端连通性        : 异常 ✗ ({exc})")
+    return 0 if ok else 1
+
+
+def format_display(abs_path, cwd, line, col):
+    try:
+        rel = os.path.relpath(abs_path, cwd)
+        display = rel if not rel.startswith("..") else abs_path
+    except ValueError:
+        display = abs_path
+    if line is not None:
+        display += f":{line}"
+        if col is not None:
+            display += f":{col}"
+    return display
+
+
+def main(argv=None, env=None):
+    argv = sys.argv[1:] if argv is None else argv
+    env = os.environ if env is None else env
+    try:
+        opts = parse_cli_args(argv)
+    except ValueError as exc:
+        print(f"hopen: {exc}", file=sys.stderr)
+        return 2
+
+    if opts["action"] == "help":
+        print(HELP_TEXT, end="")
+        return 0
+    if opts["action"] == "version":
+        print(f"hopen {VERSION}")
+        return 0
+    if opts["action"] == "doctor":
+        return run_doctor(env)
+
+    terminal_id = env.get("HC_TERMINAL_ID", "").strip()
+    if not terminal_id:
+        print(
+            "hopen: 未检测到 HC_TERMINAL_ID，当前似乎不在 Herdr 托管终端中。\n"
+            "提示：如果在 tmux / screen 或嵌套 shell 中，请确保透传 HC_TERMINAL_ID 与 HC_TERMINAL_SOCKET；可运行 hopen --check 诊断。",
+            file=sys.stderr,
+        )
+        return 1
+
+    hc_bin = find_hc(env)
+    if not hc_bin:
+        print(
+            "hopen: 未找到 hc（herdr-core）命令。请确认 PATH 包含 ~/.local/bin 或运行 hopen --check 诊断。",
+            file=sys.stderr,
+        )
+        return 1
+
+    cwd = os.getcwd()
+    if opts["action"] == "close":
+        payload = build_payload("close")
+        try:
+            send_label(hc_bin, terminal_id, payload)
+        except Exception as exc:
+            print(f"hopen: {exc}", file=sys.stderr)
+            return 1
+        if not opts["quiet"] and sys.stdout.isatty():
+            print("已收起 Herdr Files 面板")
+        return 0
+
+    try:
+        parsed = parse_target_spec(opts["target"], cwd=cwd)
+        line = opts["plus_line"] if opts["plus_line"] is not None else parsed["line"]
+        col = None if opts["plus_line"] is not None else parsed["col"]
+        kind = inspect_path(parsed["path"], force=opts["force"])
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"hopen: {exc}", file=sys.stderr)
+        return 1
+
+    payload = build_payload(
+        action="open",
+        kind=kind,
+        path=parsed["path"],
+        cwd=cwd,
+        line=line,
+        col=col,
+        blame=opts["blame"] if kind == "file" else False,
+        focus=not opts["keep_focus"],
+    )
+    try:
+        send_label(hc_bin, terminal_id, payload)
+    except Exception as exc:
+        print(f"hopen: {exc}", file=sys.stderr)
+        return 1
+
+    if not opts["quiet"] and sys.stdout.isatty():
+        display = format_display(parsed["path"], cwd, line if kind == "file" else None, col if kind == "file" else None)
+        if kind == "dir":
+            print(f"已在 Herdr Files 打开目录: {display}")
+        elif opts["blame"]:
+            print(f"已在 Herdr Files (Blame) 打开: {display}")
+        else:
+            print(f"已在 Herdr Files 打开: {display}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

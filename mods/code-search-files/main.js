@@ -195,8 +195,12 @@ export default class SearchFiles extends Files {
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4,
             type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
         if (request) {
-          this.code.set_selected_range(matchRange(text, request.line, request.column));
-          this.code.focus();
+          if (request.line != null && Number(request.line) >= 1) {
+            this.code.set_selected_range(matchRange(text, Number(request.line), Number(request.column) || 1));
+          } else {
+            this.code.set_selected_range({ start: 0, end: 0 });
+          }
+          if (request.focus !== false) this.code.focus();
         }
         if (target) {
           if (this.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES) {
@@ -567,6 +571,15 @@ export default class SearchFiles extends Files {
 
   render(cx) {
     if (checking()) return div().child('Files · Search & Blame integration');
+
+    // Let upstream run context-switch detection & folder polling FIRST so
+    // `this.context` reflects any updated `code-search.files-context` before
+    // consuming `code-search.open-file` (otherwise `refresh()` wipes `this.file`).
+    const savedCode = this.file ? this.code : null;
+    if (savedCode) this.code = null;
+    const upstreamView = super.render(cx);
+    if (savedCode && this.file && !this.code) this.code = savedCode;
+
     const request = shared('code-search.open-file');
     if (request && request.id !== this.lastRequest && spaces().some(s => s.active && s.id === request.space)) {
       this.lastRequest = request.id;
@@ -574,16 +587,15 @@ export default class SearchFiles extends Files {
       cx.spawn(async cx => {
         if (shared('code-search.open-file')?.id !== request.id) return;
         setShared('code-search.open-file', null);
-        this.show(request.path, cx, request);
+        if (request.kind === 'dir') {
+          this.show(null);
+        } else {
+          this.show(request.path, cx, request);
+        }
         cx.notify();
       });
     }
 
-    // Let upstream run context-switch detection & folder polling without building a throwaway Editor.
-    const savedCode = this.file ? this.code : null;
-    if (savedCode) this.code = null;
-    const upstreamView = super.render(cx);
-    if (savedCode && this.file && !this.code) this.code = savedCode;
     if (!this.file) return upstreamView;
 
     const t = theme();
