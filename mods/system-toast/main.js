@@ -11,7 +11,7 @@ import {
   shouldUseSystemNotification,
 } from "./model.js";
 import { sessionLabel } from "./names.js";
-import { describeTab } from "./tab-label.js";
+import { folderDisplayName } from "./tab-label.js";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 
@@ -33,7 +33,7 @@ export default class SystemToast extends View {
         panes: panes(),
         spaces: spaces(),
         sessionLabel,
-        describeTab,
+        folderDisplayName,
       });
     } catch {
       return raw;

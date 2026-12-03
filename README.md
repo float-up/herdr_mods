@@ -202,3 +202,7 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> config files
 2026-12-01 远端大仓实测：`include` 2,000 行，辅助程序首批 0.226 s，分批读取完成 2.936 s，284,482 字节传输，辅助进程 RSS 采样峰值 13,460 KiB，Herdr UI 完成约 3.5 s。一次无匹配的完整扫描耗时 2.88 s，辅助进程 12,436 KiB、ripgrep 11,788 KiB（RSS 采样值，短生命周期进程可能漏采）。以上仅作该次环境下的参考记录，不构成跨机器性能保证或 Herdr 总内存上界。
 
 参考：[Herdr Guide](https://herdr.dev/guide/)，以及安装版本生成的 `~/.config/herdr-app/AGENTS.md`、`herdr.d.ts`、`gpui-kit.d.ts`。
+
+### 通知内容与来源
+
+系统通知和应用内卡片保留原始事件标题（如 `An agent finished` / `An agent needs you`）及具体正文，只将对应的 `space / tab` 来源替换为 `space · 文件夹名`（shell）或 `space · session 标题`（agent）。数字及手动 tab 名不作为 shell 来源。无法唯一确定来源时保留原通知；不会用 session 标题覆盖“工作完成”等事件内容。

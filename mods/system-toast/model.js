@@ -33,12 +33,13 @@ function findTabAndSpace(spacesList, tabId) {
   return { space: null, tab: null };
 }
 
-/**
- * Resolve friendly notification title matching smart-picker (Cmd+Opt+P):
- * - Agent terminals (agy, codex, etc.): `<space> · <agent session title>` (or `<agent session title>`)
- * - Shell terminals with auto tab numbers: `<space> · <folder name>` (or `<folder name>`)
- * Falls back untouched for non-terminal or login notifications.
- */
+// Replace only an exact source field/line. Native Herdr notifications carry the
+// event in title ("An agent finished") and space/tab location in body.
+function replaceSource(value, sources, friendly) {
+  if (typeof value !== "string") return value;
+  return value.split(/(\r?\n)/).map(line => sources.has(line.trim()) ? friendly : line).join("");
+}
+
 export function enrichNotificationProps(rawProps, context = {}) {
   const p = rawProps && typeof rawProps === "object" ? rawProps : {};
   if (parseLoginToast(p.body)) return p;
@@ -48,12 +49,12 @@ export function enrichNotificationProps(rawProps, context = {}) {
   const panesList = Array.isArray(context.panes) ? context.panes : [];
   const spacesList = Array.isArray(context.spaces) ? context.spaces : [];
   const resolveSessionLabel = typeof context.sessionLabel === "function" ? context.sessionLabel : null;
-  const resolveTab = typeof context.describeTab === "function" ? context.describeTab : null;
+  const folderName = typeof context.folderDisplayName === "function" ? context.folderDisplayName : () => "";
 
   const rawByAddr = new Map(terminalsList.map((t) => [t.address, t]));
   const action = p.action && typeof p.action === "object" ? p.action : null;
   const args = action?.args && typeof action.args === "object" ? action.args : {};
-  const rawTitle = cleanText(p.title);
+  const sourceLines = new Set([p.title, p.body].flatMap(v => typeof v === "string" ? v.split(/\r?\n/).map(cleanText) : []));
 
   let agent = null;
   let terminal = null;
@@ -66,7 +67,7 @@ export function enrichNotificationProps(rawProps, context = {}) {
     agent = agentsList.find((a) => a.address === args.terminal) ?? null;
     pane = panesList.find((x) => x.terminal === args.terminal) ?? null;
   } else if (typeof args.pane === "string" && args.pane) {
-    pane = panesList.find((x) => x.pane === args.pane) ?? null;
+    pane = panesList.find((x) => (x.id ?? x.pane) === args.pane) ?? null;
     agent = agentsList.find((a) => a.pane === args.pane) ?? null;
     if (pane?.terminal) terminal = rawByAddr.get(pane.terminal) ?? null;
     else if (agent?.address) terminal = rawByAddr.get(agent.address) ?? null;
@@ -74,12 +75,13 @@ export function enrichNotificationProps(rawProps, context = {}) {
     ({ space, tab } = findTabAndSpace(spacesList, args.id));
   }
 
-  // Fallback: match Herdr's default "<space> / <tab>" title against terminal.labels.where
-  if (!agent && !terminal && !tab && rawTitle) {
-    terminal = terminalsList.find((t) => cleanText(t?.labels?.where) === rawTitle) ?? null;
-    if (terminal) {
-      agent = agentsList.find((a) => a.address === terminal.address) ?? null;
-      pane = panesList.find((x) => x.terminal === terminal.address) ?? null;
+  // Text fallback is safe only when the exact location identifies one terminal.
+  if (!agent && !terminal && !tab) {
+    const matches = terminalsList.filter(t => t?.labels?.where && sourceLines.has(cleanText(t.labels.where)));
+    if (matches.length === 1) {
+      terminal = matches[0];
+      agent = agentsList.find(a => a.address === terminal.address) ?? null;
+      pane = panesList.find(x => x.terminal === terminal.address) ?? null;
     }
   }
 
@@ -88,32 +90,32 @@ export function enrichNotificationProps(rawProps, context = {}) {
     ({ space, tab } = findTabAndSpace(spacesList, tabId));
   }
 
+  // With a tab action choose its agent, or its terminal directory. An explicit
+  // terminal/pane action always names that terminal, not a sibling agent.
+  if (!terminal && !agent && tab) {
+    agent = agentsList.find(a => a.tab === tab.id) ?? null;
+    pane = panesList.find(x => x.tab === tab.id && x.terminal) ?? null;
+    terminal = rawByAddr.get(agent?.address ?? pane?.terminal) ?? null;
+  }
   let friendlyName = "";
   if (agent) {
-    const fallback = agent.program?.name || agent.app || "";
-    friendlyName = resolveSessionLabel
-      ? resolveSessionLabel(agent, terminal, fallback)
-      : (cleanText(terminal?.labels?.["herdr.session-title"]) || cleanText(terminal?.title) || cleanText(agent.title) || fallback);
-  } else if (terminal || tab) {
-    const tabAgents = tabId ? agentsList.filter((a) => a.tab === tabId) : [];
-    const tabPanes = tabId ? panesList.filter((x) => x.tab === tabId) : (pane ? [pane] : []);
-    if (resolveTab && tab) {
-      const meta = resolveTab(space, tab, tabAgents, tabPanes, rawByAddr, 0, null, resolveSessionLabel);
-      friendlyName = cleanText(meta?.displayName);
-    } else if (terminal) {
-      friendlyName = cleanText(terminal.labels?.["herdr.session-title"]) || cleanText(terminal.title) || "";
-    }
+    const fallback = agent.program?.name || agent.app || "Agent";
+    friendlyName = resolveSessionLabel ? resolveSessionLabel(agent, terminal, fallback) : fallback;
+  } else if (terminal || pane) {
+    friendlyName = folderName(pane?.cwd || terminal?.cwd || space?.folder || "");
   }
-
   if (!friendlyName) return p;
 
   const spaceName = cleanText(space?.name ?? agent?.space_name ?? "");
-  const nextTitle = spaceName && spaceName !== friendlyName
-    ? `${spaceName} · ${friendlyName}`
-    : friendlyName;
-
-  if (nextTitle === rawTitle) return p;
-  return { ...p, title: nextTitle };
+  const friendly = spaceName && spaceName !== friendlyName ? `${spaceName} · ${friendlyName}` : friendlyName;
+  const sources = new Set([cleanText(terminal?.labels?.where)]);
+  const tabName = cleanText(tab?.name ?? agent?.tab_name);
+  if (spaceName && tabName) sources.add(`${spaceName} / ${tabName}`);
+  sources.delete("");
+  const title = replaceSource(p.title, sources, friendly);
+  const body = replaceSource(p.body, sources, friendly);
+  if (title === p.title && body === p.body) return p;
+  return { ...p, title, ...(p.body !== undefined ? { body } : {}) };
 }
 
 export function formatNotification(rawProps) {
