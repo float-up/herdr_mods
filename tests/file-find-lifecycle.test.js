@@ -11,8 +11,34 @@ import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-in
 const source = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
   .replace(/^import[\s\S]*?;\n/gm, '')
   .replace('export default class SearchFiles', 'class SearchFiles');
+const actions = [];
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
   Files: class {}, ...find, buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
+  run: (command, args) => actions.push({ command, args }),
+  focused: () => ({ tab: 't1', pane: null }),
+  panes: () => [{ tab: 't1', pane: 'p1' }],
+});
+
+test('Files close command hides panel without closing tabs, including directory tree', () => {
+  for (const file of [null, 'test.txt']) {
+    actions.length = 0;
+    const view = new SearchFiles();
+    Object.assign(view, { file, dirty: false, restorePanelAfterBlame() {} });
+    assert.equal(view.handleCommand('close-panel', {}), true);
+    assert.deepEqual(actions.map(x => x.command), ['layout.hide', 'pane.focus']);
+    assert.equal(actions[0].args.id, 'panel');
+    assert.equal(actions[1].args.pane, 'p1');
+  }
+});
+
+test('Files close command preserves dirty buffer until the user decides', () => {
+  actions.length = 0;
+  const view = new SearchFiles();
+  Object.assign(view, { file: 'test.txt', dirty: true });
+  view.handleCommand('close-panel', { notify() {} });
+  assert.equal(view.pendingAction.type, 'close-panel');
+  assert.equal(view.dirty, true);
+  assert.equal(actions.length, 0);
 });
 
 function fixture(text = 'alpha beta alpha') {

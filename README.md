@@ -12,6 +12,7 @@
 | 快速打开文件 | `⌘P` | 快速打开文件 / Quick Open | `file-search` |
 | 查看 Git 改动（两栏独立 Tab） | 顶栏 **Changes** 按钮 / `⌘⇧G` / `Ctrl⇧G` | 查看 Git 改动 / Git Changes | `git-changes` + `git-tabs` |
 | 切换 Files 面板 | `⌘⇧E` | 切换 Files 面板 / Toggle Files | `files-panel` |
+| 收起 Files 面板 | Files 内 `⌘W`（含目录树、编辑器和查找框） | — | `code-search-files` |
 | Files 当前文件内查找 | 正文内 `⌘F` / `Ctrl+F`；`Esc` 关闭 | 顶栏「查找」 | `code-search-files` |
 | 终端命令行直开 Files | `hopen <文件[:行[:列]]>` | — | `bin/hopen` + `git-tabs` |
 | 远端 SSH 下载文件到本机 | `hget <文件或目录> [...]` | — | `bin/hget` + `remote-download` |

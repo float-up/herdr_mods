@@ -171,6 +171,8 @@ python3 scripts/install.py
 
 ## 验证与交付
 
+- **Files 内 `⌘W`**：`CodeSearchFiles || (CodeSearchFiles > Input)` 绑定 `close-panel`，目录树点击获得根焦点，编辑器/查找框/Blame 依靠原生焦点路径。收起 `panel` 后回到终端，不关闭 tab；未保存修改走原保存确认栏，放弃时还原编辑器后收起。终端的 `cmd-w` 不变，不根据缓存焦点路由。
+
 - 当前项目每实现一个能力，验证通过后立即单独创建一次 Git commit；不将多个已完成能力积攒到一次提交。提交不代表授权 push。
 - **搜索关键词历史**：全局代码搜索与 Files 当前文件查找各保留最近 50 条去重关键词（每条 ≤4096 个 UTF-16 单元），仅存会话内存，关闭面板仍保留、重启 App 清空。只在关键词输入框的 `SearchKeywordHistory > Input` 原生焦点路径绑定 ↑/↓，向下越过最新记录恢复原输入；全局搜索 Alt+↑/↓ 选结果，文件查找 Enter/Shift+Enter 切换命中，终端及编辑器方向键不变。公共 `mods/code-search/history.js` 由安装器复制到 Files/file-search bundle，禁止运行时跨模块导入。
 

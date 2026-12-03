@@ -4,7 +4,7 @@
 // GitLab MR / GitHub PR links.
 import Files from './upstream.js';
 import { Editor, EditorState, Input, InputState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
-import { appHome, layout, run, shared, setShared, spaces, readTextFile, writeTextFile, exec, theme, settings, window, checking, nextCommand } from 'herdr';
+import { appHome, layout, run, shared, setShared, spaces, panes, focused, readTextFile, writeTextFile, exec, theme, settings, window, checking, nextCommand } from 'herdr';
 import { div, svg } from 'gpui-kit';
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
@@ -31,11 +31,12 @@ const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
 // EditorState and InputState add a deeper `Input` key context. Bind at that
 // depth too: otherwise native input::Search / input::Escape wins before our
 // outer action or on_key_down handler can receive Cmd+F / Esc.
-const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input)';
+const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input) || (CodeSearchFiles > SearchKeywordHistory > Input)';
 const FILES_SHORTCUTS = [
   ['cmd-f', 'find'], ['ctrl-f', 'find'],
   ['cmd-g', 'find-next'], ['f3', 'find-next'], ['shift-f3', 'find-prev'],
   ['escape', 'escape'], ['cmd-s', 'save'], ['ctrl-s', 'save'],
+  ['cmd-w', 'close-panel'],
   ['alt-c', 'toggle-case'], ['alt-w', 'toggle-word'], ['alt-r', 'toggle-regex'],
 ];
 const FILES_COMMANDS = [...new Set(FILES_SHORTCUTS.map(([, command]) => command))];
@@ -179,6 +180,10 @@ export default class SearchFiles extends Files {
       else if (this.blameMode) this.blameHandle.focus();
       else if (this.code) this.code.focus();
       else this.rootHandle.focus();
+      return true;
+    }
+    if (command === 'close-panel') {
+      this.requestAction({ type: 'close-panel' }, cx);
       return true;
     }
     if (!this.file) return false;
@@ -883,7 +888,15 @@ export default class SearchFiles extends Files {
   runPendingAction(action, cx) {
     if (!action) return;
     this.pendingAction = null;
-    if (action.type === 'back') {
+    if (action.type === 'close-panel') {
+      if (this.findOpen) this.closeFind(cx);
+      this.restorePanelAfterBlame();
+      run('layout.hide', { id: 'panel' });
+      const focus = focused();
+      const target = panes().find(p => p.tab === focus?.tab && p.pane === focus?.pane)
+        ?? panes().find(p => p.tab === focus?.tab);
+      if (target) run('pane.focus', { pane: target.pane });
+    } else if (action.type === 'back') {
       setShared('code-search.files-context', null);
       this.show(null);
       cx.notify();
@@ -1228,7 +1241,7 @@ export default class SearchFiles extends Files {
           .bg(t.raised).border_1().border_color(t.border).text_color(p.red).cursor_pointer()
           .hover(s => s.bg(t.hover))
           .on_click((_e, cx) => {
-            if (action.type === 'blame') this.revertFile(cx);
+            if (action.type === 'blame' || action.type === 'close-panel') this.revertFile(cx);
             this.dirty = false;
             this.runPendingAction(action, cx);
           }).child('放弃修改'))
@@ -1285,7 +1298,13 @@ export default class SearchFiles extends Files {
       });
     }
 
-    if (!this.file) return upstreamView;
+    if (!this.file) return div().size_full().key_context('CodeSearchFiles')
+      .track_focus(this.rootHandle)
+      .on_mouse_down('left', () => this.rootHandle.focus())
+      .on_action('code-search-files.close-panel', (_ev, cx) => {
+        this.handleCommand('close-panel', cx);
+        cx.stop_propagation();
+      }).child(upstreamView);
 
     const t = theme();
     const p = palette(t);
