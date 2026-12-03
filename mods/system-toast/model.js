@@ -53,6 +53,7 @@ function replaceSource(value, sources, friendly) {
 export function enrichNotificationProps(rawProps, context = {}) {
   const p = rawProps && typeof rawProps === "object" ? rawProps : {};
   if (parseLoginToast(p.body)) return p;
+  if (typeof p.title === "string" && p.title.startsWith("已复制")) return p;
 
   const agentsList = Array.isArray(context.agents) ? context.agents : [];
   const terminalsList = Array.isArray(context.terminals) ? context.terminals : [];
