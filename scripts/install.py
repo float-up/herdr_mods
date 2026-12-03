@@ -30,7 +30,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close'], help='Install only this module without touching other modules, keys or layouts.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search'], help='Install only this module without touching other modules, keys or layouts.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -66,6 +66,33 @@ if cli_args.sync_cli is not None:
 
 source = repo_root / "mods" / "code-search"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
+if cli_args.only == 'file-search':
+    # Stage and check both ends of the successful-open history contract before writing.
+    destinations = {name: home / 'mods' / name for name in ('file-search', 'code-search-files')}
+    for name, destination in destinations.items():
+        if not (destination / '.herdr-code-search-owned').exists():
+            raise SystemExit(f'{name} must already be installed and owned; run the full installer first')
+    backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    with tempfile.TemporaryDirectory(prefix='herdr-recent-files-') as tmp:
+        for name, destination in destinations.items():
+            bundle = Path(tmp) / name
+            shutil.copytree(destination, bundle)
+            for file in (repo_root / 'mods' / name).iterdir():
+                if file.is_file() and file.suffix in ('.js', '.json', '.txt'):
+                    shutil.copy2(file, bundle / file.name)
+            for file in ('history.js', 'recent-files.js'):
+                shutil.copy2(source / file, bundle / file)
+            if name == 'file-search':
+                for file in ('model.js', 'worker.py', 'rpc.py'):
+                    shutil.copy2(source / file, bundle / file)
+                shutil.copy2(source / 'main.js', bundle / 'search-base.js')
+            subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
+        for name, destination in destinations.items():
+            shutil.copytree(destination, backup / name)
+            shutil.copytree(Path(tmp) / name, destination, dirs_exist_ok=True)
+    print('Installed file-search and its Files integration; keys and layouts unchanged.')
+    raise SystemExit(0)
+
 if cli_args.only:
     notes_source = repo_root / 'mods' / cli_args.only
     notes_destination = home / 'mods' / cli_args.only
@@ -111,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix='herdr-file-search-') as temporary_bundl
     bundle = Path(temporary_bundle)
     for name in ('main.js', 'mod.json'):
         shutil.copy2(source.parent / 'file-search' / name, bundle / name)
-    for name in ('model.js', 'history.js', 'worker.py', 'rpc.py'):
+    for name in ('model.js', 'history.js', 'recent-files.js', 'worker.py', 'rpc.py'):
         shutil.copy2(source / name, bundle / name)
     shutil.copy2(source / 'main.js', bundle / 'search-base.js')
     subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
@@ -349,6 +376,7 @@ for file in files_source.iterdir():
     if file.is_file():
         shutil.copy2(file, files_mod / file.name)
 shutil.copy2(source / 'history.js', files_mod / 'history.js')
+shutil.copy2(source / 'recent-files.js', files_mod / 'recent-files.js')
 files_manifest_path = files_mod / 'mod.json'
 if files_manifest_path.exists():
     files_manifest = json.loads(files_manifest_path.read_text())

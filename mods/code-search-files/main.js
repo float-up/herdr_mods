@@ -3,6 +3,7 @@
 // real-time per-line Git Blame, toggleable full-file Blame view, and clickable
 // GitLab MR / GitHub PR links.
 import Files from './upstream.js';
+import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
 import { Editor, EditorState, Input, InputState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
 import { appHome, layout, run, shared, setShared, spaces, panes, focused, readTextFile, writeTextFile, exec, theme, settings, window, checking, nextCommand } from 'herdr';
 import { div, svg } from 'gpui-kit';
@@ -342,6 +343,7 @@ export default class SearchFiles extends Files {
           value: text, font_family: settings().font_family,
           syntax: editorSyntax(t) });
         this.code.on('change', (_ev, cx) => this.handleEditorChange(cx));
+        this.rememberQuickOpen(request, absolute, on);
         if (request) {
           if (request.line != null && Number(request.line) >= 1) {
             this.code.set_selected_range(matchRange(text, Number(request.line), Number(request.column) || 1));
@@ -1252,6 +1254,11 @@ export default class SearchFiles extends Files {
     return null;
   }
 
+  rememberQuickOpen(request, path, on) {
+    const entry = openedRecentFile(request, path, on);
+    if (entry) setShared(RECENT_FILES_KEY, rememberRecentFile(shared(RECENT_FILES_KEY), entry));
+  }
+
   render(cx) {
     if (checking()) return div().child('Files · Search, Edit & Blame integration');
 
@@ -1282,6 +1289,7 @@ export default class SearchFiles extends Files {
           && (request.path === this.file || request.path === this.fileAbsolute)
           && (request.on ?? null) === (this.blameOn ?? null);
         if (sameFile) {
+          this.rememberQuickOpen(request, this.fileAbsolute ?? this.file, this.blameOn);
           if (request.line != null && Number(request.line) >= 1) {
             const text = this.fileText ?? '';
             this.cursorLine = Math.max(1, Math.min(this.lineOffsets.length, Number(request.line)));

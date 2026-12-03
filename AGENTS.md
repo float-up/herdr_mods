@@ -218,3 +218,5 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> include
 - 便签默认保存到 `~/Documents/herdr_sticky_notes/`，保存前 `mkdir -p` 自动创建；已有便签再次保存时迁入此目录，旧文件仅在内容未被外部修改时清理。删除卡片先保存并仅移除索引，不删除本地文件。
 
 - Agent 标签页关闭确认依据当前 `program` / 有效 Agent 状态判断；`program.shell=true` 优先排除，`pane.app` 可能在 quit 后保留（如 `codex`），不得仅凭该历史字段弹确认。同 Tab 其他分屏仍运行 Agent 时继续确认。可用 `python3 scripts/install.py --only scratch-close` 单独更新关闭保护。
+
+- **⌘P 最近打开文件**：空输入（含纯空格）显示机器 + Space + 搜索 root 隔离的 LRU 最近文件，最多显示 50 条、总历史 200 条，持久化 `file-search.recent-files.v1` 仅存 on/space/root/相对路径。清空输入取消 worker 并恢复历史，不枚举目录。仅 Files 成功加载（或同文件已有编辑器）后记录；失败/取消未保存确认不入历史，重新打开置顶。`recent-files.js` 在安装时复制到 file-search / Files，禁止跨模块运行时导入。`--only file-search` 同步两个模块并保留 upstream/布局/键位。
