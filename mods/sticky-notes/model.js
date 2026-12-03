@@ -89,6 +89,25 @@ export function gridColumns(width, min = 240, gap = 14) {
   return { columns, cardWidth: Math.floor((usable - gap * (columns - 1)) / columns) };
 }
 
+/** 2D grid keyboard navigation for sticky-notes cards (index 0 is New Note, 1..n are notes). */
+export function moveGridSelection(current, key, total, columns) {
+  if (total <= 0) return 0;
+  const cols = Math.max(1, Number(columns) || 1);
+  const idx = Math.max(0, Math.min(total - 1, Number(current) || 0));
+  if (key === 'left' || key === 'h') return Math.max(0, idx - 1);
+  if (key === 'right' || key === 'l') return Math.min(total - 1, idx + 1);
+  if (key === 'up' || key === 'k') return idx >= cols ? idx - cols : idx;
+  if (key === 'down' || key === 'j') {
+    if (idx + cols < total) return idx + cols;
+    const currentRow = Math.floor(idx / cols);
+    const lastRow = Math.floor((total - 1) / cols);
+    return currentRow < lastRow ? total - 1 : idx;
+  }
+  if (key === 'home') return 0;
+  if (key === 'end') return total - 1;
+  return idx;
+}
+
 /** Body preview: lines after the first non-empty one, bounded. */
 export function previewBody(text, maxLines = 7, maxChars = 360) {
   const lines = String(text ?? '').split(/\r?\n/);

@@ -28,9 +28,11 @@ def install_keys(home, backup):
         print('Shortcut skipped: cmd-p already customized in', conflicts)
     else:
         bindings['cmd-p'] = file_action
-    picker_action = 'mod.open:picker'
+    picker_action = 'mod.open:smart-picker'
     conflicts = [section for section, values in keys.items()
-                 if 'cmd-alt-p' in values and values['cmd-alt-p'] != picker_action]
+                 if 'cmd-alt-p' in values
+                 and values['cmd-alt-p'] != picker_action
+                 and not (section == 'global' and values['cmd-alt-p'] == 'mod.open:picker')]
     if conflicts:
         print('Shortcut skipped: cmd-alt-p already customized in', conflicts)
     else:

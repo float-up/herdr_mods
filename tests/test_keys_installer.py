@@ -67,7 +67,7 @@ class KeysInstallerTests(unittest.TestCase):
 
     def test_preserves_custom_search_bindings(self):
         custom = {
-            'global': {'cmd-f': 'app.help'},
+            'global': {'cmd-f': 'app.help', 'cmd-alt-p': 'mod.open:picker'},
             'terminal': {'cmd-f': 'send:custom'},
             'mod:code-search-files': {'cmd-f': 'custom.find'},
         }
@@ -77,6 +77,7 @@ class KeysInstallerTests(unittest.TestCase):
         keys = json.loads(self.keys_file.read_text())
         for section, bindings in custom.items():
             self.assertEqual(keys[section]['cmd-f'], bindings['cmd-f'])
+        self.assertEqual(keys['global']['cmd-alt-p'], 'mod.open:smart-picker')
 
 
 if __name__ == '__main__':

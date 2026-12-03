@@ -6,6 +6,11 @@ def patch_agents(source):
     edits = [
         ('.text_size(13)\n      .when(!collapsed', '.text_size(11)\n      .when(!collapsed'),
         ('.text_size(12.5)', '.text_size(11)'),
+        ('.rounded(8)\n      .h(26)', '.rounded(7)\n      .h(22)'),
+        ('.px(8)\n        .h(30)\n        .flex_none()', '.px(8)\n        .h(26)\n        .flex_none()'),
+        ('.px(8)\n        .pt(8)\n        .h(30)', '.px(8)\n        .pt(2)\n        .h(22)'),
+        ('.px(16)\n            .h(41)\n            .pt(14)\n            .pb(5)',
+         '.px(14)\n            .h(26)\n            .pt(2)\n            .pb(2)'),
         ('    const label = (a) => labels.get(a.address);',
          '''    const raw = new Map(all.map(item => [item.address, item]));
     this.sessionTitles ??= new Map();

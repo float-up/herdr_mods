@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  noteTitle, noteFileName, nameMatches, parseIndex, serializeIndex, gridColumns, previewBody, dateStamp, firstLine,
+  noteTitle, noteFileName, nameMatches, parseIndex, serializeIndex, gridColumns, moveGridSelection, previewBody, dateStamp, firstLine,
 } from '../mods/sticky-notes/model.js';
 
 const created = new Date(2026, 11, 2, 15, 0).getTime();
@@ -47,4 +47,21 @@ test('grid fills width and preview is bounded', () => {
   assert.equal(previewBody('title\n\nl1\nl2'), 'l1\nl2');
   assert.equal(previewBody(''), '');
   assert.ok(previewBody('t\n' + 'x'.repeat(1000)).endsWith('…'));
+});
+
+test('moveGridSelection navigates 2D card grid with arrow keys, hjkl, home and end', () => {
+  // 6 items in 4 columns: row 0 = [0,1,2,3], row 1 = [4,5]
+  assert.equal(moveGridSelection(0, 'left', 6, 4), 0);
+  assert.equal(moveGridSelection(0, 'right', 6, 4), 1);
+  assert.equal(moveGridSelection(1, 'down', 6, 4), 5);
+  assert.equal(moveGridSelection(2, 'down', 6, 4), 5); // clamps to last item on partial last row
+  assert.equal(moveGridSelection(5, 'down', 6, 4), 5); // already on last row
+  assert.equal(moveGridSelection(5, 'up', 6, 4), 1);
+  assert.equal(moveGridSelection(1, 'up', 6, 4), 1);
+  assert.equal(moveGridSelection(2, 'home', 6, 4), 0);
+  assert.equal(moveGridSelection(2, 'end', 6, 4), 5);
+  assert.equal(moveGridSelection(1, 'l', 6, 4), 2);
+  assert.equal(moveGridSelection(2, 'h', 6, 4), 1);
+  assert.equal(moveGridSelection(0, 'j', 6, 4), 4);
+  assert.equal(moveGridSelection(4, 'k', 6, 4), 0);
 });
