@@ -72,8 +72,9 @@
 
 ### 6. Agents 会话标题侧边栏（`session-agents`）
 - 克隆官方 `agents` 模块，保留状态、优先级/分组排序、pin、键盘导航与子 agent 树；侧边栏条目与子 agent 采用更紧凑的 11px 字号。
-- 优先显示 agent 自己上报的实时终端标题（如 Codex session name）或 OSC 7501 状态消息中的会话标题（如 Antigravity `agy` 的 `report.msg`，在内存中按存活终端实例缓存以防 `idle`/`blocked` 闪回）；完整标题、space 名与主机名放入悬浮提示（tooltip），不再挤占标题宽度。
-- 未上报有效标题时优先回退到手动命名的标签名或程序名（避免显示自动标签序号 `1`）；不猜测 cwd/历史会话，不读取会话历史文件，不新增后台轮询。
+- Codex 等使用自己上报的实时终端标题；agy 使用 hook 提供的明确 conversation ID 读取真实标题（ConversationService，不可用时读取该 ID 对应的 ≤64 KiB `annotations/<id>.pbtxt`）。`report.msg` 是提示词/状态摘要，不作为 agy 会话标题。
+- 标签绑定 conversation ID、终端创建时间与前台进程 PID；切换会话先清空旧标题，延迟 worker 校验身份后才写入；旧版无身份标签不再采信。标题缓存也按会话/进程隔离，避免退出重开或切换后串名。完整标题、space 与主机名放入 tooltip。
+- 未取得有效标题时回退手动标签名或程序名；不按 cwd/最近会话猜测，不扫描聊天记录，不新增后台轮询。hook 不依赖 LS 环境变量必定存在，标题重试在有界后台任务执行。安装后已有空闲会话在下一次 hook 事件刷新，重命名在下一次事件同步。
 
 ### 7. 远端 SSH 资源状态栏（`remote-status`）
 - 克隆官方 `workspace-status` 底部状态栏，在 **SSH 远端 space** 底部左侧（紧邻远端主机名）精简展示 `CPU xx% · MEM xx% · DISK xx%`（切回本机 `This computer` 时自动隐藏）。
@@ -124,7 +125,7 @@
 │   │   ├── main.js           # 瞬时切换 layout 并关闭自身 overlay
 │   │   └── mod.json          # 命令面板入口定义
 │   ├── session-agents/       # 克隆官方 agents 后的会话标题解析逻辑
-│   │   └── names.js          # 终端标题 / OSC 7501 report.msg 解析与安全回退
+│   │   └── names.js          # 终端标题 / agy 会话身份校验与安全回退
 │   ├── sticky-notes/         # 便签本悬浮窗：平铺卡片、居中编辑、关闭即存 ~/Documents
 │   │   ├── main.js           # GPUI 视图、编辑生命周期、文件保存/改名/废纸篓与草稿恢复
 │   │   ├── model.js          # 文件名（首行 45 字 + 日期）、索引解析、网格与预览纯函数
@@ -145,7 +146,7 @@
 │   ├── open-file-listener.test.js # herdr.open-file label 解析、终端/子 agent 来源映射与去重测试
 │   ├── model.test.js         # 搜索过滤、分组、高亮与 UTF-8/UTF-16 定位测试
 │   ├── search-lifecycle.test.js # 空输入抑制、防抖取消与停止 worker 测试
-│   ├── agent-names.test.js   # Codex 标题、agy report.msg 缓存与回退规则测试
+│   ├── agent-names.test.js   # Codex 标题、agy 会话隔离与回退规则测试
 │   ├── git-changes.test.js   # 文件提交信息解析、暂存/工作区 status 与 diff 解析测试
 │   ├── git-blame.test.js     # 逐行 Blame、MR/PR 链接解析与 .env 覆盖测试
 │   ├── remote-status.test.js # 远端 cgroup v2/v1、/proc 与磁盘指标解析测试
@@ -201,3 +202,9 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> config files
 2026-12-01 远端大仓实测：`include` 2,000 行，辅助程序首批 0.226 s，分批读取完成 2.936 s，284,482 字节传输，辅助进程 RSS 采样峰值 13,460 KiB，Herdr UI 完成约 3.5 s。一次无匹配的完整扫描耗时 2.88 s，辅助进程 12,436 KiB、ripgrep 11,788 KiB（RSS 采样值，短生命周期进程可能漏采）。以上仅作该次环境下的参考记录，不构成跨机器性能保证或 Herdr 总内存上界。
 
 参考：[Herdr Guide](https://herdr.dev/guide/)，以及安装版本生成的 `~/.config/herdr-app/AGENTS.md`、`herdr.d.ts`、`gpui-kit.d.ts`。
+
+### 通知内容与来源
+
+系统通知和应用内卡片保留原始事件标题（如 `An agent finished` / `An agent needs you`）及具体正文，只将对应的 `space / tab` 来源替换为 `space · 文件夹名`（shell）或 `space · session 标题`（agent）。数字及手动 tab 名不作为 shell 来源。无法唯一确定来源时保留原通知；不会用 session 标题覆盖“工作完成”等事件内容。
+
+- 通知来源中的 agent session 标题去掉与 space 名相同的 ` | 目录名` 后缀，最多显示 40 个 Unicode 字符（含末尾 `…`）；只格式化通知来源，不改实际会话标题、事件标题或正文内容。

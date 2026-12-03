@@ -9,12 +9,13 @@ import {
   dispatchSystemNotification,
   enrichNotificationProps,
   formatNotification,
+  notificationSessionName,
   parseLoginToast,
   shellQuote,
   shouldUseSystemNotification,
 } from '../mods/system-toast/model.js';
 import { sessionLabel } from '../mods/session-agents/names.js';
-import { describeTab } from '../mods/smart-picker/tab-label.js';
+import { folderDisplayName } from '../mods/smart-picker/tab-label.js';
 
 test('shouldUseSystemNotification routes unfocused or hidden windows to OS', () => {
   assert.equal(shouldUseSystemNotification(null), false);
@@ -187,7 +188,7 @@ test('enrichNotificationProps aligns agent and shell toast titles with smart-pic
       { address: 'box/t5', pane: 'pn3', space: 'sp2', space_name: 'EB 入图', tab: 'tb3', app: 'codex', title: '', program: { key: 'codex', name: 'Codex' } },
     ],
     terminals: [
-      { address: 't2m', created_ms: 1, title: '', labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming', where: 'herdr_mods / 1' } },
+      { address: 't2m', created_ms: 1, title: '', labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming', 'herdr.session-id': 'session-a', 'herdr.session-owner': '1:', where: 'herdr_mods / 1' } },
       { address: 't2v', created_ms: 2, cwd: '/Users/bytedance/workspace/herdr_mods/scripts', labels: { where: 'herdr_mods / 2' }, foreground: { name: 'zsh' } },
       { address: 'box/t5', created_ms: 3, title: '[ . ] 1202user_sharek | recomate_operators', labels: { where: 'EB 入图 / 2' } },
     ],
@@ -197,7 +198,7 @@ test('enrichNotificationProps aligns agent and shell toast titles with smart-pic
       { pane: 'pn3', tab: 'tb3', terminal: 'box/t5', focused: true, cwd: '/cloudide/workspace/recomate_operators' },
     ],
     sessionLabel,
-    describeTab,
+    folderDisplayName,
   };
 
   // agy notification matched by agent.focus terminal
@@ -222,7 +223,51 @@ test('enrichNotificationProps aligns agent and shell toast titles with smart-pic
   );
   assert.equal(shell.title, 'herdr_mods · scripts');
 
+  // Captured from Herdr 0.1.18: event is title, source is body.
+  for (const title of ['An agent finished', 'An agent needs you']) {
+    const raw = { title, body: 'herdr_mods / 1', level: 'info', icon: 'agent.svg',
+      overlay: 'o-test', action: { name: 'agent.focus', args: { terminal: 't2m' } } };
+    const resolved = enrichNotificationProps(raw, ctx);
+    assert.deepEqual(resolved, { ...raw, body: 'herdr_mods · UI Adjustments And Tab Naming' });
+    assert.equal(formatNotification(resolved).title, title);
+    assert.equal(formatNotification(resolved).message, resolved.body);
+  }
+  const content = { title: '工作完成', body: '测试通过，共 12 项。',
+    action: { name: 'agent.focus', args: { terminal: 't2m' } } };
+  assert.strictEqual(enrichNotificationProps(content, ctx), content);
+  assert.deepEqual(enrichNotificationProps({ ...content, body: 'herdr_mods / 1\n测试通过，共 12 项。' }, ctx),
+    { ...content, body: 'herdr_mods · UI Adjustments And Tab Naming\n测试通过，共 12 项。' });
+  // Never rewrite source-like substrings inside actual notification content.
+  const quote = { ...content, body: '日志包含 herdr_mods / 1，请检查。' };
+  assert.strictEqual(enrichNotificationProps(quote, ctx), quote);
+  // Actual PaneInfo uses id, not pane. Custom/numeric tab names never override cwd.
+  const shellCtx = { ...ctx, panes: ctx.panes.map(({pane, ...rest}) => ({id: pane, ...rest})),
+    spaces: ctx.spaces.map(space => ({ ...space, tabs: space.tabs.map(tab => ({...tab, named: true})) })) };
+  const shellRaw = { title: 'Command finished', body: 'herdr_mods / 2',
+    action: { name: 'pane.focus', args: { pane: 'pn2' } } };
+  assert.deepEqual(enrichNotificationProps(shellRaw, shellCtx), { ...shellRaw, body: 'herdr_mods · scripts' });
+  assert.equal(enrichNotificationProps({ ...shellRaw, action: { name: 'tab.select', args: {id: 'tb2'} } }, shellCtx).body,
+    'herdr_mods · scripts');
+  assert.equal(enrichNotificationProps({ title: 'Command finished', body: 'herdr_mods / 2' }, shellCtx).body,
+    'herdr_mods · scripts');
+  const ambiguous = { ...ctx, terminals: [...ctx.terminals, { address: 'another/t1', labels: {where: 'herdr_mods / 2'} }] };
+  const noAction = {title: 'Finished', body: 'herdr_mods / 2'};
+  assert.strictEqual(enrichNotificationProps(noAction, ambiguous), noAction);
+  // Source fields can be in title for other producers; body must remain unchanged.
+  const titleOnly = { title: '工作完成', action: content.action };
+  assert.strictEqual(enrichNotificationProps(titleOnly, ctx), titleOnly);
+
   // unrelated notification stays untouched
   const plain = enrichNotificationProps({ title: 'Copied', body: 'Saved to clipboard' }, ctx);
   assert.equal(plain.title, 'Copied');
+});
+
+
+test('notification session names deduplicate only the matching source suffix and cap Unicode characters', () => {
+  assert.equal(notificationSessionName('排查 agy | herdr_mods', 'herdr_mods'), '排查 agy');
+  assert.equal(notificationSessionName('排查 agy | other', 'herdr_mods'), '排查 agy | other');
+  assert.equal(notificationSessionName('设计 A | B', ''), '设计 A | B');
+  assert.equal(notificationSessionName('文'.repeat(40), 'repo'), '文'.repeat(40));
+  assert.equal(notificationSessionName('文'.repeat(41), 'repo'), '文'.repeat(39) + '…');
+  assert.equal(notificationSessionName('🚀'.repeat(41) + ' | repo', 'repo'), '🚀'.repeat(39) + '…');
 });

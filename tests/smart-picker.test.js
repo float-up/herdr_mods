@@ -47,7 +47,7 @@ test('describeTab shows folder name for auto-numbered shell tabs and preserves m
 test('describeTab shows live session titles for agy and codex agent tabs', () => {
   const space = { id: 'sp1', name: 'EB 入图', folder: '/cloudide/workspace/recomate_operators' };
   const raw = new Map([
-    ['t2m', { address: 't2m', created_ms: 1, title: '', labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming' }, report: { app: 'antigravity', state: 'working', msg: '1. 调整下 UI' } }],
+    ['t2m', { address: 't2m', created_ms: 1, title: '', labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming', 'herdr.session-id': 'session-a', 'herdr.session-owner': '1:' }, report: { app: 'antigravity', state: 'working', msg: '1. 调整下 UI' } }],
     ['box/t5', { address: 'box/t5', created_ms: 2, title: '[ . ] 1202user_sharek | recomate_operators' }],
   ]);
 
