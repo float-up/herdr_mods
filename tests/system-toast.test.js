@@ -187,7 +187,7 @@ test('enrichNotificationProps aligns agent and shell toast titles with smart-pic
       { address: 'box/t5', pane: 'pn3', space: 'sp2', space_name: 'EB 入图', tab: 'tb3', app: 'codex', title: '', program: { key: 'codex', name: 'Codex' } },
     ],
     terminals: [
-      { address: 't2m', created_ms: 1, title: '', labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming', where: 'herdr_mods / 1' } },
+      { address: 't2m', created_ms: 1, title: '', labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming', 'herdr.session-id': 'session-a', 'herdr.session-owner': '1:', where: 'herdr_mods / 1' } },
       { address: 't2v', created_ms: 2, cwd: '/Users/bytedance/workspace/herdr_mods/scripts', labels: { where: 'herdr_mods / 2' }, foreground: { name: 'zsh' } },
       { address: 'box/t5', created_ms: 3, title: '[ . ] 1202user_sharek | recomate_operators', labels: { where: 'EB 入图 / 2' } },
     ],

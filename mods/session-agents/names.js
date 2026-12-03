@@ -1,4 +1,4 @@
-// Use the agent's own live title or OSC 7501 report.msg; never guess by cwd or recency.
+// Use session-bound agy metadata or the agent's live title; never guess by cwd or recency.
 const STATUS_WORDS = new Set([
   'idle', 'working', 'done', 'blocked', 'error', 'thinking', 'waiting',
   'running', 'ready', 'finished', 'stopped', 'completed', 'cancelled',
@@ -19,11 +19,16 @@ export function sessionLabel(agent, terminal, fallback = '', cache = null) {
   };
   const report = terminal?.report ?? agent.report;
   const app = agent.app ?? report?.app ?? agent.program?.key ?? '';
-  const stamp = `${terminal?.created_ms ?? ''}:${app}`;
+  const isAgy = ['antigravity', 'agy'].includes(app);
+  const labels = terminal?.labels ?? agent?.labels ?? {};
+  const owner = `${terminal?.created_ms ?? ''}:${terminal?.foreground?.pid ?? ''}`;
+  const synced = isAgy && labels['herdr.session-id'] && labels['herdr.session-owner'] === owner;
+  const stamp = `${terminal?.created_ms ?? ''}:${app}:${terminal?.foreground?.pid ?? ''}:${labels['herdr.session-id'] ?? ''}`;
   const key = agent.address;
-  const syncedTitle = clean(terminal?.labels?.['herdr.session-title'] ?? agent?.labels?.['herdr.session-title']);
+  const syncedTitle = synced ? clean(labels['herdr.session-title']) : '';
+  // An agy report.msg is a prompt/status summary, not the conversation title.
   const title = syncedTitle || valid(terminal?.title) || valid(agent.title)
-    || (!report?.kind ? valid(report?.msg, true) : '');
+    || (!isAgy && !report?.kind ? valid(report?.msg, true) : '');
   if (title) {
     if (cache && key) cache.set(key, { stamp, title });
     return title;

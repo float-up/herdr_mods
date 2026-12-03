@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 # herdr-code-search-owned
 """Sync Antigravity (agy) conversation title to the current Herdr terminal label."""
+import ast
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -63,31 +67,98 @@ def fetch_conversation_title(ls_address, csrf_token, conversation_id, timeout=1.
     return ""
 
 
-def sync_label(terminal_id, ls_address, csrf_token, conversation_id, retries=(0.0, 2.5, 5.0)):
-    hc_bin = find_hc()
-    if not hc_bin or not terminal_id or not ls_address or not conversation_id:
+def metadata_title(conversation_id):
+    # Exact hook-supplied ID only: never enumerate conversations or read transcripts.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", conversation_id):
         return ""
-    title = ""
-    for delay in retries:
-        if delay > 0:
-            time.sleep(delay)
-        title = fetch_conversation_title(ls_address, csrf_token, conversation_id)
-        if title:
-            break
-    if not title:
+    root = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or
+                Path.home() / ".gemini" / "antigravity-cli")
+    try:
+        with (root / "annotations" / f"{conversation_id}.pbtxt").open("rb") as f:
+            data = f.read(65537)
+        if len(data) > 65536:
+            return ""
+        match = re.search(rb'(?:^|\n)\s*title\s*:\s*("(?:[^"\\]|\\.)*")', data)
+        if match:
+            # protobuf text strings may contain octal UTF-8 bytes as well as quotes.
+            literal = "".join(chr(c) if c < 128 else f"\\x{c:02x}" for c in match[1])
+            raw = ast.literal_eval("b" + literal)
+            return clean_title(raw.decode("utf-8"))
+    except (OSError, ValueError, SyntaxError, UnicodeError):
+        pass
+    return ""
+
+
+def terminal_info(hc_bin, terminal_id):
+    result = subprocess.run([hc_bin, "get", terminal_id], capture_output=True,
+                            text=True, timeout=3, check=True)
+    return json.loads(result.stdout)
+
+
+def identity(terminal):
+    fg = terminal.get("foreground") or {}
+    if fg.get("name") not in ("antigravity", "agy"):
+        return ""
+    return f"{terminal.get('created_ms', '')}:{fg.get('pid', '')}"
+
+
+def write_labels(hc_bin, terminal_id, title, session_id, owner):
+    subprocess.run([hc_bin, "label", terminal_id, f"{LABEL_KEY}={title}",
+                    f"herdr.session-id={session_id}", f"herdr.session-owner={owner}"],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=3, check=True)
+
+
+def session_lock(terminal_id):
+    root = Path.home() / ".cache" / "herdr-agy-title-sync"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = (root / (hashlib.sha256(terminal_id.encode()).hexdigest() + ".lock")).open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
+def claim_session(terminal_id, conversation_id):
+    hc_bin = find_hc()
+    if not hc_bin or not terminal_id or not conversation_id:
+        return ""
+    with session_lock(terminal_id):
+        terminal = terminal_info(hc_bin, terminal_id)
+        owner = identity(terminal)
+        if not owner:
+            return ""
+        labels = terminal.get("labels") or {}
+        if (labels.get("herdr.session-id"), labels.get("herdr.session-owner")) != (conversation_id, owner):
+            write_labels(hc_bin, terminal_id, "", conversation_id, owner)
+        return owner
+
+
+def sync_label(terminal_id, ls_address, csrf_token, conversation_id,
+               retries=(0.0, 2.5, 5.0), owner=None):
+    hc_bin = find_hc()
+    if not hc_bin or not terminal_id or not conversation_id:
         return ""
     try:
-        subprocess.run(
-            [hc_bin, "label", terminal_id, f"{LABEL_KEY}={title}"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            check=False,
-        )
-    except Exception:
-        return ""
-    return title
+        owner = owner or claim_session(terminal_id, conversation_id)
+        if not owner:
+            return ""
+        for delay in retries:
+            if delay > 0:
+                time.sleep(delay)
+            title = (fetch_conversation_title(ls_address, csrf_token, conversation_id)
+                     or metadata_title(conversation_id))
+            with session_lock(terminal_id):
+                terminal = terminal_info(hc_bin, terminal_id)
+                labels = terminal.get("labels") or {}
+                if (identity(terminal) != owner or labels.get("herdr.session-id") != conversation_id
+                        or labels.get("herdr.session-owner") != owner):
+                    return ""  # An older detached worker must not overwrite a new session.
+                if title:
+                    if labels.get(LABEL_KEY) != title:
+                        write_labels(hc_bin, terminal_id, title, conversation_id, owner)
+                    return title
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return ""
 
 
 def main():
@@ -98,7 +169,8 @@ def main():
         ls_address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
         csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
         retries = (0.0,) if event_name == "Stop" else (0.0, 2.5, 5.0)
-        sync_label(terminal_id, ls_address, csrf_token, conv_id, retries=retries)
+        sync_label(terminal_id, ls_address, csrf_token, conv_id, retries=retries,
+                   owner=sys.argv[4] if len(sys.argv) > 4 else None)
         return 0
 
     if len(sys.argv) >= 2 and sys.argv[1] == "--sync-current":
@@ -110,7 +182,7 @@ def main():
         print(json.dumps({"terminal": terminal_id, "conversationId": conv_id, "title": title}, ensure_ascii=False))
         return 0
 
-    # Hook entrypoint: never block the agent loop; spawn detached worker and return {}.
+    # Claim the session before detaching; delayed title retries never block the agent loop.
     payload = {}
     try:
         raw = sys.stdin.read()
@@ -124,10 +196,14 @@ def main():
     terminal_id = os.environ.get("HC_TERMINAL_ID", "").strip()
     ls_address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
 
-    if terminal_id and ls_address and conv_id:
+    if terminal_id and conv_id:
         try:
+            owner = claim_session(terminal_id, str(conv_id))
+            if not owner:
+                print("{}")
+                return 0
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--worker", str(conv_id), str(event_name)],
+                [sys.executable, str(Path(__file__).resolve()), "--worker", str(conv_id), str(event_name), owner],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
