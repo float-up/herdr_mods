@@ -86,7 +86,7 @@ export default class SystemToast extends View {
         if (p.action?.name) run(p.action.name, p.action.args ?? {});
         if (p.overlay) closeOverlay(p.overlay);
       })
-      .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))
+      .child(p.icon ? image(p.icon === "icons/codex.svg" ? "mods/session-agents/codex.svg" : p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))
       .child(
         v_flex()
           .flex_1()

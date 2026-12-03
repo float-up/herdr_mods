@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sessionLabel } from '../mods/session-agents/names.js';
+import { sessionLabel, agentIconPath } from '../mods/session-agents/names.js';
 
 test('live agent session title wins over host or old tab name', () => {
   assert.equal(sessionLabel({ address:'remote/t5', title:'user@host', program:{name:'Codex'} },
@@ -40,4 +40,12 @@ test('synced herdr.session-title label overrides prompt summary for agy', () => 
     report: { app: 'antigravity', state: 'working', msg: '1. 调整下 herdr。app 的前端 UI' },
   };
   assert.equal(sessionLabel(agent, terminal, '1', cache), 'UI Adjustments And Tab Naming');
+});
+
+test('agentIconPath overrides Codex white-box icon and preserves other icons', () => {
+  assert.equal(agentIconPath({ key: 'codex', icon: 'icons/codex.svg' }), 'mods/session-agents/codex.svg');
+  assert.equal(agentIconPath({ icon: 'icons/codex.svg' }), 'mods/session-agents/codex.svg');
+  assert.equal(agentIconPath({ key: 'claude', icon: 'icons/claude.svg' }), 'icons/claude.svg');
+  assert.equal(agentIconPath({ key: 'codex', icon: null }), null);
+  assert.equal(agentIconPath(null), null);
 });

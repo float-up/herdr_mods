@@ -31,4 +31,10 @@ def patch_tabs(source):
     )
     if source.count(before) != 1:
         raise ValueError('Installed Tabs version is incompatible with Git Changes tab button: ' + before)
-    return source.replace(before, after, 1)
+    source = source.replace(before, after, 1)
+
+    icon_before = '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))'
+    icon_after = '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon === "icons/codex.svg" ? "mods/session-agents/codex.svg" : program.icon).size(14)))'
+    if source.count(icon_before) != 1:
+        raise ValueError('Installed Tabs version is incompatible with Codex icon patch: ' + icon_before)
+    return source.replace(icon_before, icon_after, 1)

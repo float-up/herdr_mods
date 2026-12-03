@@ -140,7 +140,9 @@ class HopenCliTests(unittest.TestCase):
             '    this.x = 1;\n'
             '  }\n'
             '  render() {\n'
-            '    return div().when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")));\n'
+            '    return div()'
+            '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))'
+            '.when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")));\n'
             '  }\n'
             '}\n'
         )
@@ -149,6 +151,7 @@ class HopenCliTests(unittest.TestCase):
         self.assertIn('  init(_props, cx) {\n    startTerminalOpenWatcher(cx);\n', patched)
         self.assertIn('  render(cx) {\n    consumeTerminalOpenRequests(cx);\n', patched)
         self.assertIn('openChangesTab()', patched)
+        self.assertIn('mods/session-agents/codex.svg', patched)
 
         with self.assertRaises(ValueError):
             patch_tabs('export default class Tabs { draw() {} }')
