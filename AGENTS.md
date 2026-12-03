@@ -36,6 +36,7 @@
 - **后台系统通知（`system-toast`）**：通过增强布局根节点 `"toast": "system-toast"` 接管所有 Herdr 通知（包括 agent 任务完成/需要介入以及所有 `notify()`）。窗口聚焦且可见（`window()?.active && window()?.visible`）时照常渲染应用内 Toast；未聚焦、最小化或切换到其他桌面 Space 时，在 macOS 上优先通过 `terminal-notifier` 发送系统通知（通过 `-execute` 组合 `osascript` `activate` + `herdr-app` + `herdr-app do <action>` 跨全屏 Space 唤起并跳回对应 agent），缺失或权限拒绝时自动回退至参数化 `osascript`（Linux 回退 `notify-send`），发送完成后关闭应用内 overlay。 通知仅替换精确匹配的来源字段/行：shell 用目录名、agent 用 session 标题（保留 space）；原生 Herdr 0.1.18 的 `title` 是 `An agent finished` 等事件，`body` 是 `space / tab` 来源，禁止根据 action 直接覆盖整个 title。正文中的完成结果、待处理事项与其他详细内容原样保留，来源也可能由其他通知生产者放在 title。PaneInfo 用 `id` 定位；来源不明确时保留原通知，不按当前焦点猜测。
 
 - **临时终端（`scratch-terminal` + `scratch-close`）**：`cmd-shift-\` 在当前 space 的机器/cwd 经 `hc run --bg --rm` 创建临时 shell，嵌入 54% × 48% modal dialog，`⌘W` / `✕` 销毁。launcher 使用 `frame: "none"`、`width/height: 2` 的无装饰 popup；Herdr overlay 的尺寸 **≤1 表示窗口比例**，不能用 `width: 1` 表示 1px（会出现贯穿窗口的横线）。拿到地址即交给原生 terminal block 订阅，不用 `terminals()` 高频轮询阻塞展示。关闭 launcher 必须在打开 dialog 之前，以免抢走新终端焦点。
+- **Agent 对话选中即复制（`scripts/codex_copy_installer.py` + `git-tabs/copy-toast-watcher.js`）**：Herdr App 原生终端默认 `copy_on_select: true` 与 `clipboard_write: true`（支持本机与远端 OSC 52），`agy` 与 `claude` 默认已开启 `copyOnSelect`；唯独 Codex CLI 的 `[tui].copy_on_select` 默认 `"auto"`，在 Herdr App（`TERM_PROGRAM=ghostty`）下会跟随 Ghostty 默认值关闭。`install.py`（含 `--sync-cli`）自动保留注释与格式将本机及已连通 SSH 远端已有 `~/.codex/config.toml` 的 `[tui].copy_on_select` 设为 `"always"`（若用户显式设为 `"never"` 则跳过尊重，未装 Codex 的机器不新建文件）；不做任何针对 Ghostty 或 `TERM_PROGRAM` 的伪造。同时在常驻顶栏 `git-tabs` 挂载被动鼠标监听（`on_mouse_down_out` + `on_window_mouse_move` + `on_window_mouse_up("left")`），零后台轮询，在终端/Agent 内拖选、双击或 Shift+点击导致剪贴板更新（含远端 SSH OSC 52 短延迟）后，经 `notify()` 弹出 1.6s 自动消失的「已复制」应用内 Toast（连续复制先关闭上一条，`system-toast` 跳过对「已复制」通知的内容改写）。
 
 ## 先读哪里
 
@@ -87,6 +88,7 @@
 | `mods/remote-status/monitor.js` | 底部状态栏 2 秒轮询监控、窗口休眠/退避与精简 UI 渲染 |
 | `scripts/status_patch.py` | 对安装时克隆的 Workspace Status 做可校验的局部补丁 |
 | `scripts/install.py` | 检查、备份、安装模块、克隆并接入布局、合并快捷键 |
+| `scripts/codex_copy_installer.py` | 本机与 SSH 远端 `~/.codex/config.toml` 同步 `[tui].copy_on_select = "always"` |
 | `scripts/keys_installer.py` | 安装模块前合并快捷键；跳过无变化的写入以保留原生输入绑定 |
 | `scripts/benchmark.py` | 在目标机器运行只读搜索，记录分批时间、传输量与 RSS |
 | `tests/` | Python worker 集成测试与 JS 纯函数测试 |
