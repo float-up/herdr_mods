@@ -183,7 +183,9 @@ export default class CodeSearch extends View {
       space: this.target.space, tab: this.target.tab });
     setShared('code-search.open-file', { id: token(), space: this.target.space,
       on: this.target.on, path: `${baseRoot}/${relPath}`,
-      line: row.line, column: row.column });
+      line: row.line, column: row.column,
+      ...(this.fileMode ? { recentFile: { on: this.target.on ?? null, space: this.target.space,
+        root: this.resultRoot, path: relPath } } : {}) });
     run('layout.select', { stack: 'panel-body', child: 'files' });
     run('layout.show', { id: 'panel' });
     run('layout.resize', { id: 'panel', px: 780 });

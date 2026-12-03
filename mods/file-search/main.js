@@ -2,10 +2,30 @@
 import CodeSearch from './search-base.js';
 import { div, svg } from 'gpui-kit';
 import { v_flex, h_flex, v_virtual_list, Scrollbar } from 'gpui-base';
-import { theme, settings, closeOverlay } from 'herdr';
+import { theme, settings, closeOverlay, shared } from 'herdr';
+
+import { RECENT_FILES_KEY, recentFileRows } from './recent-files.js';
 
 export default class FileSearch extends CodeSearch {
   get fileMode() { return true; }
+
+  init(props, cx) {
+    super.init(props, cx);
+    if (!this.query.value().trim()) this.showRecentFiles();
+  }
+
+  showRecentFiles() {
+    this.resultRoot = this.root.value().trim();
+    this.rows = recentFileRows(shared(RECENT_FILES_KEY), { ...this.target, root: this.resultRoot });
+    this.selected = this.rows.length ? 0 : -1;
+    this.message = this.rows.length ? `最近打开 · ${this.rows.length} 个文件 · 最近使用优先` : '暂无最近打开的文件 · 输入文件名开始搜索';
+    this.scroll.scroll_to_item(0);
+  }
+
+  schedule(cx, delay) {
+    super.schedule(cx, delay);
+    if (!this.query.value().trim()) { this.showRecentFiles(); cx.notify(); }
+  }
 
   acceptFiles(batch) {
     const selected = this.rows[this.selected]?.path;
