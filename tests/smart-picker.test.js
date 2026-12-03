@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sessionLabel } from '../mods/session-agents/names.js';
 import { describeTab, folderDisplayName } from '../mods/smart-picker/tab-label.js';
-import { compactSpacesHeight, SPACES_MIN_PX, SPACES_MAX_PX } from '../mods/compact-spaces/sizing.js';
+import {
+  compactSpacesHeight,
+  SPACES_HEADER_PX,
+  SPACES_MAX_PX,
+  SPACES_MIN_PX,
+  SPACES_PADDING_PX,
+  SPACES_ROW_PX,
+} from '../mods/compact-spaces/sizing.js';
 
 test('folderDisplayName extracts basename and collapses home directory', () => {
   assert.equal(folderDisplayName('/Users/bytedance/workspace/herdr_mods'), 'herdr_mods');
@@ -81,6 +88,6 @@ test('describeTab shows live session titles for agy and codex agent tabs', () =>
 
 test('compactSpacesHeight tightly fits item count within bounds', () => {
   assert.equal(compactSpacesHeight(0, false), SPACES_MIN_PX);
-  assert.equal(compactSpacesHeight(5, false), 26 + 5 * 26 + 6);
+  assert.equal(compactSpacesHeight(5, false), SPACES_HEADER_PX + 5 * SPACES_ROW_PX + SPACES_PADDING_PX);
   assert.equal(compactSpacesHeight(50, false), SPACES_MAX_PX);
 });

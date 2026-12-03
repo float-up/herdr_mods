@@ -2,21 +2,42 @@
 
 
 def patch_status(source):
-    source = 'import { RemoteMetricsMonitor, renderRemoteMetrics } from "./monitor.js";\n' + source
+    source = (
+        'import { RemoteMetricsMonitor, renderRemoteMetrics } from "./monitor.js";\n'
+        'import { renderShortcutsDialog } from "./shortcuts.js";\n'
+        + source
+    )
+
+    import_anchor = 'import { spaces, agents, theme, run, window, keys } from "herdr";\n'
+    if source.count(import_anchor) != 1:
+        raise ValueError('Installed workspace-status version is incompatible (herdr import missing)')
+    source = source.replace(
+        import_anchor,
+        'import { spaces, agents, theme, run, window, keys, openOverlay, props } from "herdr";\n',
+        1,
+    )
 
     class_anchor = 'export default class WorkspaceStatus extends View {\n'
     if source.count(class_anchor) != 1:
         raise ValueError('Installed workspace-status version is incompatible (class anchor missing)')
     source = source.replace(
         class_anchor,
-        class_anchor + '  init(_props, cx) {\n    this.metrics = new RemoteMetricsMonitor(cx);\n  }\n\n',
+        class_anchor
+        + '  init(_props, cx) {\n'
+        + '    if (props()?.shortcutsHelp) return;\n'
+        + '    this.metrics = new RemoteMetricsMonitor(cx);\n'
+        + '  }\n\n',
         1,
     )
 
-    render_anchor = '  render() {\n'
+    render_anchor = '  render() {\n    const t = theme();\n'
     if source.count(render_anchor) != 1:
         raise ValueError('Installed workspace-status version is incompatible (render anchor missing)')
-    source = source.replace(render_anchor, '  render(cx) {\n', 1)
+    source = source.replace(
+        render_anchor,
+        '  render(cx) {\n    const t = theme();\n    if (props()?.shortcutsHelp) return renderShortcutsDialog(t, props()?.overlay);\n',
+        1,
+    )
 
     space_anchor = '    const space = spaces().find(s => s.active);\n'
     if source.count(space_anchor) != 1:
@@ -27,13 +48,36 @@ def patch_status(source):
         1,
     )
 
-    server_anchor = '      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))\n'
-    if source.count(server_anchor) != 1:
-        raise ValueError('Installed workspace-status version is incompatible (server label anchor missing)')
+    body_anchor = '''      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
+      .when(Boolean(space?.branch), el => el.child(label("branch", space.branch)))
+      .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`)
+        .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} ${needs === 1 ? "needs" : "need"} you`))))
+      .child(div().flex_1())
+      .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)));'''
+    if source.count(body_anchor) != 1:
+        raise ValueError('Installed workspace-status version is incompatible (status bar body missing)')
     source = source.replace(
-        server_anchor,
-        server_anchor
-        + '      .when(Boolean(space?.machine), el => el.child(renderRemoteMetrics(this.metrics, space, t, cx)))\n',
+        body_anchor,
+        '''      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
+      .when(Boolean(space?.machine), el => el.child(renderRemoteMetrics(this.metrics, space, t, cx)))
+      .child(div().flex_1())
+      .child(
+        h_flex()
+          .id("shortcuts-help")
+          .h(20)
+          .px(6)
+          .gap(5)
+          .items_center()
+          .rounded(4)
+          .cursor_pointer()
+          .text_size(11.5)
+          .text_color(t.dim)
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Herdr Mods shortcuts")
+          .on_click(() => openOverlay({ mod: "remote-status", kind: "dialog", width: 540, height: 520, props: { shortcutsHelp: true } }))
+          .child(svg("mods/remote-status/keyboard.svg").size(13).flex_none())
+          .child("Shortcuts"),
+      );''',
         1,
     )
     return source
