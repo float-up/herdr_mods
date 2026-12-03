@@ -205,3 +205,5 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> include
 交付说明应给出具体交互变化、安装/布局状态和实际验证结果；区分自动测试、截图验证与未验证行为。功能改变时同步 README 和本文件，避免后续开发回退到初版设计。
 
 - 通知来源中的 agent session 标题去掉与 space 名相同的 ` | 目录名` 后缀，最多显示 40 个 Unicode 字符（含末尾 `…`）；只格式化通知来源，不改实际会话标题、事件标题或正文内容。
+
+- **便签 Space 归属**：打开时捕获 `focused().space` / active Space 的稳定 ID；索引与崩溃草稿均保存 `space`、`spaceName`。旧便签仅在缺失归属时迁移当前 Space，之后不随改名/切换重新绑定。默认只显示本 Space，「显示其他 Space」显示全部并标明所属 Space；跨 Space 编辑保留原归属，新建仍归打开时的 Space。并行开发使用 `scripts/install.py --only sticky-notes`，仅安装本模块，不覆盖其他模块、键位和布局。

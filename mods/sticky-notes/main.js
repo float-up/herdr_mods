@@ -1,9 +1,9 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps } from "herdr";
+import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps, focused, spaces } from "herdr";
 import {
   COLORS, MAX_NOTES, noteFileName, nameMatches, baseName, parseIndex, serializeIndex,
-  gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp,
+  assignLegacySpace, visibleNotes, gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp,
 } from "./model.js";
 
 const DRAFT_DELAY_MS = 900;
@@ -14,6 +14,9 @@ export default class StickyNotes extends View {
   init(props, cx) {
     this.props = modProps() ?? props ?? {};
     this.notes = [];
+    const allSpaces = spaces();
+    this.space = allSpaces.find(s => s.id === focused()?.space) ?? allSpaces.find(s => s.active) ?? null;
+    this.showOtherSpaces = false;
     this.editing = null;
     this.editor = null;
     this.loading = true;
@@ -61,6 +64,7 @@ export default class StickyNotes extends View {
     await exec('mkdir', ['-p', this.stateDir]).catch(() => null);
     this.indexText = await readTextFile(`${this.stateDir}/index.json`);
     const entries = parseIndex(this.indexText);
+    const migrated = assignLegacySpace(entries, this.space);
     const texts = await Promise.all(entries.map(entry => readTextFile(entry.path).catch(() => null)));
     this.notes = entries.map((entry, i) => texts[i] == null ? null : { ...entry, text: texts[i], saved: texts[i] })
       .filter(Boolean);
@@ -72,13 +76,14 @@ export default class StickyNotes extends View {
     if (draft && typeof draft.text === 'string') {
       let note = this.notes.find(n => n.id === draft.id);
       if (!note && draft.text.trim()) {
-        note = { id: draft.id ?? this.newId(), path: null, created: draft.created ?? Date.now(), updated: Date.now(), color: draft.color ?? 0, text: '', saved: null };
+        note = { id: draft.id ?? this.newId(), path: null, created: draft.created ?? Date.now(), updated: Date.now(), color: draft.color ?? 0, space: typeof draft.space === 'string' ? draft.space : null, spaceName: draft.spaceName ?? '', text: '', saved: null };
+        assignLegacySpace([note], this.space);
         this.notes.push(note);
       }
       if (note && draft.text !== note.text) { note.text = draft.text; await this.save(note); }
     }
     await this.clearDraft();
-    if (missing) await this.writeIndex();
+    if (missing || migrated) await this.writeIndex();
     if (missing) this.message = `${missing} 个便签文件已不在原位置，已从列表移除`;
   }
 
@@ -100,7 +105,7 @@ export default class StickyNotes extends View {
   }
 
   async writeDraft(note, text) {
-    const value = JSON.stringify({ id: note.id, created: note.created, color: note.color, text });
+    const value = JSON.stringify({ id: note.id, created: note.created, color: note.color, space: note.space, spaceName: note.spaceName, text });
     try {
       const current = await readTextFile(`${this.stateDir}/draft.json`);
       await writeTextFile(`${this.stateDir}/draft.json`, value, current);
@@ -175,11 +180,12 @@ export default class StickyNotes extends View {
   // ---------- editing ----------
 
   newNote(cx, text = '') {
+    if (this.loading || !this.space) return;
     if (this.editing) this.closeEditor(cx);
     if (this.notes.length >= MAX_NOTES) { this.message = `最多 ${MAX_NOTES} 个便签，请先删除一些`; cx.notify(); return; }
     const used = this.notes.length ? this.notes.reduce((a, n) => Math.max(a, n.updated), 0) : 0;
     const last = this.notes.find(n => n.updated === used);
-    const note = { id: this.newId(), path: null, created: Date.now(), updated: Date.now(), color: ((last?.color ?? -1) + 1) % COLORS.length, text, saved: null };
+    const note = { id: this.newId(), path: null, created: Date.now(), updated: Date.now(), color: ((last?.color ?? -1) + 1) % COLORS.length, text, saved: null, space: this.space.id, spaceName: this.space.name };
     this.notes.push(note);
     this.openEditor(note, cx);
   }
@@ -348,6 +354,8 @@ export default class StickyNotes extends View {
       .child(div().h(5).w_full().flex_none().bg(confirming ? t.blocked : color))
       .child(v_flex().flex_1().min_h(0).px(14).pt(10).pb(8).gap(6)
         .child(div().w_full().truncate().text_size(14).font_semibold().text_color(t.foreground).child(title))
+        .when(this.showOtherSpaces, el => el.child(div().w_full().truncate().text_size(10).text_color(t.accent)
+          .child(this.spaceNames?.get(note.space) || note.spaceName || '未分配 Space')))
         .child(v_flex().flex_1().min_h(0).overflow_hidden().gap(2).text_size(12).text_color(t.muted)
           .children(body.split('\n').map(line => div().w_full().truncate().child(line || ' ')))))
       .child(h_flex().h(28).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border)
@@ -411,8 +419,9 @@ export default class StickyNotes extends View {
     const zoom = settings().zoom ?? 1;
     const gridWidth = Math.max(260, this.size.width - 48);
     const { columns, cardWidth } = gridColumns(gridWidth, 230, GAP);
-    const sorted = [...this.notes].filter(n => n.path || n === this.editing).sort((a, b) => b.updated - a.updated);
-    const shown = sorted.filter(n => n.path);
+    const shown = visibleNotes(this.notes, this.space?.id ?? null, this.showOtherSpaces);
+    const spaceNames = new Map(spaces().map(s => [s.id, s.name]));
+    this.spaceNames = spaceNames;
     const totalCards = 1 + shown.length;
     if (this.selectedNoteId) {
       const foundIdx = shown.findIndex(n => n.id === this.selectedNoteId);
@@ -485,10 +494,15 @@ export default class StickyNotes extends View {
       .child(v_flex().size_full()
         .child(h_flex().h(52).flex_none().px(24).gap(12).items_center().bg(t.chrome).border_b(1).border_color(t.border)
           .child(div().w(14).h(16).rounded(3).bg(COLORS[0]).border_t(4).border_color('#d4a72c'))
-          .child(div().text_size(15).font_semibold().child('便签本'))
+          .child(div().max_w(240).truncate().text_size(15).font_semibold().child(`便签本 · ${spaceNames.get(this.space?.id) || this.space?.name || '未选择 Space'}`))
           .child(div().px(8).py(2).rounded(10).bg(t.selected).text_color(t.accent).text_size(11).child(`${shown.length} 张`))
           .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(this.message.startsWith('保存失败') || this.message.startsWith('删除失败') || this.message.startsWith('再按一次') ? t.blocked : t.dim)
             .child(this.message || '方向键选择 · Enter 打开 · Backspace 删除 · ⌘N 新建 · Esc 关闭'))
+          .child(this.button('note-spaces', this.showOtherSpaces ? '☑ 显示其他 Space' : '☐ 显示其他 Space', cx => {
+            this.showOtherSpaces = !this.showOtherSpaces;
+            this.selectedIndex = null; this.selectedNoteId = null; this.revealedRow = null;
+            this.handle.focus(); cx.notify();
+          }, { primary: this.showOtherSpaces, enabled: !this.editing && !this.loading }))
           .child(this.button('note-add', '＋ 新便签  ⌘N', cx => this.newNote(cx), { primary: true, enabled: !this.editing }))
           .when(Boolean(this.props.overlay), el => el.child(this.button('note-close', '关闭', () => closeOverlay(this.props.overlay), { enabled: !this.editing }))))
         .child(v_flex().id('note-grid').flex_1().min_h(0).p(24).gap(GAP).overflow_y_scrollbar().mode('always').track_scroll(this.scroll)

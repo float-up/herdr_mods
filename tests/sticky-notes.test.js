@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  noteTitle, noteFileName, nameMatches, parseIndex, serializeIndex, gridColumns, moveGridSelection, previewBody, dateStamp, firstLine,
+  assignLegacySpace, visibleNotes, noteTitle, noteFileName, nameMatches, parseIndex, serializeIndex, gridColumns, moveGridSelection, previewBody, dateStamp, firstLine,
 } from '../mods/sticky-notes/model.js';
 
 const created = new Date(2026, 11, 2, 15, 0).getTime();
@@ -64,4 +64,20 @@ test('moveGridSelection navigates 2D card grid with arrow keys, hjkl, home and e
   assert.equal(moveGridSelection(2, 'h', 6, 4), 1);
   assert.equal(moveGridSelection(0, 'j', 6, 4), 4);
   assert.equal(moveGridSelection(4, 'k', 6, 4), 0);
+});
+
+test('legacy ownership persists once and filtering uses space IDs even after rename', () => {
+  const notes = parseIndex(JSON.stringify([
+    { id: 'legacy', path: '/d/legacy.txt', updated: 1 },
+    { id: 'other', path: '/d/other.txt', space: 'remote/sp1', spaceName: 'Same name', updated: 2 },
+  ]));
+  assert.equal(assignLegacySpace(notes, { id: 'sp1', name: 'Same name' }), true);
+  const restored = parseIndex(serializeIndex(notes));
+  assert.equal(assignLegacySpace(restored, { id: 'sp2', name: 'Another project' }), false);
+  assert.deepEqual(visibleNotes(restored, 'sp1').map(n => n.id), ['legacy']);
+  assert.deepEqual(visibleNotes(restored, 'remote/sp1').map(n => n.id), ['other']);
+  assert.deepEqual(visibleNotes(restored, 'sp2'), []);
+  assert.deepEqual(visibleNotes(restored, 'sp1', true).map(n => n.id), ['other', 'legacy']);
+  assert.equal(restored[0].spaceName, 'Same name');
+  assert.equal(assignLegacySpace([{ space: null }], null), false);
 });

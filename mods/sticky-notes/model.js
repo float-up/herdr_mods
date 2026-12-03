@@ -55,7 +55,7 @@ export function nameMatches(path, text, createdMs) {
   return name.startsWith(`${stem} (`) && /^ \(\d+\)\.txt$/.test(name.slice(stem.length));
 }
 
-/** Validated note index from localStorage JSON: [{ id, path, created, color }]. */
+/** Validated note index from index.json; legacy entries have no space. */
 export function parseIndex(raw) {
   let value;
   try { value = JSON.parse(raw ?? '[]'); } catch { return []; }
@@ -68,6 +68,8 @@ export function parseIndex(raw) {
     notes.push({
       id: typeof item.id === 'string' ? item.id : `n${notes.length}-${Date.now()}`,
       path: item.path,
+      space: typeof item.space === 'string' && item.space ? item.space : null,
+      spaceName: typeof item.spaceName === 'string' ? item.spaceName : '',
       created: Number.isFinite(item.created) ? item.created : Date.now(),
       updated: Number.isFinite(item.updated) ? item.updated : Number.isFinite(item.created) ? item.created : Date.now(),
       color: Number.isInteger(item.color) ? item.color % COLORS.length : 0,
@@ -79,7 +81,7 @@ export function parseIndex(raw) {
 
 export function serializeIndex(notes) {
   return JSON.stringify(notes.filter(note => note.path).slice(0, MAX_NOTES)
-    .map(({ id, path, created, updated, color }) => ({ id, path, created, updated, color })));
+    .map(({ id, path, created, updated, color, space, spaceName }) => ({ id, path, created, updated, color, space, spaceName })));
 }
 
 /** Column count and card width that fill `width` with cards of at least `min` px. */
@@ -125,4 +127,22 @@ export function relativeTime(ms, now = Date.now()) {
   if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
   if (seconds < 86400 * 7) return `${Math.floor(seconds / 86400)} 天前`;
   return dateStamp(ms);
+}
+
+/** Assign only legacy notes, once; never infer ownership from a mutable name/cwd. */
+export function assignLegacySpace(notes, space) {
+  if (!space?.id) return false;
+  let changed = false;
+  for (const note of notes) {
+    if (note.space) continue;
+    note.space = space.id;
+    note.spaceName = space.name || space.id;
+    changed = true;
+  }
+  return changed;
+}
+
+export function visibleNotes(notes, spaceId, showOtherSpaces = false) {
+  return notes.filter(note => note.path && (showOtherSpaces || note.space === spaceId))
+    .sort((a, b) => b.updated - a.updated);
 }
