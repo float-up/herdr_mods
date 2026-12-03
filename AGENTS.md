@@ -34,6 +34,8 @@
 - **便签本（`sticky-notes`）**：`⌘⇧N` / 命令面板打开 88% dialog 悬浮窗，便签卡片平铺；新建/编辑在窗口中央弹出大号 Textarea 并自动聚焦（`⌘N` 新建，`Esc`/`⌘W`/`⌘Enter`/遮罩完成；`mod:sticky-notes` 键位段把 ⌘N/⌘W/Esc 留给便签而非 space/tab/直接关弹窗（编辑态按 Esc 仅关闭当前编辑卡片并保存，列表态再按 Esc 才退出整个便签本））。**关闭编辑卡片或关闭整个便签本（`close()`）时保存**到 `~/Documents/<首行前45个字符>_<创建日期>.txt`（文件名清洗、重名 ` (n)`；首行变化则写新文件后删除未被外部改动的旧文件；`writeTextFile` 期望值冲突时另存不覆盖）。清空或删除移到废纸篓（`mv` 到 `~/.Trash`，失败回退 Finder osascript）。列表索引与崩溃草稿存 `appHome()/data/sticky-notes/{index,draft}.json`，不用 `localStorage`（overlay props 含 overlay id，会按次分仓），不扫描整个 Documents，最多 300 张。
 - **后台系统通知（`system-toast`）**：通过增强布局根节点 `"toast": "system-toast"` 接管所有 Herdr 通知（包括 agent 任务完成/需要介入以及所有 `notify()`）。窗口聚焦且可见（`window()?.active && window()?.visible`）时照常渲染应用内 Toast；未聚焦、最小化或切换到其他桌面 Space 时，在 macOS 上优先通过 `terminal-notifier` 发送系统通知（通过 `-execute` 组合 `osascript` `activate` + `herdr-app` + `herdr-app do <action>` 跨全屏 Space 唤起并跳回对应 agent），缺失或权限拒绝时自动回退至参数化 `osascript`（Linux 回退 `notify-send`），发送完成后关闭应用内 overlay。
 
+- **临时终端（`scratch-terminal` + `scratch-close`）**：`cmd-shift-\` 在当前 space 的机器/cwd 经 `hc run --bg --rm` 创建临时 shell，嵌入 54% × 48% modal dialog，`⌘W` / `✕` 销毁。launcher 使用 `frame: "none"`、`width/height: 2` 的无装饰 popup；Herdr overlay 的尺寸 **≤1 表示窗口比例**，不能用 `width: 1` 表示 1px（会出现贯穿窗口的横线）。拿到地址即交给原生 terminal block 订阅，不用 `terminals()` 高频轮询阻塞展示。关闭 launcher 必须在打开 dialog 之前，以免抢走新终端焦点。
+
 ## 先读哪里
 
 开始修改 Herdr 接口或 UI 前，读取应用配置目录中的：
@@ -168,6 +170,13 @@ python3 scripts/install.py
 先改项目源码，再用安装脚本同步；不要只修安装目录而遗漏可分发源码。文档变更无需重装 App。给其他人分发整个项目并让其运行安装器，不要打包本机机器名、用户配置、备份或搜索结果。
 
 ## 验证与交付
+
+- **Agent 标签页关闭保护（`scratch-close`）**：终端 `cmd-w` 检测当前 tab 的 agent 后打开 `modal: false` 居中确认 dialog；Enter/确认按钮才以捕获的 tab ID 执行 `tab.close { id, confirmed: true }`。Esc、取消按钮、点击外部、再次 Cmd+W 或销毁弹窗都只取消；不保留三秒双击确认计时器或 Toast。确认前检查原 tab 仍存在，禁止落到新的聚焦 tab。临时终端销毁和 Files 焦点内关闭不受影响。
+
+- **Files 内 `⌘W`**：`CodeSearchFiles || (CodeSearchFiles > Input)` 绑定 `close-panel`，目录树点击获得根焦点，编辑器/查找框/Blame 依靠原生焦点路径。收起 `panel` 后回到终端，不关闭 tab；未保存修改走原保存确认栏，放弃时还原编辑器后收起。终端的 `cmd-w` 不变，不根据缓存焦点路由。
+
+- 当前项目每实现一个能力，验证通过后立即单独创建一次 Git commit；不将多个已完成能力积攒到一次提交。提交不代表授权 push。
+- **搜索关键词历史**：全局代码搜索与 Files 当前文件查找各保留最近 50 条去重关键词（每条 ≤4096 个 UTF-16 单元），仅存会话内存，关闭面板仍保留、重启 App 清空。只在关键词输入框的 `SearchKeywordHistory > Input` 原生焦点路径绑定 ↑/↓，向下越过最新记录恢复原输入；全局搜索 Alt+↑/↓ 选结果，文件查找 Enter/Shift+Enter 切换命中，终端及编辑器方向键不变。公共 `mods/code-search/history.js` 由安装器复制到 Files/file-search bundle，禁止运行时跨模块导入。
 
 按改动范围执行，纯文档修改不需要运行搜索或安装：
 

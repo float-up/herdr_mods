@@ -3,12 +3,28 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { groupResults } from '../mods/code-search/model.js';
+import { SearchHistory } from '../mods/code-search/history.js';
 
 // Exercise actual controller methods without loading the native GPUI runtime.
 const source = readFileSync(new URL('../mods/code-search/main.js', import.meta.url), 'utf8')
   .replace(/^import .*;\n/gm, '')
   .replace('export default class CodeSearch', 'class CodeSearch');
 const Search = vm.runInNewContext(source + '\nCodeSearch;', { View: class {}, groupResults });
+
+test('global history replaces input and cancels stale search results', () => {
+  const view = new Search();
+  let value = 'draft', scheduled = 0;
+  Object.assign(view, { history: new SearchHistory(['previous']),
+    query: { value: () => value, set_value: next => { value = next; }, set_selected_range() {} },
+    schedule: () => scheduled++,
+  });
+  const cx = { stop_propagation() {} };
+  view.recallHistory(-1, cx);
+  assert.equal(value, 'previous');
+  view.recallHistory(1, cx);
+  assert.equal(value, 'draft');
+  assert.equal(scheduled, 2);
+});
 
 for (const query of ['', '   ', '\t\n']) {
   test(`blank input ${JSON.stringify(query)} clears results and cancels pending search`, () => {

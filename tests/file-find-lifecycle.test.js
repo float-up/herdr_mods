@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
 import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
 import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-info.js';
@@ -10,8 +11,34 @@ import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-in
 const source = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
   .replace(/^import[\s\S]*?;\n/gm, '')
   .replace('export default class SearchFiles', 'class SearchFiles');
+const actions = [];
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
   Files: class {}, ...find, buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
+  run: (command, args) => actions.push({ command, args }),
+  focused: () => ({ tab: 't1', pane: null }),
+  panes: () => [{ tab: 't1', pane: 'p1' }],
+});
+
+test('Files close command hides panel without closing tabs, including directory tree', () => {
+  for (const file of [null, 'test.txt']) {
+    actions.length = 0;
+    const view = new SearchFiles();
+    Object.assign(view, { file, dirty: false, restorePanelAfterBlame() {} });
+    assert.equal(view.handleCommand('close-panel', {}), true);
+    assert.deepEqual(actions.map(x => x.command), ['layout.hide', 'pane.focus']);
+    assert.equal(actions[0].args.id, 'panel');
+    assert.equal(actions[1].args.pane, 'p1');
+  }
+});
+
+test('Files close command preserves dirty buffer until the user decides', () => {
+  actions.length = 0;
+  const view = new SearchFiles();
+  Object.assign(view, { file: 'test.txt', dirty: true });
+  view.handleCommand('close-panel', { notify() {} });
+  assert.equal(view.pendingAction.type, 'close-panel');
+  assert.equal(view.dirty, true);
+  assert.equal(actions.length, 0);
 });
 
 function fixture(text = 'alpha beta alpha') {
@@ -45,6 +72,20 @@ function fixture(text = 'alpha beta alpha') {
   return { view, cx, timers, query: value => { query = value; },
     reads: () => reads, range: () => range, inputFocus: () => inputFocus };
 }
+
+test('file find history recomputes highlights and restores draft without moving focus', () => {
+  const f = fixture();
+  f.view.findHistory = new SearchHistory(['beta']);
+  f.cx.stop_propagation = () => {};
+  f.view.recallFindHistory(-1, f.cx);
+  assert.equal(f.view.findQuery, 'beta');
+  assert.equal(f.view.findMatches.length, 1);
+  assert.equal(f.range().start, 6);
+  f.view.recallFindHistory(1, f.cx);
+  assert.equal(f.view.findQuery, 'alpha');
+  assert.equal(f.view.findMatches.length, 2);
+  assert.equal(f.inputFocus(), 0);
+});
 
 test('opening find reads the editor once and repairs offsets after a pending edit', () => {
   const f = fixture('line one\nalpha');

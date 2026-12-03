@@ -4,7 +4,7 @@
 // GitLab MR / GitHub PR links.
 import Files from './upstream.js';
 import { Editor, EditorState, Input, InputState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
-import { appHome, layout, run, shared, setShared, spaces, readTextFile, writeTextFile, exec, theme, settings, window, checking, nextCommand } from 'herdr';
+import { appHome, layout, run, shared, setShared, spaces, panes, focused, readTextFile, writeTextFile, exec, theme, settings, window, checking, nextCommand } from 'herdr';
 import { div, svg } from 'gpui-kit';
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
@@ -23,17 +23,20 @@ import {
   buildBlameRows,
 } from './git-info.js';
 
+import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
+
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
 // EditorState and InputState add a deeper `Input` key context. Bind at that
 // depth too: otherwise native input::Search / input::Escape wins before our
 // outer action or on_key_down handler can receive Cmd+F / Esc.
-const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input)';
+const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input) || (CodeSearchFiles > SearchKeywordHistory > Input)';
 const FILES_SHORTCUTS = [
   ['cmd-f', 'find'], ['ctrl-f', 'find'],
   ['cmd-g', 'find-next'], ['f3', 'find-next'], ['shift-f3', 'find-prev'],
   ['escape', 'escape'], ['cmd-s', 'save'], ['ctrl-s', 'save'],
+  ['cmd-w', 'close-panel'],
   ['alt-c', 'toggle-case'], ['alt-w', 'toggle-word'], ['alt-r', 'toggle-regex'],
 ];
 const FILES_COMMANDS = [...new Set(FILES_SHORTCUTS.map(([, command]) => command))];
@@ -152,6 +155,11 @@ export default class SearchFiles extends Files {
     if (!checking()) {
       super.init(props, cx);
       this.findInput = InputState.new({ placeholder: '在当前文件中查找…' });
+      this.findHistory = sessionHistory('file');
+      this.findInput.on('blur', () => this.findHistory.remember(this.findInput.value()));
+      cx.bind_keys(HISTORY_KEYS.map(([keystroke, command]) => ({
+        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+      })));
       this.findInput.on('change', (_ev, cx) => this.handleFindInputChange(cx));
       this.findInput.on('submit', (ev, cx) => this.stepFind(ev?.shift ? -1 : 1, cx));
       cx.timer.every(160, cx => this.syncCursorLine(cx));
@@ -172,6 +180,10 @@ export default class SearchFiles extends Files {
       else if (this.blameMode) this.blameHandle.focus();
       else if (this.code) this.code.focus();
       else this.rootHandle.focus();
+      return true;
+    }
+    if (command === 'close-panel') {
+      this.requestAction({ type: 'close-panel' }, cx);
       return true;
     }
     if (!this.file) return false;
@@ -209,6 +221,8 @@ export default class SearchFiles extends Files {
   }
 
   close() {
+    this.findHistory?.remember(this.findQuery);
+    this.findHistoryTimer?.cancel();
     this.clearBlameTimers();
     this.changeDebounceTimer?.cancel();
     this.changeDebounceTimer = null;
@@ -874,7 +888,15 @@ export default class SearchFiles extends Files {
   runPendingAction(action, cx) {
     if (!action) return;
     this.pendingAction = null;
-    if (action.type === 'back') {
+    if (action.type === 'close-panel') {
+      if (this.findOpen) this.closeFind(cx);
+      this.restorePanelAfterBlame();
+      run('layout.hide', { id: 'panel' });
+      const focus = focused();
+      const target = panes().find(p => p.tab === focus?.tab && p.pane === focus?.pane)
+        ?? panes().find(p => p.tab === focus?.tab);
+      if (target) run('pane.focus', { pane: target.pane });
+    } else if (action.type === 'back') {
       setShared('code-search.files-context', null);
       this.show(null);
       cx.notify();
@@ -892,6 +914,7 @@ export default class SearchFiles extends Files {
 
   openFind(cx) {
     if (!this.file || !this.findInput) return;
+    if (!this.findOpen) this.findHistory?.reset();
     const text = this.currentSearchText();
     if (!this.blameMode && this.code) {
       try {
@@ -915,6 +938,8 @@ export default class SearchFiles extends Files {
   }
 
   closeFind(cx) {
+    this.findHistory?.remember(this.findQuery);
+    this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
     if (!this.findOpen) return;
     this.findOpen = false;
@@ -947,6 +972,11 @@ export default class SearchFiles extends Files {
     let nextQuery = '';
     try { nextQuery = this.findInput.value(); } catch { return; }
     if (nextQuery === this.findQuery) return;
+    this.findHistory?.edit(nextQuery);
+    this.findHistoryTimer?.cancel();
+    if (this.findHistory && nextQuery.trim()) {
+      this.findHistoryTimer = cx.timer.after(800, () => this.findHistory.remember(nextQuery));
+    }
     this.findQuery = nextQuery;
     this.cancelFindSearch();
 
@@ -1015,6 +1045,7 @@ export default class SearchFiles extends Files {
   }
 
   stepFind(delta, cx) {
+    this.findHistory?.remember(this.findQuery);
     if (!this.findOpen) {
       this.openFind(cx);
       return;
@@ -1050,6 +1081,16 @@ export default class SearchFiles extends Files {
     }
   }
 
+  recallFindHistory(direction, cx) {
+    const value = this.findInput.value(), next = this.findHistory.step(value, direction);
+    if (next !== value) {
+      this.findInput.set_value(next);
+      this.findInput.set_selected_range({ start: next.length, end: next.length });
+      this.handleFindInputChange(cx);
+    }
+    cx.stop_propagation();
+  }
+
   findBar(t, p) {
     if (!this.findOpen || !this.findInput) return null;
     const countText = this.findDebounceTimer ? '…' : formatMatchCount(this.findMatches, this.findIndex, {
@@ -1072,6 +1113,9 @@ export default class SearchFiles extends Files {
     return h_flex().id('files-find-bar').h(38).flex_none().px(10).gap(6).items_center()
       .bg(t.surface).border_b(1).border_color(t.border).text_size(12)
       .child(div().flex_1().min_w(100).h(26).rounded(6).overflow_hidden()
+        .key_context('SearchKeywordHistory').tooltip('↑ ↓ 搜索历史 · Enter / Shift+Enter 切换匹配')
+        .on_action('search-history.previous', (_ev, cx) => this.recallFindHistory(-1, cx))
+        .on_action('search-history.next', (_ev, cx) => this.recallFindHistory(1, cx))
         .bg(t.background).border_1()
         .border_color(this.findError ? alpha(p.redFill, 'aa') : noHit ? alpha(p.amberFill, '88') : t.border)
         .child(Input.new(this.findInput).w_full().h_full().text_size(12)))
@@ -1197,7 +1241,7 @@ export default class SearchFiles extends Files {
           .bg(t.raised).border_1().border_color(t.border).text_color(p.red).cursor_pointer()
           .hover(s => s.bg(t.hover))
           .on_click((_e, cx) => {
-            if (action.type === 'blame') this.revertFile(cx);
+            if (action.type === 'blame' || action.type === 'close-panel') this.revertFile(cx);
             this.dirty = false;
             this.runPendingAction(action, cx);
           }).child('放弃修改'))
@@ -1254,7 +1298,13 @@ export default class SearchFiles extends Files {
       });
     }
 
-    if (!this.file) return upstreamView;
+    if (!this.file) return div().size_full().key_context('CodeSearchFiles')
+      .track_focus(this.rootHandle)
+      .on_mouse_down('left', () => this.rootHandle.focus())
+      .on_action('code-search-files.close-panel', (_ev, cx) => {
+        this.handleCommand('close-panel', cx);
+        cx.stop_propagation();
+      }).child(upstreamView);
 
     const t = theme();
     const p = palette(t);

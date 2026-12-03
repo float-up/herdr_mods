@@ -1,7 +1,7 @@
 // Floating temporary terminal (`cmd-shift-\` to open, `cmd-w` to destroy and close).
 // Dual-mode view:
-//   1. Launcher (`mode !== 'titlebar'`): 1x1 instant overlay that spawns a shell via `hc run`
-//      on the current space's machine/cwd, opens a draggable floating `kind: "window"` overlay
+//   1. Launcher (`mode !== 'titlebar'`): frameless placeholder that spawns a shell via `hc run`
+//      on the current space's machine/cwd, opens a modal `kind: "dialog"` overlay
 //      embedding `{ terminal: address }`, focuses it, and closes itself.
 //   2. Titlebar (`mode === 'titlebar'`): compact draggable header inside the floating window;
 //      shows machine/cwd, handles `cmd-w` and `✕`, and kills the terminal on `close()`.
@@ -12,7 +12,6 @@ import {
   openOverlay, closeOverlay, nextCommand, notify, checking, props as modProps,
 } from 'herdr';
 import {
-  SCRATCH_WINDOW_KEY,
   resolveScratchOrigin,
   buildHcRunArgs,
   parseRunAddress,
@@ -62,7 +61,7 @@ export default class ScratchTerminal extends View {
           }
         };
         try {
-          await this.launchOrFocus(origin, closeSelf, cx);
+          await this.launchOrFocus(origin, closeSelf);
         } catch (err) {
           notify({
             title: '无法打开临时悬浮终端',
@@ -91,16 +90,7 @@ export default class ScratchTerminal extends View {
     });
   }
 
-  async waitForTerminal(address, cx, timeoutMs = 1500) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (terminals().some(t => t?.address === address && t.state === 'live')) return true;
-      await cx.sleep(8);
-    }
-    return false;
-  }
-
-  async launchOrFocus(origin, closeSelf, cx) {
+  async launchOrFocus(origin, closeSelf) {
     // Fast path: skip full `terminals()` FFI copy when no scratch terminal is tracked.
     if (REGISTRY.size > 0) {
       const existing = findLiveScratchTerminal(terminals(), REGISTRY);
@@ -127,11 +117,9 @@ export default class ScratchTerminal extends View {
       throw new Error(`未获取到终端地址：${res.stdout.trim()}`);
     }
 
-    // Wait until herdr-app has synced the new terminal from herdr-core so the
-    // `{ terminal: address }` block attaches immediately and receives dialog focus.
-    await this.waitForTerminal(address, cx);
-
-    // Close the 1x1 launcher popup BEFORE opening the modal dialog so popup teardown
+    // The native terminal block subscribes to its address; don't wait for the
+    // terminals() snapshot to catch up or copy the entire list in a polling loop.
+    // Close the launcher popup BEFORE opening the modal dialog so popup teardown
     // does not steal keyboard focus away from the new floating terminal.
     closeSelf();
 

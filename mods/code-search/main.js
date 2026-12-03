@@ -2,6 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list, Scrollbar, VirtualListScrollHandle } from "gpui-base";
 import { exec, appHome, readTextFile, spaces, panes, focused, theme, settings, checking, closeOverlay, run, nextCommand, props as modProps, setShared, layout } from "herdr";
 import { filters, token, location, label, groupResults, literalParts } from "./model.js";
+import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
 
 const SEARCH_DEBOUNCE_MS = 800;
 
@@ -21,6 +22,15 @@ export default class CodeSearch extends View {
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
     this.query = InputState.new({ value: props.query ?? "", placeholder: this.fileMode ? "输入文件名、路径或缩写，例如 src config" : "搜索代码（Enter 立即搜索）" });
+    if (!this.fileMode) {
+      this.history = sessionHistory('global');
+      cx.bind_keys(HISTORY_KEYS.map(([keystroke, command]) => ({
+        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+      })).concat([['alt-up', 'previous-result'], ['alt-down', 'next-result']].map(([keystroke, command]) => ({
+        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+      }))));
+      this.query.on('change', () => this.history.edit(this.query.value()));
+    }
     this.root = InputState.new({ value: this.target.root, placeholder: "搜索目录（远端绝对路径）" });
     this.include = InputState.new({ placeholder: "包含文件，例如 *.{cc,h}; src/**" });
     this.exclude = InputState.new({ placeholder: "排除文件，例如 build/**; vendor/**" });
@@ -98,6 +108,7 @@ export default class CodeSearch extends View {
     const options = { ...this.flags, root, query: this.query.value(), mode: this.fileMode ? 'files' : 'content',
       include: filters(this.include.value()), exclude: filters(this.exclude.value()) };
     this.resultQuery = options.query; this.resultFlags = { ...this.flags };
+    this.history?.remember(options.query);
     this.job = job; this.resultRoot = root; this.busy = true; this.message = "正在搜索…";
     // Keep the long-lived exec separate: the app transport buffers its stdout.
     // This process writes no search output; short RPCs fetch bounded batches.
@@ -180,6 +191,7 @@ export default class CodeSearch extends View {
   }
 
   async close(cx) {
+    this.history?.remember(this.query.value());
     this.timer?.cancel();
     const job = this.job; this.job = null;
     for (const input of [this.query, this.root, this.include, this.exclude]) input.release();
@@ -205,8 +217,29 @@ export default class CodeSearch extends View {
     const t = theme();
     return h_flex().h(strong ? 40 : 32).min_w(0).w_full().px(12).gap(10).items_center().rounded(7).border_1()
       .border_color(strong ? t.accent : t.border).bg(t.background)
+      .when(input === this.query && Boolean(this.history), el => el
+        .key_context('SearchKeywordHistory').tooltip('↑ ↓ 搜索历史 · Alt+↑/↓ 选择结果')
+        .on_action('search-history.previous', (_ev, cx) => this.recallHistory(-1, cx))
+        .on_action('search-history.next', (_ev, cx) => this.recallHistory(1, cx))
+        .on_action('search-history.previous-result', (_ev, cx) => this.selectResult(-1, cx))
+        .on_action('search-history.next-result', (_ev, cx) => this.selectResult(1, cx)))
       .when(strong, el => el.child(svg('mods/workspace-chrome/search.svg').size(16).text_color(t.accent)))
       .child(Input.new(input).flex_1().h_full().text_size(strong ? 14 : 12).text_color(t.foreground));
+  }
+
+  recallHistory(direction, cx) {
+    const value = this.query.value(), next = this.history.step(value, direction);
+    if (next !== value) {
+      this.query.set_value(next);
+      this.query.set_selected_range({ start: next.length, end: next.length });
+      this.schedule(cx);
+    }
+    cx.stop_propagation();
+  }
+
+  selectResult(direction, cx) {
+    this.select(Math.max(0, Math.min(this.rows.length - 1, this.selected + direction)), cx);
+    cx.stop_propagation();
   }
 
   resultRow(item, t, font) {
@@ -297,7 +330,7 @@ export default class CodeSearch extends View {
           .child(div().text_size(15).text_color(t.muted).child(this.busy ? '正在搜索远端代码…' : this.query.value() ? '没有匹配结果' : '搜索整个工作目录'))
           .child(div().text_color(t.dim).child('按文件分组 · 点击匹配行，在 Files 中打开')))))
       .child(h_flex().h(34).flex_none().px(18).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
-        .child(div().flex_1().child('↑ ↓ 选择  ·  Enter 打开 Files  ·  点击文件标题折叠'))
+        .child(div().flex_1().child('搜索框 ↑ ↓ 历史  ·  Alt+↑ ↓ 选择结果  ·  Enter 搜索 / 打开 Files'))
         .child(div().child('最多 2,000 行  /  2 MiB 文件')));
   }
 }

@@ -11,9 +11,7 @@ import {
   shortenCwd,
 } from '../mods/scratch-terminal/model.js';
 import {
-  AGENT_CLOSE_CONFIRM_MS,
   isAgentTab,
-  decideAgentTabClose,
 } from '../mods/scratch-close/model.js';
 
 test('resolveScratchOrigin detects local and remote machine and cwd from focused pane or space', () => {
@@ -82,31 +80,4 @@ test('isAgentTab detects tabs running agents via agents() or panes()', () => {
   assert.equal(isAgentTab('tb-claude', agents, panes), true);
   assert.equal(isAgentTab('tb-shell', agents, panes), false);
   assert.equal(isAgentTab(null, agents, panes), false);
-});
-
-test('decideAgentTabClose requires second Cmd+W within window for agent tabs only', () => {
-  const empty = { tabId: null, expiresAt: 0 };
-
-  // Non-agent tab closes immediately on first Cmd+W
-  assert.equal(decideAgentTabClose('tb-shell', false, empty, 1000).action, 'close');
-
-  // Agent tab requires confirmation on first Cmd+W
-  const first = decideAgentTabClose('tb-agent', true, empty, 1000, AGENT_CLOSE_CONFIRM_MS);
-  assert.equal(first.action, 'confirm');
-  assert.equal(first.nextGuard.tabId, 'tb-agent');
-  assert.equal(first.nextGuard.expiresAt, 4000);
-
-  // Second Cmd+W within 3s on same tab closes and resets guard
-  const second = decideAgentTabClose('tb-agent', true, first.nextGuard, 2500, AGENT_CLOSE_CONFIRM_MS);
-  assert.equal(second.action, 'close');
-  assert.equal(second.nextGuard.tabId, null);
-
-  // Second Cmd+W after 3s timeout asks again
-  const expired = decideAgentTabClose('tb-agent', true, first.nextGuard, 4500, AGENT_CLOSE_CONFIRM_MS);
-  assert.equal(expired.action, 'confirm');
-
-  // Switching to another agent tab resets confirmation for the new tab
-  const other = decideAgentTabClose('tb-agent-2', true, first.nextGuard, 2000, AGENT_CLOSE_CONFIRM_MS);
-  assert.equal(other.action, 'confirm');
-  assert.equal(other.nextGuard.tabId, 'tb-agent-2');
 });
