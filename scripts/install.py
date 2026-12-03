@@ -184,14 +184,21 @@ if (legacy_find / '.herdr-code-search-owned').is_file():
 
 toast_source = source.parent / 'system-toast'
 toast_destination = home / 'mods/system-toast'
-subprocess.run(['herdr-app', 'check', str(toast_source)], check=True)
 if toast_destination.exists():
     if not (toast_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('system-toast name already taken; refusing to overwrite')
     shutil.copytree(toast_destination, backup / 'system-toast')
-toast_destination.mkdir(parents=True, exist_ok=True)
-for name in ('main.js', 'model.js', 'mod.json'):
-    shutil.copy2(toast_source / name, toast_destination / name)
+with tempfile.TemporaryDirectory(prefix='herdr-system-toast-') as temporary_toast:
+    toast_bundle = Path(temporary_toast)
+    for name in ('main.js', 'model.js', 'mod.json'):
+        shutil.copy2(toast_source / name, toast_bundle / name)
+    shutil.copy2(source.parent / 'session-agents' / 'names.js', toast_bundle / 'names.js')
+    shutil.copy2(source.parent / 'smart-picker' / 'tab-label.js', toast_bundle / 'tab-label.js')
+    subprocess.run(['herdr-app', 'check', str(toast_bundle)], check=True)
+    toast_destination.mkdir(parents=True, exist_ok=True)
+    for file in toast_bundle.iterdir():
+        if file.is_file():
+            shutil.copy2(file, toast_destination / file.name)
 (toast_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(toast_destination)], check=True)
 
