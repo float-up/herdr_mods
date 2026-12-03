@@ -1,15 +1,45 @@
 // Routes Herdr notifications to macOS system notifications when Herdr is
-// unfocused or on another Space, and keeps native in-app toasts when focused.
+// unfocused or on another Space, persists completed-agent alerts in the
+// bottom-right done-inbox deck, and stacks transient toasts ABOVE the deck
+// whenever the deck is visible so notifications never overlap.
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, closeOverlay, exec, home, panes, props, run, spaces, terminals, theme, window } from "herdr";
+import {
+  agents,
+  checking,
+  closeOverlay,
+  exec,
+  home,
+  layout,
+  panes,
+  props,
+  run,
+  setShared,
+  shared,
+  spaces,
+  terminals,
+  theme,
+  window,
+} from "herdr";
 import {
   dispatchSystemNotification,
   enrichNotificationProps,
   parseLoginToast,
   shouldUseSystemNotification,
 } from "./model.js";
+import {
+  DONE_INBOX_ITEMS_KEY,
+  DONE_INBOX_SEEN_KEY,
+  DONE_INBOX_TRANSIENT_KEY,
+  buildInboxItemFromNotification,
+  buildTransientToast,
+  hasFloatingMod,
+  isAgentFinishedNotification,
+  normalizeStoredItems,
+  pushTransientToast,
+  upsertInboxItem,
+} from "./done-inbox-model.js";
 import { sessionLabel } from "./names.js";
 import { folderDisplayName } from "./tab-label.js";
 
@@ -20,6 +50,9 @@ export default class SystemToast extends View {
     this.copied = false;
     this.forwarding = false;
     this.dispatched = false;
+    this.routedToInbox = false;
+    this.suppressedByInbox = false;
+    this.maybeRouteToInbox(cx);
     this.maybeForwardToSystem(cx);
   }
 
@@ -38,6 +71,78 @@ export default class SystemToast extends View {
     } catch {
       return raw;
     }
+  }
+
+  dismissSelf(raw, cx) {
+    this.suppressedByInbox = true;
+    if (raw?.overlay && cx?.spawn) {
+      cx.spawn(async () => {
+        closeOverlay(raw.overlay);
+      });
+    }
+  }
+
+  maybeRouteToInbox(cx) {
+    if (this.routedToInbox || checking()) return false;
+    const raw = props() ?? {};
+    const resolved = this.resolvedProps();
+    const win = window();
+    const inboxMounted = hasFloatingMod(layout(), "done-inbox");
+    const finished = isAgentFinishedNotification(raw, resolved);
+
+    if (finished) {
+      this.routedToInbox = true;
+      try {
+        const item = buildInboxItemFromNotification(
+          raw,
+          resolved,
+          {
+            agents: agents(),
+            terminals: terminals(),
+            panes: panes(),
+            spaces: spaces(),
+            sessionLabel,
+          },
+          Date.now(),
+        );
+        const res = upsertInboxItem(
+          shared(DONE_INBOX_ITEMS_KEY),
+          shared(DONE_INBOX_SEEN_KEY),
+          item,
+        );
+        if (res.changed) {
+          setShared(DONE_INBOX_SEEN_KEY, res.seen);
+          setShared(DONE_INBOX_ITEMS_KEY, res.items);
+        }
+        if (!shouldUseSystemNotification(win) && inboxMounted) {
+          this.dismissSelf(raw, cx);
+        }
+      } catch {
+        return false;
+      }
+      return true;
+    }
+
+    // Non-completion transient toast while the bottom-right done-inbox deck is visible:
+    // dock it cleanly ABOVE the deck so it never overlaps the persistent cards.
+    if (!shouldUseSystemNotification(win) && inboxMounted) {
+      const deckItems = normalizeStoredItems(shared(DONE_INBOX_ITEMS_KEY));
+      if (deckItems.length > 0) {
+        this.routedToInbox = true;
+        try {
+          const now = Date.now();
+          const toast = buildTransientToast(raw, resolved, now);
+          const next = pushTransientToast(shared(DONE_INBOX_TRANSIENT_KEY), toast, now);
+          setShared(DONE_INBOX_TRANSIENT_KEY, next);
+          this.dismissSelf(raw, cx);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+
+    return false;
   }
 
   maybeForwardToSystem(cx) {
@@ -60,7 +165,8 @@ export default class SystemToast extends View {
   }
 
   render(cx) {
-    if (this.forwarding || this.maybeForwardToSystem(cx)) {
+    this.maybeRouteToInbox(cx);
+    if (this.suppressedByInbox || this.forwarding || this.maybeForwardToSystem(cx)) {
       return div();
     }
 

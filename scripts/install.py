@@ -216,6 +216,7 @@ with tempfile.TemporaryDirectory(prefix='herdr-system-toast-') as temporary_toas
     toast_bundle = Path(temporary_toast)
     for name in ('main.js', 'model.js', 'mod.json'):
         shutil.copy2(toast_source / name, toast_bundle / name)
+    shutil.copy2(source.parent / 'done-inbox' / 'model.js', toast_bundle / 'done-inbox-model.js')
     shutil.copy2(source.parent / 'session-agents' / 'names.js', toast_bundle / 'names.js')
     shutil.copy2(source.parent / 'smart-picker' / 'tab-label.js', toast_bundle / 'tab-label.js')
     subprocess.run(['herdr-app', 'check', str(toast_bundle)], check=True)
@@ -225,6 +226,25 @@ with tempfile.TemporaryDirectory(prefix='herdr-system-toast-') as temporary_toas
             shutil.copy2(file, toast_destination / file.name)
 (toast_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(toast_destination)], check=True)
+
+inbox_source = source.parent / 'done-inbox'
+inbox_destination = home / 'mods/done-inbox'
+if inbox_destination.exists():
+    if not (inbox_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('done-inbox name already taken; refusing to overwrite')
+    shutil.copytree(inbox_destination, backup / 'done-inbox')
+with tempfile.TemporaryDirectory(prefix='herdr-done-inbox-') as temporary_inbox:
+    inbox_bundle = Path(temporary_inbox)
+    for name in ('main.js', 'model.js', 'mod.json'):
+        shutil.copy2(inbox_source / name, inbox_bundle / name)
+    shutil.copy2(source.parent / 'session-agents' / 'names.js', inbox_bundle / 'names.js')
+    subprocess.run(['herdr-app', 'check', str(inbox_bundle)], check=True)
+    inbox_destination.mkdir(parents=True, exist_ok=True)
+    for file in inbox_bundle.iterdir():
+        if file.is_file():
+            shutil.copy2(file, inbox_destination / file.name)
+(inbox_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(inbox_destination)], check=True)
 
 # Official mods/layouts are replaced by Herdr updates. Clone before extending.
 agents_mod = home / 'mods/session-agents'
@@ -443,6 +463,21 @@ if panel_node and isinstance(panel_node.get('max'), (int, float)) and panel_node
 if tree.get('toast') in (None, '', 'toast'):
     tree['toast'] = 'system-toast'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+work_body = find(tree, 'work-body')
+if work_body is not None:
+    floating = work_body.get('floating')
+    if not isinstance(floating, list):
+        floating = []
+    if not any(isinstance(item, dict) and item.get('id') == 'done-inbox' for item in floating):
+        floating.append({
+            'id': 'done-inbox',
+            'content': {'mod': 'done-inbox'},
+            'edge': 'right',
+            'align': 'end',
+        })
+        work_body['floating'] = floating
+        subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 subprocess.run(["herdr-app", "check", str(destination)], check=True)
 sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
