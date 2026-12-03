@@ -24,6 +24,16 @@ function cleanText(value) {
   return value.replace(/\r\n?/g, "\n").trim();
 }
 
+export function notificationSessionName(title, spaceName) {
+  let name = cleanText(title);
+  const suffix = name.lastIndexOf(' | ');
+  if (spaceName && suffix > 0 && name.slice(suffix + 3).trim() === spaceName) {
+    name = name.slice(0, suffix).trim();
+  }
+  const chars = Array.from(name);
+  return chars.length > 40 ? chars.slice(0, 39).join('') + '…' : name;
+}
+
 function findTabAndSpace(spacesList, tabId) {
   if (!tabId || !Array.isArray(spacesList)) return { space: null, tab: null };
   for (const space of spacesList) {
@@ -107,6 +117,7 @@ export function enrichNotificationProps(rawProps, context = {}) {
   if (!friendlyName) return p;
 
   const spaceName = cleanText(space?.name ?? agent?.space_name ?? "");
+  if (agent) friendlyName = notificationSessionName(friendlyName, spaceName);
   const friendly = spaceName && spaceName !== friendlyName ? `${spaceName} · ${friendlyName}` : friendlyName;
   const sources = new Set([cleanText(terminal?.labels?.where)]);
   const tabName = cleanText(tab?.name ?? agent?.tab_name);

@@ -9,6 +9,7 @@ import {
   dispatchSystemNotification,
   enrichNotificationProps,
   formatNotification,
+  notificationSessionName,
   parseLoginToast,
   shellQuote,
   shouldUseSystemNotification,
@@ -259,4 +260,14 @@ test('enrichNotificationProps aligns agent and shell toast titles with smart-pic
   // unrelated notification stays untouched
   const plain = enrichNotificationProps({ title: 'Copied', body: 'Saved to clipboard' }, ctx);
   assert.equal(plain.title, 'Copied');
+});
+
+
+test('notification session names deduplicate only the matching source suffix and cap Unicode characters', () => {
+  assert.equal(notificationSessionName('排查 agy | herdr_mods', 'herdr_mods'), '排查 agy');
+  assert.equal(notificationSessionName('排查 agy | other', 'herdr_mods'), '排查 agy | other');
+  assert.equal(notificationSessionName('设计 A | B', ''), '设计 A | B');
+  assert.equal(notificationSessionName('文'.repeat(40), 'repo'), '文'.repeat(40));
+  assert.equal(notificationSessionName('文'.repeat(41), 'repo'), '文'.repeat(39) + '…');
+  assert.equal(notificationSessionName('🚀'.repeat(41) + ' | repo', 'repo'), '🚀'.repeat(39) + '…');
 });

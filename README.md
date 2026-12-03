@@ -206,3 +206,5 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> config files
 ### 通知内容与来源
 
 系统通知和应用内卡片保留原始事件标题（如 `An agent finished` / `An agent needs you`）及具体正文，只将对应的 `space / tab` 来源替换为 `space · 文件夹名`（shell）或 `space · session 标题`（agent）。数字及手动 tab 名不作为 shell 来源。无法唯一确定来源时保留原通知；不会用 session 标题覆盖“工作完成”等事件内容。
+
+- 通知来源中的 agent session 标题去掉与 space 名相同的 ` | 目录名` 后缀，最多显示 40 个 Unicode 字符（含末尾 `…`）；只格式化通知来源，不改实际会话标题、事件标题或正文内容。
