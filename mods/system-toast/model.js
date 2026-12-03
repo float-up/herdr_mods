@@ -24,6 +24,98 @@ function cleanText(value) {
   return value.replace(/\r\n?/g, "\n").trim();
 }
 
+function findTabAndSpace(spacesList, tabId) {
+  if (!tabId || !Array.isArray(spacesList)) return { space: null, tab: null };
+  for (const space of spacesList) {
+    const tab = (space?.tabs ?? []).find((t) => t.id === tabId);
+    if (tab) return { space, tab };
+  }
+  return { space: null, tab: null };
+}
+
+/**
+ * Resolve friendly notification title matching smart-picker (Cmd+Opt+P):
+ * - Agent terminals (agy, codex, etc.): `<space> · <agent session title>` (or `<agent session title>`)
+ * - Shell terminals with auto tab numbers: `<space> · <folder name>` (or `<folder name>`)
+ * Falls back untouched for non-terminal or login notifications.
+ */
+export function enrichNotificationProps(rawProps, context = {}) {
+  const p = rawProps && typeof rawProps === "object" ? rawProps : {};
+  if (parseLoginToast(p.body)) return p;
+
+  const agentsList = Array.isArray(context.agents) ? context.agents : [];
+  const terminalsList = Array.isArray(context.terminals) ? context.terminals : [];
+  const panesList = Array.isArray(context.panes) ? context.panes : [];
+  const spacesList = Array.isArray(context.spaces) ? context.spaces : [];
+  const resolveSessionLabel = typeof context.sessionLabel === "function" ? context.sessionLabel : null;
+  const resolveTab = typeof context.describeTab === "function" ? context.describeTab : null;
+
+  const rawByAddr = new Map(terminalsList.map((t) => [t.address, t]));
+  const action = p.action && typeof p.action === "object" ? p.action : null;
+  const args = action?.args && typeof action.args === "object" ? action.args : {};
+  const rawTitle = cleanText(p.title);
+
+  let agent = null;
+  let terminal = null;
+  let pane = null;
+  let space = null;
+  let tab = null;
+
+  if (typeof args.terminal === "string" && args.terminal) {
+    terminal = rawByAddr.get(args.terminal) ?? null;
+    agent = agentsList.find((a) => a.address === args.terminal) ?? null;
+    pane = panesList.find((x) => x.terminal === args.terminal) ?? null;
+  } else if (typeof args.pane === "string" && args.pane) {
+    pane = panesList.find((x) => x.pane === args.pane) ?? null;
+    agent = agentsList.find((a) => a.pane === args.pane) ?? null;
+    if (pane?.terminal) terminal = rawByAddr.get(pane.terminal) ?? null;
+    else if (agent?.address) terminal = rawByAddr.get(agent.address) ?? null;
+  } else if (action?.name === "tab.select" && typeof args.id === "string" && args.id) {
+    ({ space, tab } = findTabAndSpace(spacesList, args.id));
+  }
+
+  // Fallback: match Herdr's default "<space> / <tab>" title against terminal.labels.where
+  if (!agent && !terminal && !tab && rawTitle) {
+    terminal = terminalsList.find((t) => cleanText(t?.labels?.where) === rawTitle) ?? null;
+    if (terminal) {
+      agent = agentsList.find((a) => a.address === terminal.address) ?? null;
+      pane = panesList.find((x) => x.terminal === terminal.address) ?? null;
+    }
+  }
+
+  const tabId = tab?.id ?? agent?.tab ?? pane?.tab ?? terminal?.labels?.["herdr.tab"] ?? null;
+  if (!tab && tabId) {
+    ({ space, tab } = findTabAndSpace(spacesList, tabId));
+  }
+
+  let friendlyName = "";
+  if (agent) {
+    const fallback = agent.program?.name || agent.app || "";
+    friendlyName = resolveSessionLabel
+      ? resolveSessionLabel(agent, terminal, fallback)
+      : (cleanText(terminal?.labels?.["herdr.session-title"]) || cleanText(terminal?.title) || cleanText(agent.title) || fallback);
+  } else if (terminal || tab) {
+    const tabAgents = tabId ? agentsList.filter((a) => a.tab === tabId) : [];
+    const tabPanes = tabId ? panesList.filter((x) => x.tab === tabId) : (pane ? [pane] : []);
+    if (resolveTab && tab) {
+      const meta = resolveTab(space, tab, tabAgents, tabPanes, rawByAddr, 0, null, resolveSessionLabel);
+      friendlyName = cleanText(meta?.displayName);
+    } else if (terminal) {
+      friendlyName = cleanText(terminal.labels?.["herdr.session-title"]) || cleanText(terminal.title) || "";
+    }
+  }
+
+  if (!friendlyName) return p;
+
+  const spaceName = cleanText(space?.name ?? agent?.space_name ?? "");
+  const nextTitle = spaceName && spaceName !== friendlyName
+    ? `${spaceName} · ${friendlyName}`
+    : friendlyName;
+
+  if (nextTitle === rawTitle) return p;
+  return { ...p, title: nextTitle };
+}
+
 export function formatNotification(rawProps) {
   const p = rawProps && typeof rawProps === "object" ? rawProps : {};
   const login = parseLoginToast(p.body);

@@ -3,12 +3,15 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { checking, closeOverlay, exec, home, props, run, theme, window } from "herdr";
+import { agents, checking, closeOverlay, exec, home, panes, props, run, spaces, terminals, theme, window } from "herdr";
 import {
   dispatchSystemNotification,
+  enrichNotificationProps,
   parseLoginToast,
   shouldUseSystemNotification,
 } from "./model.js";
+import { sessionLabel } from "./names.js";
+import { describeTab } from "./tab-label.js";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 
@@ -20,12 +23,29 @@ export default class SystemToast extends View {
     this.maybeForwardToSystem(cx);
   }
 
+  resolvedProps() {
+    const raw = props() ?? {};
+    if (checking()) return raw;
+    try {
+      return enrichNotificationProps(raw, {
+        agents: agents(),
+        terminals: terminals(),
+        panes: panes(),
+        spaces: spaces(),
+        sessionLabel,
+        describeTab,
+      });
+    } catch {
+      return raw;
+    }
+  }
+
   maybeForwardToSystem(cx) {
     if (this.dispatched || checking() || !cx?.spawn) return false;
     const win = window();
     if (!shouldUseSystemNotification(win)) return false;
 
-    const p = props() ?? {};
+    const p = this.resolvedProps();
     this.dispatched = true;
     this.forwarding = true;
     const homeDir = home();
@@ -45,7 +65,7 @@ export default class SystemToast extends View {
     }
 
     const t = theme();
-    const p = props() ?? {};
+    const p = this.resolvedProps();
     const login = parseLoginToast(p.body);
     const command = login ? login.command : null;
     const text = (value) => p.fitHeight

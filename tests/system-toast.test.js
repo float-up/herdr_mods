@@ -7,11 +7,14 @@ import {
   buildOsaScriptArgs,
   buildTerminalNotifierArgs,
   dispatchSystemNotification,
+  enrichNotificationProps,
   formatNotification,
   parseLoginToast,
   shellQuote,
   shouldUseSystemNotification,
 } from '../mods/system-toast/model.js';
+import { sessionLabel } from '../mods/session-agents/names.js';
+import { describeTab } from '../mods/smart-picker/tab-label.js';
 
 test('shouldUseSystemNotification routes unfocused or hidden windows to OS', () => {
   assert.equal(shouldUseSystemNotification(null), false);
@@ -158,4 +161,68 @@ test('dispatchSystemNotification uses notify-send on Linux', async () => {
   );
   assert.deepEqual(res, { backend: 'notify-send', command: 'notify-send' });
   assert.deepEqual(seen, { cmd: 'notify-send', argv: ['--', 'Done', 'All good'] });
+});
+
+test('enrichNotificationProps aligns agent and shell toast titles with smart-picker', () => {
+  const ctx = {
+    spaces: [
+      {
+        id: 'sp1',
+        name: 'herdr_mods',
+        folder: '/Users/bytedance/workspace/herdr_mods',
+        tabs: [
+          { id: 'tb1', name: '1', named: false },
+          { id: 'tb2', name: '2', named: false },
+        ],
+      },
+      {
+        id: 'sp2',
+        name: 'EB 入图',
+        folder: '/cloudide/workspace/recomate_operators',
+        tabs: [{ id: 'tb3', name: '2', named: false }],
+      },
+    ],
+    agents: [
+      { address: 't2m', pane: 'pn1', space: 'sp1', space_name: 'herdr_mods', tab: 'tb1', app: 'antigravity', title: '', program: { key: 'antigravity', name: 'Antigravity' } },
+      { address: 'box/t5', pane: 'pn3', space: 'sp2', space_name: 'EB 入图', tab: 'tb3', app: 'codex', title: '', program: { key: 'codex', name: 'Codex' } },
+    ],
+    terminals: [
+      { address: 't2m', created_ms: 1, title: '', labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming', where: 'herdr_mods / 1' } },
+      { address: 't2v', created_ms: 2, cwd: '/Users/bytedance/workspace/herdr_mods/scripts', labels: { where: 'herdr_mods / 2' }, foreground: { name: 'zsh' } },
+      { address: 'box/t5', created_ms: 3, title: '[ . ] 1202user_sharek | recomate_operators', labels: { where: 'EB 入图 / 2' } },
+    ],
+    panes: [
+      { pane: 'pn1', tab: 'tb1', terminal: 't2m', focused: true, cwd: '/Users/bytedance/workspace/herdr_mods' },
+      { pane: 'pn2', tab: 'tb2', terminal: 't2v', focused: true, cwd: '/Users/bytedance/workspace/herdr_mods/scripts', program: { name: 'zsh' } },
+      { pane: 'pn3', tab: 'tb3', terminal: 'box/t5', focused: true, cwd: '/cloudide/workspace/recomate_operators' },
+    ],
+    sessionLabel,
+    describeTab,
+  };
+
+  // agy notification matched by agent.focus terminal
+  const agy = enrichNotificationProps(
+    { title: 'herdr_mods / 1', body: 'Finished', action: { name: 'agent.focus', args: { terminal: 't2m' } } },
+    ctx,
+  );
+  assert.equal(agy.title, 'herdr_mods · UI Adjustments And Tab Naming');
+  assert.equal(agy.body, 'Finished');
+
+  // codex notification matched by pane.focus pane
+  const codex = enrichNotificationProps(
+    { title: 'EB 入图 / 2', body: 'Needs you', action: { name: 'pane.focus', args: { pane: 'pn3' } } },
+    ctx,
+  );
+  assert.equal(codex.title, 'EB 入图 · 1202user_sharek | recomate_operators');
+
+  // shell terminal notification matched via labels.where fallback
+  const shell = enrichNotificationProps(
+    { title: 'herdr_mods / 2', body: 'Command finished' },
+    ctx,
+  );
+  assert.equal(shell.title, 'herdr_mods · scripts');
+
+  // unrelated notification stays untouched
+  const plain = enrichNotificationProps({ title: 'Copied', body: 'Saved to clipboard' }, ctx);
+  assert.equal(plain.title, 'Copied');
 });
