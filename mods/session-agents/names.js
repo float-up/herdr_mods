@@ -33,3 +33,11 @@ export function sessionLabel(agent, terminal, fallback = '', cache = null) {
   const namedFallback = fallback && !/^\d+$/.test(String(fallback).trim()) ? fallback : '';
   return agent.pane_name || terminal?.name || namedFallback || agent.program?.name || fallback || 'Agent';
 }
+
+export function agentIconPath(program) {
+  if (!program?.icon) return null;
+  if (program.key === 'codex' || program.icon === 'icons/codex.svg') {
+    return 'mods/session-agents/codex.svg';
+  }
+  return program.icon;
+}

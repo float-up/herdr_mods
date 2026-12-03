@@ -214,6 +214,7 @@ else:
     shutil.copytree(agents_mod, backup / 'session-agents')
 patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
+shutil.copy2(source.parent / 'session-agents/codex.svg', agents_mod / 'codex.svg')
 (agents_mod / 'main.js').write_text(patched_agents)
 subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
 

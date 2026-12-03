@@ -2,8 +2,17 @@
 
 
 def patch_agents(source):
-    source = 'import { sessionLabel } from "./names.js";\n' + source
+    source = 'import { sessionLabel, agentIconPath } from "./names.js";\n' + source
     edits = [
+        ('''function icon(p, size, color) {
+  if (!p?.icon) return null;
+  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}''',
+         '''function icon(p, size, color) {
+  const src = agentIconPath(p);
+  if (!src) return null;
+  return p.tint ? svg(src).size(size).flex_none().text_color(color) : image(src).w(size).h(size).flex_none();
+}'''),
         ('.text_size(13)\n      .when(!collapsed', '.text_size(11)\n      .when(!collapsed'),
         ('.text_size(12.5)', '.text_size(11)'),
         ('.rounded(8)\n      .h(26)', '.rounded(7)\n      .h(22)'),
