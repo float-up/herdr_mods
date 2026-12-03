@@ -81,3 +81,19 @@ test('isAgentTab detects tabs running agents via agents() or panes()', () => {
   assert.equal(isAgentTab('tb-shell', agents, panes), false);
   assert.equal(isAgentTab(null, agents, panes), false);
 });
+
+test('quit leaves a historical app name but shell tabs no longer require confirmation', () => {
+  const shell = { tab: 'tab', terminal: 'remote/t6', program: { shell: true, agent: false }, app: 'codex', status: null };
+  assert.equal(isAgentTab('tab', [], [shell]), false);
+  assert.equal(isAgentTab('tab', [{ tab: 'tab', address: 'remote/t6', status: 'idle' }], [shell]), false);
+  assert.equal(isAgentTab('tab', [], [{ ...shell, status: 'idle' }]), false);
+  assert.equal(isAgentTab('tab', [], [{ ...shell, program: { agent: false, shell: false } }]), false);
+  assert.equal(isAgentTab('tab', [], [shell, { tab: 'tab', program: { agent: true }, status: 'idle' }]), true);
+  assert.equal(isAgentTab('tab', [{ tab: 'other', status: 'working' }], [shell]), false);
+});
+
+test('working, blocked, done and idle agents retain protection', () => {
+  for (const status of ['working', 'blocked', 'done', 'idle']) {
+    assert.equal(isAgentTab('tab', [], [{ tab: 'tab', program: { shell: false }, status }]), true);
+  }
+});

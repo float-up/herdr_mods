@@ -212,3 +212,5 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> config files
 并行 worktree 开发便签时，可用 `python3 scripts/install.py --only sticky-notes` 仅同步便签模块，不改其他模块、布局或快捷键。
 
 - 便签默认保存到 `~/Documents/herdr_sticky_notes/`，保存前 `mkdir -p` 自动创建；已有便签再次保存时迁入此目录，旧文件仅在内容未被外部修改时清理。删除卡片先保存并仅移除索引，不删除本地文件。
+
+- Agent 标签页关闭确认依据当前 `program` / 有效 Agent 状态判断；`program.shell=true` 优先排除，`pane.app` 可能在 quit 后保留（如 `codex`），不得仅凭该历史字段弹确认。同 Tab 其他分屏仍运行 Agent 时继续确认。可用 `python3 scripts/install.py --only scratch-close` 单独更新关闭保护。
