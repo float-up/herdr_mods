@@ -1,10 +1,11 @@
 // Instant Cmd+W router for terminals:
 // 1. If a floating scratch terminal (`herdr.scratch=1`) is open/focused, destroy and close it.
-// 2. If the current tab runs an agent, require a second Cmd+W within 3s to confirm closing.
+// 2. If the current tab runs an agent, ask in a dismissible confirmation dialog.
 // 3. Otherwise forward immediately to `tab.close`.
 import { View, div } from 'gpui-kit';
-import { focused, spaces, panes, agents, terminals, run, closeOverlay, notify, checking, props as modProps } from 'herdr';
-import { AGENT_CLOSE_CONFIRM_MS, isAgentTab, decideAgentTabClose } from './model.js';
+import { h_flex, v_flex } from 'gpui-base';
+import { focused, spaces, panes, agents, terminals, run, openOverlay, closeOverlay, theme, checking, props as modProps } from 'herdr';
+import { isAgentTab } from './model.js';
 
 const SCRATCH_LABEL_KEY = 'herdr.scratch';
 const SCRATCH_LABEL_VALUE = '1';
@@ -13,15 +14,23 @@ const STATE = globalThis[Symbol.for('herdr.scratchTerminal.v2')] ??= {
   lastClosedAt: 0,
 };
 const REGISTRY = STATE.registry;
-const AGENT_GUARD = globalThis[Symbol.for('herdr.agentCloseGuard.v1')] ??= {
-  tabId: null,
-  expiresAt: 0,
-};
-
 export default class ScratchClose extends View {
-  init(initialProps) {
-    if (checking()) return;
+  init(initialProps, cx) {
     const p = modProps() ?? initialProps ?? {};
+    this.props = p;
+    this.confirming = p.mode === 'confirm';
+    this.settled = false;
+    if (this.confirming) {
+      this.handle = cx.focus_handle();
+      cx.bind_keys([
+        { keystroke: 'enter', action: 'scratch-close.confirm', context: 'AgentTabCloseConfirm' },
+        { keystroke: 'escape', action: 'scratch-close.cancel', context: 'AgentTabCloseConfirm' },
+        { keystroke: 'cmd-w', action: 'scratch-close.cancel', context: 'AgentTabCloseConfirm' },
+      ]);
+      this.handle.focus();
+      return;
+    }
+    if (checking()) return;
     const selfOverlay = p.overlay ?? null;
 
     // If opening this popup just tore down the modal scratch-terminal dialog,
@@ -62,27 +71,62 @@ export default class ScratchClose extends View {
       return;
     }
 
-    // Double-press Cmd+W confirmation for tabs running an agent.
-    const activeTabId = f?.tab ?? spaces().find(s => s.active)?.tabs?.find(t => t.active)?.id ?? null;
+    // Freeze the original tab: later focus changes must never close another tab.
+    const allSpaces = spaces();
+    const activeTabId = f?.tab ?? allSpaces.find(s => s.active)?.tabs?.find(t => t.active)?.id ?? null;
+    if (!activeTabId) return;
     const agentTab = isAgentTab(activeTabId, agents(), panes());
-    const decision = decideAgentTabClose(activeTabId, agentTab, AGENT_GUARD, Date.now(), AGENT_CLOSE_CONFIRM_MS);
-    AGENT_GUARD.tabId = decision.nextGuard.tabId;
-    AGENT_GUARD.expiresAt = decision.nextGuard.expiresAt;
-
-    if (decision.action === 'confirm') {
-      notify({
-        title: '再次按 ⌘W 确认关闭 Agent 标签页',
-        body: '当前标签页正在运行 Agent，3 秒内再次按 ⌘W 将关闭并结束该会话',
-        level: 'warning',
-        timeout: AGENT_CLOSE_CONFIRM_MS,
+    if (agentTab) {
+      const tab = allSpaces.flatMap(s => s.tabs ?? []).find(t => t.id === activeTabId);
+      openOverlay({
+        mod: 'scratch-close', kind: 'dialog', modal: false, width: 440, height: 190,
+        props: { mode: 'confirm', tabId: activeTabId, tabName: tab?.name ?? '' },
       });
       return;
     }
 
-    run('tab.close');
+    run('tab.close', { id: activeTabId });
+  }
+
+  confirm() {
+    if (this.settled || !this.confirming) return;
+    this.settled = true;
+    const id = this.props.tabId;
+    if (this.props.overlay) closeOverlay(this.props.overlay);
+    if (id && spaces().some(s => s.tabs?.some(t => t.id === id))) {
+      run('tab.close', { id, confirmed: true });
+    }
+  }
+
+  cancel() {
+    if (this.settled) return;
+    this.settled = true;
+    if (this.props.overlay) closeOverlay(this.props.overlay);
+  }
+
+  close() {
+    // Esc, outside click, a layout change or reload never implies confirmation.
+    this.settled = true;
   }
 
   render() {
-    return div().w(1).h(1);
+    if (!this.confirming) return div().w(1).h(1);
+    const t = theme();
+    const button = (id, label, primary, action) => h_flex().id(id).h(32).px(14)
+      .items_center().rounded(7).cursor_pointer().border_1()
+      .border_color(primary ? t.solid : t.border)
+      .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
+      .hover(s => s.opacity(0.88)).on_click(action).child(label);
+    return v_flex().id('agent-tab-close-confirm').size_full().min_h(0).p(18).gap(12)
+      .bg(t.popover).text_color(t.foreground).text_size(13)
+      .key_context('AgentTabCloseConfirm').track_focus(this.handle)
+      .on_action('scratch-close.confirm', (_ev, cx) => { this.confirm(); cx.stop_propagation(); })
+      .on_action('scratch-close.cancel', (_ev, cx) => { this.cancel(); cx.stop_propagation(); })
+      .child(div().text_size(15).font_semibold().child('关闭 Agent 标签页？'))
+      .child(div().flex_1().min_h(0).text_color(t.muted)
+        .child(`标签页「${this.props.tabName || 'Agent'}」中有 Agent，关闭将结束该标签页的终端与会话。`))
+      .child(h_flex().justify_end().gap(8)
+        .child(button('agent-close-cancel', '取消 (Esc)', false, () => this.cancel()))
+        .child(button('agent-close-confirm', '确认关闭 (Enter)', true, () => this.confirm())));
   }
 }

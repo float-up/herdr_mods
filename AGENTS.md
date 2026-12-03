@@ -171,6 +171,8 @@ python3 scripts/install.py
 
 ## 验证与交付
 
+- **Agent 标签页关闭保护（`scratch-close`）**：终端 `cmd-w` 检测当前 tab 的 agent 后打开 `modal: false` 居中确认 dialog；Enter/确认按钮才以捕获的 tab ID 执行 `tab.close { id, confirmed: true }`。Esc、取消按钮、点击外部、再次 Cmd+W 或销毁弹窗都只取消；不保留三秒双击确认计时器或 Toast。确认前检查原 tab 仍存在，禁止落到新的聚焦 tab。临时终端销毁和 Files 焦点内关闭不受影响。
+
 - **Files 内 `⌘W`**：`CodeSearchFiles || (CodeSearchFiles > Input)` 绑定 `close-panel`，目录树点击获得根焦点，编辑器/查找框/Blame 依靠原生焦点路径。收起 `panel` 后回到终端，不关闭 tab；未保存修改走原保存确认栏，放弃时还原编辑器后收起。终端的 `cmd-w` 不变，不根据缓存焦点路由。
 
 - 当前项目每实现一个能力，验证通过后立即单独创建一次 Git commit；不将多个已完成能力积攒到一次提交。提交不代表授权 push。

@@ -3,7 +3,8 @@
   "title": "Close Scratch Or Tab",
   "overlay": {
     "kind": "popup",
-    "width": 1,
-    "height": 1
+    "frame": "none",
+    "width": 2,
+    "height": 2
   }
 }
