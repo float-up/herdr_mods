@@ -19,7 +19,7 @@
 | 原标签页切换（迁移） | `⌘⌥P` (`cmd-alt-p`) | 切换标签页 / Go to a tab | 官方 `picker` |
 | 搜索跳转 Files 定位 & 提交信息 | 点击结果或 `Enter` | — | `code-search-files` |
 | Agents 会话标题侧边栏 | — | — | `session-agents` |
-| 便签本（悬浮窗，自动存到 ~/Documents） | `⌘⇧N`；窗内 `⌘N` 新建 / `Esc`·`⌘W` 完成 | 便签本 / Sticky Notes | `sticky-notes` |
+| 便签本（悬浮窗，自动存到 ~/Documents/herdr_sticky_notes） | `⌘⇧N`；窗内 `⌘N` 新建 / `Esc`·`⌘W` 完成 | 便签本 / Sticky Notes | `sticky-notes` |
 | 临时终端（当前本机或 SSH 目录） | `⌘⇧\`；窗内 `⌘W` 销毁 | 临时悬浮终端 / Scratch Terminal | `scratch-terminal` + `scratch-close` |
 
 ### 1. 代码文本搜索（`code-search`）
@@ -83,9 +83,9 @@
 
 ### 8. 便签本（`sticky-notes`）
 - `⌘⇧N` 或命令面板「便签本」打开悬浮窗（应用窗口 88%），默认仅显示打开时当前 Space 的便签（按稳定 ID 绑定，Space 改名不影响归属）；「显示其他 Space」开关可查看全部并标明所属项目。旧版未归属便签在首次打开时绑定当前 Space，新建便签始终属于打开时的 Space。便签以卡片平铺（首行标题 + 正文预览 + 文件名/修改时间，按最近修改排序）。
-- 点「＋ 新便签」或按 `⌘N`：在**窗口正中**弹出大号编辑卡片并自动聚焦，15px 字号、软换行；顶栏实时预览将保存的文件名，可选 6 种卡片颜色。点击已有卡片在同一位置编辑。
-- **关闭即保存**：`Esc` / `⌘W` / `⌘Enter` / 点「完成」/ 点遮罩关闭编辑卡片，或关闭整个便签本（含退出 App）时，自动写入 `~/Documents/<首行前 45 字>_<创建日期 YYYY-MM-DD>.txt`；首行中 `/ \ : * ? " < > |` 与控制字符替换为空格，重名追加 ` (2)`。修改首行会改名（旧文件内容未被外部改动时才删除）；外部改过的文件不覆盖，另存新名。
-- 清空内容后关闭或「删除」（二次确认）会将文件移到废纸篓；空白新便签不保存。编辑中每 0.9s 写一份草稿到 `~/.config/herdr-app/data/sticky-notes/draft.json`，崩溃后下次打开自动恢复；便签列表索引在同目录 `index.json`（不会扫描整个 Documents）。
+- 点「＋ 新便签」或按 `⌘N`：在**窗口正中**弹出大号编辑卡片并自动聚焦，15px 字号、软换行；顶栏实时预览将保存的文件名，可选 6 种卡片颜色。单击已有卡片选中，Enter 或再次点击在同一位置编辑。
+- **关闭即保存**：`Esc` / `⌘W` / `⌘Enter` / 点「完成」/ 点遮罩关闭编辑卡片，或关闭整个便签本（含退出 App）时，自动写入 `~/Documents/herdr_sticky_notes/<首行前 45 字>_<创建日期 YYYY-MM-DD>.txt`；首行中 `/ \ : * ? " < > |` 与控制字符替换为空格，重名追加 ` (2)`。修改首行会改名（旧文件内容未被外部改动时才删除）；外部改过的文件不覆盖，另存新名。
+- 删除会先保存最新内容到 `~/Documents/herdr_sticky_notes`，再从便签本索引移除卡片，本地文件保留。清空内容后关闭也只移除卡片，保留此前保存的文件；空白新便签不保存。选中卡片按 `Delete` / `Backspace`（或编辑顶栏「删除」）打开确认弹窗；点击「确认删除」/ Enter 执行，点击弹窗外 / Esc /「取消」仅取消。编辑正文时 Delete / Backspace 仍正常删字。编辑中每 0.9s 写一份草稿到 `~/.config/herdr-app/data/sticky-notes/draft.json`，崩溃后下次打开自动恢复；便签列表索引在同目录 `index.json`（不会扫描整个 Documents）。
 
 ### 9. 临时终端（`scratch-terminal`）
 - `⌘⇧\` 在当前 space 的机器和目录新建临时 shell，显示于居中浮窗；`⌘W` 或右上角 `✕` 销毁并关闭。
@@ -126,7 +126,7 @@
 │   │   └── mod.json          # 命令面板入口定义
 │   ├── session-agents/       # 克隆官方 agents 后的会话标题解析逻辑
 │   │   └── names.js          # 终端标题 / agy 会话身份校验与安全回退
-│   ├── sticky-notes/         # 便签本悬浮窗：平铺卡片、居中编辑、关闭即存 ~/Documents
+│   ├── sticky-notes/         # 便签本悬浮窗：平铺卡片、居中编辑、关闭即存 ~/Documents/herdr_sticky_notes
 │   │   ├── main.js           # GPUI 视图、编辑生命周期、文件保存/改名/废纸篓与草稿恢复
 │   │   ├── model.js          # 文件名（首行 45 字 + 日期）、索引解析、网格与预览纯函数
 │   │   └── mod.json          # dialog overlay 尺寸与命令面板入口
@@ -210,3 +210,5 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> config files
 - 通知来源中的 agent session 标题去掉与 space 名相同的 ` | 目录名` 后缀，最多显示 40 个 Unicode 字符（含末尾 `…`）；只格式化通知来源，不改实际会话标题、事件标题或正文内容。
 
 并行 worktree 开发便签时，可用 `python3 scripts/install.py --only sticky-notes` 仅同步便签模块，不改其他模块、布局或快捷键。
+
+- 便签默认保存到 `~/Documents/herdr_sticky_notes/`，保存前 `mkdir -p` 自动创建；已有便签再次保存时迁入此目录，旧文件仅在内容未被外部修改时清理。删除卡片先保存并仅移除索引，不删除本地文件。

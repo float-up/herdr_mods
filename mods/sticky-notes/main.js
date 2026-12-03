@@ -2,7 +2,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps, focused, spaces } from "herdr";
 import {
-  COLORS, MAX_NOTES, noteFileName, nameMatches, baseName, parseIndex, serializeIndex,
+  COLORS, MAX_NOTES, noteFileName, nameMatches, baseName, dirName, parseIndex, serializeIndex,
   assignLegacySpace, visibleNotes, gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp,
 } from "./model.js";
 
@@ -22,7 +22,7 @@ export default class StickyNotes extends View {
     this.loading = true;
     this.message = '';
     this.size = { width: 1100, height: 760 };
-    this.folder = `${home()}/Documents`;
+    this.folder = `${home()}/Documents/herdr_sticky_notes`;
     this.stateDir = `${appHome()}/data/sticky-notes`;
     this.indexText = null;
     this.draftText = null;
@@ -31,8 +31,13 @@ export default class StickyNotes extends View {
     this.selectedIndex = null;
     this.selectedNoteId = null;
     this.confirmDeleteId = null;
+    this.deletingId = null;
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
+    cx.bind_keys([
+      { keystroke: 'escape', action: 'sticky-notes.cancel-delete', context: 'StickyNoteDeleteConfirm' },
+      { keystroke: 'cmd-w', action: 'sticky-notes.cancel-delete', context: 'StickyNoteDeleteConfirm' },
+    ]);
     if (checking()) { this.loading = false; return; }
     cx.spawn(async cx => {
       try { await this.load(); } catch (error) { this.message = `读取便签失败：${error}`; }
@@ -47,9 +52,9 @@ export default class StickyNotes extends View {
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
-        if (command === 'focus') { if (this.editor) this.editor.focus(); else this.handle.focus(); }
-        else if (/(^|\.)new$/.test(command)) this.newNote(cx);
-        else if (/(^|\.)close-note$/.test(command)) this.closeEditor(cx);
+        if (command === 'focus') { if (this.confirmDeleteId || this.deletingId) this.handle.focus(); else if (this.editor) this.editor.focus(); else this.handle.focus(); }
+        else if (/(^|\.)new$/.test(command) && !this.confirmDeleteId) this.newNote(cx);
+        else if (/(^|\.)close-note$/.test(command)) { if (this.confirmDeleteId) this.cancelDelete(cx); else this.closeEditor(cx); }
         else if (/(^|\.)escape$/.test(command)) this.handleEscape(cx);
         cx.notify();
       }
@@ -131,14 +136,17 @@ export default class StickyNotes extends View {
   async saveNow(note) {
     const text = note.text ?? '';
     if (!text.trim()) {
-      if (note.path) await this.trash(note);
+      // Removing a blank card must preserve its last saved local file.
       this.notes = this.notes.filter(n => n !== note);
       await this.writeIndex();
       return;
     }
-    if (note.path && text === note.saved && nameMatches(note.path, text, note.created)) return;
+    const inFolder = note.path && dirName(note.path) === this.folder;
+    if (inFolder && text === note.saved && nameMatches(note.path, text, note.created)) return;
+    const directory = await exec('mkdir', ['-p', this.folder]);
+    if (directory.code !== 0) throw new Error('无法创建 ~/Documents/herdr_sticky_notes');
     note.updated = Date.now();
-    if (note.path && nameMatches(note.path, text, note.created)) {
+    if (inFolder && nameMatches(note.path, text, note.created)) {
       try {
         await writeTextFile(note.path, text, note.saved);
         note.saved = text;
@@ -157,7 +165,7 @@ export default class StickyNotes extends View {
       if (await readTextFile(path).catch(() => null) != null) continue;
       try { await writeTextFile(path, text, null); written = path; } catch { /* taken: try next */ }
     }
-    if (!written) throw new Error('无法在 ~/Documents 中创建便签文件');
+    if (!written) throw new Error('无法在 ~/Documents/herdr_sticky_notes 中创建便签文件');
     note.path = written; note.saved = text;
     await this.writeIndex();
     // The first line changed: drop the old file only if nobody else edited it.
@@ -167,20 +175,10 @@ export default class StickyNotes extends View {
     }
   }
 
-  async trash(note) {
-    const name = baseName(note.path);
-    const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '.');
-    const target = `${home()}/.Trash/${name.replace(/\.txt$/, '')} ${stamp}.txt`;
-    let result = await exec('mv', ['-n', '--', note.path, target]).catch(() => null);
-    if (result?.code === 0) return;
-    result = await exec('osascript', ['-e', 'on run argv', '-e', 'tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)', '-e', 'end run', note.path]).catch(() => null);
-    if (result?.code !== 0) throw new Error(`无法移到废纸篓：${note.path}`);
-  }
-
   // ---------- editing ----------
 
   newNote(cx, text = '') {
-    if (this.loading || !this.space) return;
+    if (this.loading || !this.space || this.confirmDeleteId || this.deletingId) return;
     if (this.editing) this.closeEditor(cx);
     if (this.notes.length >= MAX_NOTES) { this.message = `最多 ${MAX_NOTES} 个便签，请先删除一些`; cx.notify(); return; }
     const used = this.notes.length ? this.notes.reduce((a, n) => Math.max(a, n.updated), 0) : 0;
@@ -191,6 +189,7 @@ export default class StickyNotes extends View {
   }
 
   openEditor(note, cx) {
+    if (this.confirmDeleteId || this.deletingId) return;
     if (this.editing === note) return;
     if (this.editing) this.closeEditor(cx);
     this.editing = note;
@@ -214,6 +213,7 @@ export default class StickyNotes extends View {
   }
 
   closeEditor(cx) {
+    if (this.confirmDeleteId || this.deletingId) return;
     const note = this.editing, editor = this.editor;
     if (!note || !editor) return;
     this.draftTimer?.cancel();
@@ -242,6 +242,8 @@ export default class StickyNotes extends View {
   }
 
   handleEscape(cx) {
+    if (this.confirmDeleteId) { this.cancelDelete(cx); return; }
+    if (this.deletingId) return;
     if (this.editing) {
       this.closeEditor(cx);
       return;
@@ -250,22 +252,11 @@ export default class StickyNotes extends View {
     if (this.props.overlay) closeOverlay(this.props.overlay);
   }
 
-  deleteEditing(cx) {
-    if (!this.editing) return;
-    if (!this.confirmDelete) {
-      this.confirmDelete = true;
-      cx.timer.after(2500, cx => { this.confirmDelete = false; cx.notify(); });
-      cx.notify();
-      return;
-    }
-    this.confirmDelete = false;
-    this.editor.set_value('');
-    this.closeEditor(cx);
-  }
-
   async close() {
     // Closing the notepad (Esc, ✕, backdrop click, app quit) releases editor and saves any open/pending note.
     // Start cleanup directly inside close() (earlier cx.spawn tasks are cancelled on overlay teardown).
+    this.confirmDeleteId = null;
+    if (this.deletingId) await this.chain;
     this.draftTimer?.cancel();
     this.draftTimer = null;
     const toFlush = [...this.pendingSaves];
@@ -297,35 +288,66 @@ export default class StickyNotes extends View {
   }
 
   deleteSelected(note, cx) {
-    if (!note || !note.path) return;
-    if (this.confirmDeleteId !== note.id) {
-      this.confirmDeleteId = note.id;
-      const title = firstLine(note.text) || baseName(note.path);
-      this.message = `再按一次 Backspace/Delete 删除「${title}」`;
-      cx.timer.after(2500, cx => {
-        if (this.confirmDeleteId === note.id) {
-          this.confirmDeleteId = null;
-          if (this.message.startsWith('再按一次 Backspace/Delete')) this.message = '';
-          cx.notify();
-        }
-      });
-      cx.notify();
-      return;
-    }
+    if (!note?.path || this.loading || this.deletingId || this.confirmDeleteId) return;
+    this.confirmDeleteId = note.id;
+    this.editor?.blur();
+    this.handle.focus();
+    cx.notify();
+  }
+
+  cancelDelete(cx) {
+    if (!this.confirmDeleteId) return;
     this.confirmDeleteId = null;
-    note.text = '';
-    this.pendingSaves.add(note);
+    if (this.editor) this.editor.focus(); else this.handle.focus();
+    cx.notify();
+  }
+
+  confirmDelete(cx) {
+    const note = this.notes.find(n => n.id === this.confirmDeleteId);
+    if (!note || this.deletingId) return;
+    this.confirmDeleteId = null;
+    this.deletingId = note.id;
+    if (this.editing === note && this.editor) {
+      note.text = this.editor.value();
+      this.draftTimer?.cancel(); this.draftTimer = null;
+      this.editor.blur(); this.editor.release();
+      this.editing = null; this.editor = null;
+    }
+    // Capture the note, not the selection. Save edits before removing only the index entry.
+    const run = this.chain.then(async () => {
+      if (note.text?.trim()) await this.saveNow(note);
+      const before = this.notes;
+      this.notes = this.notes.filter(n => n !== note);
+      try { await this.writeIndex(); }
+      catch (error) { this.notes = before; throw error; }
+      this.pendingSaves.delete(note);
+      await this.clearDraft();
+    });
+    this.chain = run.catch(() => null);
     cx.spawn(async cx => {
-      try {
-        await this.save(note);
-        this.pendingSaves.delete(note);
-        this.message = '已移到废纸篓';
-      } catch (error) {
-        this.message = `删除失败：${error}`;
-      }
+      try { await run; this.message = '已从便签本移除，本地文件已保留'; }
+      catch (error) { this.message = `删除失败：${error}`; }
+      this.deletingId = null;
+      this.handle.focus();
       cx.notify();
     });
     cx.notify();
+  }
+
+  deleteLayer(t) {
+    const note = this.notes.find(n => n.id === this.confirmDeleteId);
+    return div().id('note-delete-backdrop').absolute().inset_0().flex().items_center().justify_center().bg('#000000a6')
+      .on_click((_e, cx) => { cx.stop_propagation(); this.cancelDelete(cx); })
+      .child(v_flex().id('note-delete-dialog').w(Math.min(440, this.size.width - 48)).p(22).gap(16)
+        .rounded(12).bg(t.popover).border_1().border_color(t.border).shadow_lg()
+        .on_mouse_down('left', (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => cx.stop_propagation())
+        .child(div().text_size(16).font_semibold().child('删除这张便签？'))
+        .child(div().w_full().truncate().text_size(13).text_color(t.foreground).child(firstLine(note?.text) || '便签'))
+        .child(div().text_size(12).text_color(t.muted).child('先保存到本地便签文件夹，再移除卡片。文件保留。'))
+        .child(h_flex().justify_end().gap(10)
+          .child(this.button('note-delete-cancel', '取消  Esc', cx => this.cancelDelete(cx)))
+          .child(this.button('note-delete-confirm', '确认删除  Enter', cx => this.confirmDelete(cx), { danger: true }))));
   }
 
   // ---------- UI ----------
@@ -335,7 +357,7 @@ export default class StickyNotes extends View {
     return div().id(id).px(12).h(30).flex_none().flex().items_center().rounded(7).text_size(12)
       .bg(primary ? t.solid : danger ? t.blocked : t.surface)
       .text_color(primary ? t.solid_foreground : danger ? t.background : t.muted)
-      .when(enabled, el => el.cursor_pointer().hover(s => s.opacity(0.85)).on_click((_e, cx) => fn(cx)))
+      .when(enabled, el => el.cursor_pointer().hover(s => s.opacity(0.85)).on_click((_e, cx) => { cx.stop_propagation(); fn(cx); }))
       .child(text);
   }
 
@@ -350,7 +372,12 @@ export default class StickyNotes extends View {
       .when(highlighted, el => el.border_2().border_color(confirming ? t.blocked : color))
       .when(!highlighted, el => el.border_1().border_color(t.border))
       .when(!this.editing, el => el.cursor_pointer().hover(s => s.border_color(color).bg(t.raised))
-        .on_click((_e, cx) => { this.selectedNoteId = note.id; this.openEditor(note, cx); }))
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (this.confirmDeleteId || this.deletingId) return;
+          if (this.selectedNoteId === note.id) this.openEditor(note, cx);
+          else { this.selectedNoteId = note.id; this.handle.focus(); cx.notify(); }
+        }))
       .child(div().h(5).w_full().flex_none().bg(confirming ? t.blocked : color))
       .child(v_flex().flex_1().min_h(0).px(14).pt(10).pb(8).gap(6)
         .child(div().w_full().truncate().text_size(14).font_semibold().text_color(t.foreground).child(title))
@@ -361,7 +388,7 @@ export default class StickyNotes extends View {
       .child(h_flex().h(28).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border)
         .child(div().w(8).h(8).rounded(4).flex_none().bg(color))
         .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(confirming ? t.blocked : t.dim)
-          .child(confirming ? '再按一次删除' : (note.path ? baseName(note.path) : '未保存')))
+          .child(confirming ? '等待确认删除' : (note.path ? baseName(note.path) : '未保存')))
         .child(div().flex_none().text_size(10).text_color(selected && !this.editing ? t.accent : t.dim)
           .child(selected && !this.editing ? 'Enter 编辑' : relativeTime(note.updated))));
   }
@@ -388,13 +415,14 @@ export default class StickyNotes extends View {
     const note = this.editing, color = COLORS[note.color % COLORS.length];
     const { width, height } = this.editorBox();
     const text = this.editor.value();
-    const target = text.trim() ? `→ ~/Documents/${noteFileName(text, note.created)}` : '空白便签关闭后不保存';
+    const target = text.trim() ? `→ ~/Documents/herdr_sticky_notes/${noteFileName(text, note.created)}` : '空白便签关闭后不保存';
     const chars = Array.from(text).length;
     return div().absolute().inset_0().flex().items_center().justify_center().bg('#000000a6')
       .id('note-backdrop').on_click((_e, cx) => this.closeEditor(cx))
       .child(v_flex().id('note-editor').w(width).h(height).rounded(14).overflow_hidden().bg(t.background)
         .border_1().border_color(color).shadow_lg()
         .on_mouse_down('left', (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => cx.stop_propagation())
         .child(div().h(6).w_full().flex_none().bg(color))
         .child(h_flex().h(46).flex_none().px(18).gap(10).items_center()
           .child(div().flex_none().text_size(13).font_semibold().text_color(t.foreground).child(note.path ? '编辑便签' : '新便签'))
@@ -403,7 +431,7 @@ export default class StickyNotes extends View {
           .child(h_flex().flex_none().gap(5).children(COLORS.map((c, i) => div().id(`note-color-${i}`).w(14).h(14).rounded(7).bg(c)
             .cursor_pointer().border_2().border_color(i === note.color ? t.foreground : c)
             .on_click((_e, cx) => { note.color = i; cx.spawn(async () => { if (note.path) await this.writeIndex(); }); cx.notify(); }))))
-          .when(Boolean(note.path), el => el.child(this.button('note-delete', this.confirmDelete ? '再点一次删除' : '删除', cx => this.deleteEditing(cx), { danger: this.confirmDelete })))
+          .when(Boolean(note.path), el => el.child(this.button('note-delete', '删除', cx => this.deleteSelected(note, cx), { danger: true })))
           .child(this.button('note-done', '完成  Esc', cx => this.closeEditor(cx), { primary: true })))
         .child(div().flex_1().min_h(0).px(18).pb(6)
           .child(Textarea.new(this.editor).w_full().h(height - 6 - 46 - 34 - 8).text_size(15)
@@ -449,6 +477,8 @@ export default class StickyNotes extends View {
 
     return div().id('sticky-notes').relative().size_full().overflow_hidden().bg(t.canvas).text_color(t.foreground)
       .track_focus(this.handle)
+      .key_context(this.confirmDeleteId ? 'StickyNoteDeleteConfirm' : 'StickyNotes')
+      .on_action('sticky-notes.cancel-delete', (_e, cx) => { this.cancelDelete(cx); cx.stop_propagation(); })
       .on_size_change((size, cx) => {
         const next = { width: Math.round(size.width / zoom), height: Math.round(size.height / zoom) };
         if (next.width !== this.size.width || next.height !== this.size.height) {
@@ -460,6 +490,12 @@ export default class StickyNotes extends View {
       .on_key_down((event, cx) => {
         const key = event.keystroke;
         const rawKey = event.key;
+        if (this.deletingId) { cx.stop_propagation(); return; }
+        if (this.confirmDeleteId) {
+          if (rawKey === 'escape' || key === 'cmd-w') this.cancelDelete(cx);
+          else if (rawKey === 'enter' && !event.is_held) this.confirmDelete(cx);
+          cx.stop_propagation(); return;
+        }
         if (rawKey === 'escape' || key === 'escape') { this.handleEscape(cx); cx.stop_propagation(); return; }
         if (this.editing) {
           if (key === 'cmd-enter' || key === 'cmd-w') { this.closeEditor(cx); cx.stop_propagation(); }
@@ -496,7 +532,7 @@ export default class StickyNotes extends View {
           .child(div().w(14).h(16).rounded(3).bg(COLORS[0]).border_t(4).border_color('#d4a72c'))
           .child(div().max_w(240).truncate().text_size(15).font_semibold().child(`便签本 · ${spaceNames.get(this.space?.id) || this.space?.name || '未选择 Space'}`))
           .child(div().px(8).py(2).rounded(10).bg(t.selected).text_color(t.accent).text_size(11).child(`${shown.length} 张`))
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(this.message.startsWith('保存失败') || this.message.startsWith('删除失败') || this.message.startsWith('再按一次') ? t.blocked : t.dim)
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(this.message.startsWith('保存失败') || this.message.startsWith('删除失败') ? t.blocked : t.dim)
             .child(this.message || '方向键选择 · Enter 打开 · Backspace 删除 · ⌘N 新建 · Esc 关闭'))
           .child(this.button('note-spaces', this.showOtherSpaces ? '☑ 显示其他 Space' : '☐ 显示其他 Space', cx => {
             this.showOtherSpaces = !this.showOtherSpaces;
@@ -508,6 +544,7 @@ export default class StickyNotes extends View {
         .child(v_flex().id('note-grid').flex_1().min_h(0).p(24).gap(GAP).overflow_y_scrollbar().mode('always').track_scroll(this.scroll)
           .children(rows))
         .when(this.loading, el => el.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(t.dim).child('正在读取便签…'))))
-      .when(Boolean(this.editing && this.editor), el => el.child(this.editorLayer(t)));
+      .when(Boolean(this.editing && this.editor), el => el.child(this.editorLayer(t)))
+      .when(Boolean(this.confirmDeleteId), el => el.child(this.deleteLayer(t)));
   }
 }
