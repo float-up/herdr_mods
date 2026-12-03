@@ -10,6 +10,7 @@ import tempfile
 from agents_patch import patch_agents
 from agy_hooks_installer import sync_agy_hooks
 from cli_installer import sync_cli
+from codex_copy_installer import sync_codex_copy
 from keys_installer import install_keys
 from picker_patch import patch_picker
 from spaces_patch import patch_spaces
@@ -52,6 +53,10 @@ if cli_args.sync_cli is not None:
         remote_targets=cli_args.sync_cli or None,
     )
     sync_agy_hooks(
+        include_remote=not cli_args.skip_remote_cli,
+        remote_targets=cli_args.sync_cli or None,
+    )
+    sync_codex_copy(
         include_remote=not cli_args.skip_remote_cli,
         remote_targets=cli_args.sync_cli or None,
     )
@@ -257,7 +262,7 @@ elif not (tabs_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(tabs_mod, backup / 'git-tabs')
 patched_tabs = patch_tabs((tabs_mod / 'upstream.js').read_text())
-for name in ('changes-tab.js', 'open-file-model.js', 'open-file-listener.js'):
+for name in ('changes-tab.js', 'open-file-model.js', 'open-file-listener.js', 'copy-toast-model.js', 'copy-toast-watcher.js'):
     shutil.copy2(source.parent / 'git-tabs' / name, tabs_mod / name)
 (tabs_mod / 'main.js').write_text(patched_tabs)
 subprocess.run(['herdr-app', 'check', str(tabs_mod)], check=True)
@@ -396,5 +401,6 @@ sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=b
 sync_cli(hget_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 sync_cli(agy_title_sync_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 sync_agy_hooks(include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
+sync_codex_copy(include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 print("Installed:", destination)
 print("Backup:", backup)

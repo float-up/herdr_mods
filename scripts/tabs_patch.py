@@ -5,10 +5,15 @@ def patch_tabs(source):
     source = (
         'import { openChangesTab, isChangesTabActive } from "./changes-tab.js";\n'
         'import { consumeTerminalOpenRequests, startTerminalOpenWatcher } from "./open-file-listener.js";\n'
+        'import { createCopyToastWatcher } from "./copy-toast-watcher.js";\n'
         + source
     )
     init_before = '  init() {\n'
-    init_after = '  init(_props, cx) {\n    startTerminalOpenWatcher(cx);\n'
+    init_after = (
+        '  init(_props, cx) {\n'
+        '    startTerminalOpenWatcher(cx);\n'
+        '    this.copyToast = createCopyToastWatcher();\n'
+    )
     if source.count(init_before) != 1:
         raise ValueError('Installed Tabs version is incompatible with terminal open-file watcher: ' + init_before.strip())
     source = source.replace(init_before, init_after, 1)
@@ -32,6 +37,17 @@ def patch_tabs(source):
     if source.count(before) != 1:
         raise ValueError('Installed Tabs version is incompatible with Git Changes tab button: ' + before)
     source = source.replace(before, after, 1)
+
+    root_mouse_before = '      .on_mouse_up("left", () => { this.pressed = null; })\n'
+    root_mouse_after = (
+        '      .on_mouse_up("left", () => { this.pressed = null; })\n'
+        '      .on_mouse_down_out((e, cx) => this.copyToast?.onMouseDownOut(e, cx))\n'
+        '      .on_window_mouse_move((e, cx) => this.copyToast?.onWindowMouseMove(e, cx))\n'
+        '      .on_window_mouse_up("left", (e, cx) => this.copyToast?.onWindowMouseUp(e, cx))\n'
+    )
+    if source.count(root_mouse_before) != 1:
+        raise ValueError('Installed Tabs version is incompatible with copy toast watcher: ' + root_mouse_before.strip())
+    source = source.replace(root_mouse_before, root_mouse_after, 1)
 
     icon_before = '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))'
     icon_after = '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon === "icons/codex.svg" ? "mods/session-agents/codex.svg" : program.icon).size(14)))'
