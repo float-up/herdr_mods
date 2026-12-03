@@ -34,6 +34,8 @@
 - **便签本（`sticky-notes`）**：`⌘⇧N` / 命令面板打开 88% dialog 悬浮窗，便签卡片平铺；新建/编辑在窗口中央弹出大号 Textarea 并自动聚焦（`⌘N` 新建，`Esc`/`⌘W`/`⌘Enter`/遮罩完成；`mod:sticky-notes` 键位段把 ⌘N/⌘W/Esc 留给便签而非 space/tab/直接关弹窗（编辑态按 Esc 仅关闭当前编辑卡片并保存，列表态再按 Esc 才退出整个便签本））。**关闭编辑卡片或关闭整个便签本（`close()`）时保存**到 `~/Documents/<首行前45个字符>_<创建日期>.txt`（文件名清洗、重名 ` (n)`；首行变化则写新文件后删除未被外部改动的旧文件；`writeTextFile` 期望值冲突时另存不覆盖）。清空或删除移到废纸篓（`mv` 到 `~/.Trash`，失败回退 Finder osascript）。列表索引与崩溃草稿存 `appHome()/data/sticky-notes/{index,draft}.json`，不用 `localStorage`（overlay props 含 overlay id，会按次分仓），不扫描整个 Documents，最多 300 张。
 - **后台系统通知（`system-toast`）**：通过增强布局根节点 `"toast": "system-toast"` 接管所有 Herdr 通知（包括 agent 任务完成/需要介入以及所有 `notify()`）。窗口聚焦且可见（`window()?.active && window()?.visible`）时照常渲染应用内 Toast；未聚焦、最小化或切换到其他桌面 Space 时，在 macOS 上优先通过 `terminal-notifier` 发送系统通知（通过 `-execute` 组合 `osascript` `activate` + `herdr-app` + `herdr-app do <action>` 跨全屏 Space 唤起并跳回对应 agent），缺失或权限拒绝时自动回退至参数化 `osascript`（Linux 回退 `notify-send`），发送完成后关闭应用内 overlay。
 
+- **临时终端（`scratch-terminal` + `scratch-close`）**：`cmd-shift-\` 在当前 space 的机器/cwd 经 `hc run --bg --rm` 创建临时 shell，嵌入 54% × 48% modal dialog，`⌘W` / `✕` 销毁。launcher 使用 `frame: "none"`、`width/height: 2` 的无装饰 popup；Herdr overlay 的尺寸 **≤1 表示窗口比例**，不能用 `width: 1` 表示 1px（会出现贯穿窗口的横线）。拿到地址即交给原生 terminal block 订阅，不用 `terminals()` 高频轮询阻塞展示。关闭 launcher 必须在打开 dialog 之前，以免抢走新终端焦点。
+
 ## 先读哪里
 
 开始修改 Herdr 接口或 UI 前，读取应用配置目录中的：
