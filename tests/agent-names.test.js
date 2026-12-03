@@ -30,3 +30,14 @@ test('generic status words in report.msg and automatic tab numbers are not used 
 test('session titles containing email addresses or punctuation are preserved', () => {
   assert.equal(sessionLabel({title:'修复 user@example.com 登录', program:{name:'Codex'}}, {}), '修复 user@example.com 登录');
 });
+test('synced herdr.session-title label overrides prompt summary for agy', () => {
+  const cache = new Map();
+  const agent = { address: 't2m', app: 'antigravity', title: '', program: { key: 'antigravity', name: 'Antigravity' } };
+  const terminal = {
+    created_ms: 100,
+    title: '',
+    labels: { 'herdr.session-title': 'UI Adjustments And Tab Naming' },
+    report: { app: 'antigravity', state: 'working', msg: '1. 调整下 herdr。app 的前端 UI' },
+  };
+  assert.equal(sessionLabel(agent, terminal, '1', cache), 'UI Adjustments And Tab Naming');
+});

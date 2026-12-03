@@ -1,9 +1,9 @@
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps } from "herdr";
 import {
   COLORS, MAX_NOTES, noteFileName, nameMatches, baseName, parseIndex, serializeIndex,
-  gridColumns, firstLine, previewBody, relativeTime, dateStamp,
+  gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp,
 } from "./model.js";
 
 const DRAFT_DELAY_MS = 900;
@@ -25,6 +25,10 @@ export default class StickyNotes extends View {
     this.draftText = null;
     this.chain = Promise.resolve();
     this.pendingSaves = new Set();
+    this.selectedIndex = null;
+    this.selectedNoteId = null;
+    this.confirmDeleteId = null;
+    this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
     if (checking()) { this.loading = false; return; }
     cx.spawn(async cx => {
@@ -32,6 +36,8 @@ export default class StickyNotes extends View {
       this.loading = false;
       if (typeof this.props.text === 'string' || this.props.create === true) {
         this.newNote(cx, typeof this.props.text === 'string' ? this.props.text : '');
+      } else {
+        this.handle.focus();
       }
       cx.notify();
     });
@@ -46,6 +52,7 @@ export default class StickyNotes extends View {
       }
     });
     this.handle.focus();
+    cx.timer.after(60, () => { if (!this.editing) this.handle.focus(); });
   }
 
   // ---------- persistence ----------
@@ -206,6 +213,7 @@ export default class StickyNotes extends View {
     this.draftTimer?.cancel();
     this.draftTimer = null;
     note.text = editor.value();
+    this.selectedNoteId = note.id;
     this.editing = null; this.editor = null;
     this.closedEditorAt = Date.now();
     this.pendingSaves.add(note);
@@ -282,6 +290,38 @@ export default class StickyNotes extends View {
     }
   }
 
+  deleteSelected(note, cx) {
+    if (!note || !note.path) return;
+    if (this.confirmDeleteId !== note.id) {
+      this.confirmDeleteId = note.id;
+      const title = firstLine(note.text) || baseName(note.path);
+      this.message = `再按一次 Backspace/Delete 删除「${title}」`;
+      cx.timer.after(2500, cx => {
+        if (this.confirmDeleteId === note.id) {
+          this.confirmDeleteId = null;
+          if (this.message.startsWith('再按一次 Backspace/Delete')) this.message = '';
+          cx.notify();
+        }
+      });
+      cx.notify();
+      return;
+    }
+    this.confirmDeleteId = null;
+    note.text = '';
+    this.pendingSaves.add(note);
+    cx.spawn(async cx => {
+      try {
+        await this.save(note);
+        this.pendingSaves.delete(note);
+        this.message = '已移到废纸篓';
+      } catch (error) {
+        this.message = `删除失败：${error}`;
+      }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
   // ---------- UI ----------
 
   button(id, text, fn, { primary = false, danger = false, enabled = true } = {}) {
@@ -293,32 +333,39 @@ export default class StickyNotes extends View {
       .child(text);
   }
 
-  card(note, width, t, active) {
+  card(note, width, t, active, selected) {
     const color = COLORS[note.color % COLORS.length];
     const title = firstLine(note.text) || '（空白便签）';
     const body = previewBody(note.text);
+    const highlighted = active || selected;
+    const confirming = this.confirmDeleteId === note.id;
     return v_flex().id(`note-${note.id}`).w(width).h(CARD_HEIGHT).flex_none().overflow_hidden().rounded(10)
-      .bg(t.surface).border_1().border_color(active ? color : t.border)
+      .bg(selected && !this.editing ? t.raised : t.surface)
+      .when(highlighted, el => el.border_2().border_color(confirming ? t.blocked : color))
+      .when(!highlighted, el => el.border_1().border_color(t.border))
       .when(!this.editing, el => el.cursor_pointer().hover(s => s.border_color(color).bg(t.raised))
-        .on_click((_e, cx) => this.openEditor(note, cx)))
-      .child(div().h(5).w_full().flex_none().bg(color))
+        .on_click((_e, cx) => { this.selectedNoteId = note.id; this.openEditor(note, cx); }))
+      .child(div().h(5).w_full().flex_none().bg(confirming ? t.blocked : color))
       .child(v_flex().flex_1().min_h(0).px(14).pt(10).pb(8).gap(6)
         .child(div().w_full().truncate().text_size(14).font_semibold().text_color(t.foreground).child(title))
         .child(v_flex().flex_1().min_h(0).overflow_hidden().gap(2).text_size(12).text_color(t.muted)
           .children(body.split('\n').map(line => div().w_full().truncate().child(line || ' ')))))
       .child(h_flex().h(28).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border)
         .child(div().w(8).h(8).rounded(4).flex_none().bg(color))
-        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(note.path ? baseName(note.path) : '未保存'))
-        .child(div().flex_none().text_size(10).text_color(t.dim).child(relativeTime(note.updated))));
+        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(confirming ? t.blocked : t.dim)
+          .child(confirming ? '再按一次删除' : (note.path ? baseName(note.path) : '未保存')))
+        .child(div().flex_none().text_size(10).text_color(selected && !this.editing ? t.accent : t.dim)
+          .child(selected && !this.editing ? 'Enter 编辑' : relativeTime(note.updated))));
   }
 
-  newCard(width, t) {
+  newCard(width, t, selected) {
     return v_flex().id('note-new').w(width).h(CARD_HEIGHT).flex_none().rounded(10).items_center().justify_center().gap(8)
-      .border_1().border_dashed().border_color(t.input).text_color(t.dim)
+      .when(selected && !this.editing, el => el.border_2().border_color(t.accent).bg(t.raised).text_color(t.accent))
+      .when(!selected || this.editing, el => el.border_1().border_dashed().border_color(t.input).text_color(t.dim))
       .when(!this.editing, el => el.cursor_pointer().hover(s => s.border_color(t.accent).text_color(t.accent))
-        .on_click((_e, cx) => this.newNote(cx)))
+        .on_click((_e, cx) => { this.selectedIndex = 0; this.selectedNoteId = null; this.newNote(cx); }))
       .child(div().text_size(30).child('＋'))
-      .child(div().text_size(12).child('新便签  ⌘N'));
+      .child(div().text_size(12).child(selected && !this.editing ? 'Enter 新建便签' : '新便签  ⌘N'));
   }
 
   editorBox() {
@@ -363,9 +410,34 @@ export default class StickyNotes extends View {
     const t = theme();
     const zoom = settings().zoom ?? 1;
     const gridWidth = Math.max(260, this.size.width - 48);
-    const { cardWidth } = gridColumns(gridWidth, 230, GAP);
+    const { columns, cardWidth } = gridColumns(gridWidth, 230, GAP);
     const sorted = [...this.notes].filter(n => n.path || n === this.editing).sort((a, b) => b.updated - a.updated);
     const shown = sorted.filter(n => n.path);
+    const totalCards = 1 + shown.length;
+    if (this.selectedNoteId) {
+      const foundIdx = shown.findIndex(n => n.id === this.selectedNoteId);
+      if (foundIdx >= 0) this.selectedIndex = foundIdx + 1;
+      else this.selectedNoteId = null;
+    }
+    if (this.selectedIndex === null) this.selectedIndex = shown.length > 0 ? 1 : 0;
+    this.selectedIndex = Math.max(0, Math.min(totalCards - 1, this.selectedIndex));
+    const selectedNote = this.selectedIndex > 0 ? shown[this.selectedIndex - 1] : null;
+    this.selectedNoteId = selectedNote?.id ?? null;
+
+    const cards = [
+      this.newCard(cardWidth, t, this.selectedIndex === 0),
+      ...shown.map((note, idx) => this.card(note, cardWidth, t, note === this.editing, this.selectedIndex === idx + 1)),
+    ];
+    const rows = [];
+    for (let i = 0; i < cards.length; i += columns) {
+      rows.push(h_flex().gap(GAP).flex_none().children(cards.slice(i, i + columns)));
+    }
+    const selectedRow = Math.floor(this.selectedIndex / columns);
+    if (!this.editing && this.revealedRow !== selectedRow) {
+      this.revealedRow = selectedRow;
+      this.scroll.scroll_to_item(selectedRow);
+    }
+
     return div().id('sticky-notes').relative().size_full().overflow_hidden().bg(t.canvas).text_color(t.foreground)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
@@ -378,23 +450,49 @@ export default class StickyNotes extends View {
       })
       .on_key_down((event, cx) => {
         const key = event.keystroke;
-        if (event.key === 'escape' || key === 'escape') { this.handleEscape(cx); cx.stop_propagation(); }
-        else if (this.editing && (key === 'cmd-enter' || key === 'cmd-w')) { this.closeEditor(cx); cx.stop_propagation(); }
-        else if (key === 'cmd-n') { this.newNote(cx); cx.stop_propagation(); }
+        const rawKey = event.key;
+        if (rawKey === 'escape' || key === 'escape') { this.handleEscape(cx); cx.stop_propagation(); return; }
+        if (this.editing) {
+          if (key === 'cmd-enter' || key === 'cmd-w') { this.closeEditor(cx); cx.stop_propagation(); }
+          else if (key === 'cmd-n') { this.newNote(cx); cx.stop_propagation(); }
+          return;
+        }
+        if (key === 'cmd-n') { this.newNote(cx); cx.stop_propagation(); return; }
+        if (rawKey === 'left' || rawKey === 'right' || rawKey === 'up' || rawKey === 'down'
+            || rawKey === 'home' || rawKey === 'end'
+            || (!event.modifiers?.control && !event.modifiers?.platform && !event.modifiers?.alt
+                && (rawKey === 'h' || rawKey === 'j' || rawKey === 'k' || rawKey === 'l'))) {
+          this.confirmDeleteId = null;
+          this.selectedIndex = moveGridSelection(this.selectedIndex, rawKey, totalCards, columns);
+          this.selectedNoteId = this.selectedIndex > 0 ? shown[this.selectedIndex - 1]?.id ?? null : null;
+          this.revealedRow = null;
+          cx.stop_propagation();
+          cx.notify();
+          return;
+        }
+        if (rawKey === 'enter' || rawKey === 'space') {
+          this.confirmDeleteId = null;
+          if (this.selectedIndex === 0) this.newNote(cx);
+          else if (selectedNote) this.openEditor(selectedNote, cx);
+          cx.stop_propagation();
+          return;
+        }
+        if ((rawKey === 'backspace' || rawKey === 'delete') && selectedNote) {
+          this.deleteSelected(selectedNote, cx);
+          cx.stop_propagation();
+        }
       })
       .child(v_flex().size_full()
         .child(h_flex().h(52).flex_none().px(24).gap(12).items_center().bg(t.chrome).border_b(1).border_color(t.border)
           .child(div().w(14).h(16).rounded(3).bg(COLORS[0]).border_t(4).border_color('#d4a72c'))
           .child(div().text_size(15).font_semibold().child('便签本'))
           .child(div().px(8).py(2).rounded(10).bg(t.selected).text_color(t.accent).text_size(11).child(`${shown.length} 张`))
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(this.message.startsWith('保存失败') ? t.blocked : t.dim)
-            .child(this.message || '保存在 ~/Documents · 文件名 = 首行 45 字 + 日期'))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(this.message.startsWith('保存失败') || this.message.startsWith('删除失败') || this.message.startsWith('再按一次') ? t.blocked : t.dim)
+            .child(this.message || '方向键选择 · Enter 打开 · Backspace 删除 · ⌘N 新建 · Esc 关闭'))
           .child(this.button('note-add', '＋ 新便签  ⌘N', cx => this.newNote(cx), { primary: true, enabled: !this.editing }))
           .when(Boolean(this.props.overlay), el => el.child(this.button('note-close', '关闭', () => closeOverlay(this.props.overlay), { enabled: !this.editing }))))
-        .child(div().id('note-grid').flex_1().min_h(0).overflow_y_scroll()
-          .child(div().flex().flex_wrap().gap(GAP).p(24).w_full()
-            .child(this.newCard(cardWidth, t))
-            .children(shown.map(note => this.card(note, cardWidth, t, note === this.editing)))))
+        .child(v_flex().id('note-grid').flex_1().min_h(0).p(24).gap(GAP).overflow_y_scrollbar().mode('always').track_scroll(this.scroll)
+          .children(rows))
         .when(this.loading, el => el.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(t.dim).child('正在读取便签…'))))
       .when(Boolean(this.editing && this.editor), el => el.child(this.editorLayer(t)));
   }

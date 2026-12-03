@@ -21,7 +21,8 @@ export function sessionLabel(agent, terminal, fallback = '', cache = null) {
   const app = agent.app ?? report?.app ?? agent.program?.key ?? '';
   const stamp = `${terminal?.created_ms ?? ''}:${app}`;
   const key = agent.address;
-  const title = valid(terminal?.title) || valid(agent.title)
+  const syncedTitle = clean(terminal?.labels?.['herdr.session-title'] ?? agent?.labels?.['herdr.session-title']);
+  const title = syncedTitle || valid(terminal?.title) || valid(agent.title)
     || (!report?.kind ? valid(report?.msg, true) : '');
   if (title) {
     if (cache && key) cache.set(key, { stamp, title });

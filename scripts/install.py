@@ -8,8 +8,11 @@ import shutil
 import subprocess
 import tempfile
 from agents_patch import patch_agents
+from agy_hooks_installer import sync_agy_hooks
 from cli_installer import sync_cli
 from keys_installer import install_keys
+from picker_patch import patch_picker
+from spaces_patch import patch_spaces
 from status_patch import patch_status
 from tabs_patch import patch_tabs
 
@@ -30,6 +33,7 @@ cli_args = parser.parse_args()
 repo_root = Path(__file__).resolve().parents[1]
 hopen_source = repo_root / "bin" / "hopen"
 hget_source = repo_root / "bin" / "hget"
+agy_title_sync_source = repo_root / "bin" / "herdr-agy-title-sync"
 
 if cli_args.sync_cli is not None:
     sync_cli(
@@ -39,6 +43,15 @@ if cli_args.sync_cli is not None:
     )
     sync_cli(
         hget_source,
+        include_remote=not cli_args.skip_remote_cli,
+        remote_targets=cli_args.sync_cli or None,
+    )
+    sync_cli(
+        agy_title_sync_source,
+        include_remote=not cli_args.skip_remote_cli,
+        remote_targets=cli_args.sync_cli or None,
+    )
+    sync_agy_hooks(
         include_remote=not cli_args.skip_remote_cli,
         remote_targets=cli_args.sync_cli or None,
     )
@@ -197,6 +210,35 @@ shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
 (agents_mod / 'main.js').write_text(patched_agents)
 subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
 
+spaces_mod = home / 'mods/compact-spaces'
+if not spaces_mod.exists():
+    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'spaces', 'as': 'compact-spaces'})], check=True)
+    shutil.copy2(spaces_mod / 'main.js', spaces_mod / 'upstream.js')
+    (spaces_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+elif not (spaces_mod / '.herdr-code-search-owned').exists():
+    raise SystemExit('compact-spaces name already taken; refusing to overwrite')
+else:
+    shutil.copytree(spaces_mod, backup / 'compact-spaces')
+patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
+shutil.copy2(source.parent / 'compact-spaces/sizing.js', spaces_mod / 'sizing.js')
+(spaces_mod / 'main.js').write_text(patched_spaces)
+subprocess.run(['herdr-app', 'check', str(spaces_mod)], check=True)
+
+picker_mod = home / 'mods/smart-picker'
+if not picker_mod.exists():
+    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'picker', 'as': 'smart-picker'})], check=True)
+    shutil.copy2(picker_mod / 'main.js', picker_mod / 'upstream.js')
+    (picker_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+elif not (picker_mod / '.herdr-code-search-owned').exists():
+    raise SystemExit('smart-picker name already taken; refusing to overwrite')
+else:
+    shutil.copytree(picker_mod, backup / 'smart-picker')
+patched_picker = patch_picker((picker_mod / 'upstream.js').read_text())
+shutil.copy2(source.parent / 'session-agents/names.js', picker_mod / 'names.js')
+shutil.copy2(source.parent / 'smart-picker/tab-label.js', picker_mod / 'tab-label.js')
+(picker_mod / 'main.js').write_text(patched_picker)
+subprocess.run(['herdr-app', 'check', str(picker_mod)], check=True)
+
 tabs_mod = home / 'mods/git-tabs'
 if not tabs_mod.exists():
     subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'tabs', 'as': 'git-tabs'})], check=True)
@@ -310,6 +352,18 @@ if agents_node and agents_node.get('content', {}).get('mod') == 'agents':
     agents_node['content']['mod'] = 'session-agents'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
+spaces_node = find(tree, 'spaces')
+if spaces_node and spaces_node.get('content', {}).get('mod') in ('spaces', 'compact-spaces'):
+    changed_spaces = False
+    if spaces_node['content'].get('mod') == 'spaces':
+        spaces_node['content']['mod'] = 'compact-spaces'
+        changed_spaces = True
+    if isinstance(spaces_node.get('min'), (int, float)) and spaces_node['min'] > 76:
+        spaces_node['min'] = 76
+        changed_spaces = True
+    if changed_spaces:
+        subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
 tabs_node = find(tree, 'tabs')
 if tabs_node and tabs_node.get('content', {}).get('mod') == 'tabs':
     tabs_node['content']['mod'] = 'git-tabs'
@@ -332,5 +386,7 @@ if tree.get('toast') in (None, '', 'toast'):
 subprocess.run(["herdr-app", "check", str(destination)], check=True)
 sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 sync_cli(hget_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
+sync_cli(agy_title_sync_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
+sync_agy_hooks(include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 print("Installed:", destination)
 print("Backup:", backup)

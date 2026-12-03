@@ -5,6 +5,6 @@
   "overlay": { "kind": "dialog", "width": 0.72, "height": 0.8 },
   "palette": [
     { "title": "快速打开文件 / Quick Open", "command": "mod.open", "args": { "name": "file-search" }, "words": "file filename fuzzy cmd p 文件名 模糊搜索" },
-    { "title": "切换标签页 / Go to a tab", "command": "mod.open", "args": { "name": "picker" }, "words": "tab space agent 标签页" }
+    { "title": "切换标签页 / Go to a tab", "command": "mod.open", "args": { "name": "smart-picker" }, "words": "tab space agent 标签页" }
   ]
 }
