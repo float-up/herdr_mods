@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix='herdr-file-search-') as temporary_bundl
     bundle = Path(temporary_bundle)
     for name in ('main.js', 'mod.json'):
         shutil.copy2(source.parent / 'file-search' / name, bundle / name)
-    for name in ('model.js', 'worker.py', 'rpc.py'):
+    for name in ('model.js', 'history.js', 'worker.py', 'rpc.py'):
         shutil.copy2(source / name, bundle / name)
     shutil.copy2(source / 'main.js', bundle / 'search-base.js')
     subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
@@ -240,6 +240,7 @@ else:
 for file in files_source.iterdir():
     if file.is_file():
         shutil.copy2(file, files_mod / file.name)
+shutil.copy2(source / 'history.js', files_mod / 'history.js')
 files_manifest_path = files_mod / 'mod.json'
 if files_manifest_path.exists():
     files_manifest = json.loads(files_manifest_path.read_text())

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
 import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
 import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-info.js';
@@ -45,6 +46,20 @@ function fixture(text = 'alpha beta alpha') {
   return { view, cx, timers, query: value => { query = value; },
     reads: () => reads, range: () => range, inputFocus: () => inputFocus };
 }
+
+test('file find history recomputes highlights and restores draft without moving focus', () => {
+  const f = fixture();
+  f.view.findHistory = new SearchHistory(['beta']);
+  f.cx.stop_propagation = () => {};
+  f.view.recallFindHistory(-1, f.cx);
+  assert.equal(f.view.findQuery, 'beta');
+  assert.equal(f.view.findMatches.length, 1);
+  assert.equal(f.range().start, 6);
+  f.view.recallFindHistory(1, f.cx);
+  assert.equal(f.view.findQuery, 'alpha');
+  assert.equal(f.view.findMatches.length, 2);
+  assert.equal(f.inputFocus(), 0);
+});
 
 test('opening find reads the editor once and repairs offsets after a pending edit', () => {
   const f = fixture('line one\nalpha');

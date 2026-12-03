@@ -23,6 +23,8 @@ import {
   buildBlameRows,
 } from './git-info.js';
 
+import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
+
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
@@ -152,6 +154,11 @@ export default class SearchFiles extends Files {
     if (!checking()) {
       super.init(props, cx);
       this.findInput = InputState.new({ placeholder: '在当前文件中查找…' });
+      this.findHistory = sessionHistory('file');
+      this.findInput.on('blur', () => this.findHistory.remember(this.findInput.value()));
+      cx.bind_keys(HISTORY_KEYS.map(([keystroke, command]) => ({
+        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+      })));
       this.findInput.on('change', (_ev, cx) => this.handleFindInputChange(cx));
       this.findInput.on('submit', (ev, cx) => this.stepFind(ev?.shift ? -1 : 1, cx));
       cx.timer.every(160, cx => this.syncCursorLine(cx));
@@ -209,6 +216,8 @@ export default class SearchFiles extends Files {
   }
 
   close() {
+    this.findHistory?.remember(this.findQuery);
+    this.findHistoryTimer?.cancel();
     this.clearBlameTimers();
     this.changeDebounceTimer?.cancel();
     this.changeDebounceTimer = null;
@@ -892,6 +901,7 @@ export default class SearchFiles extends Files {
 
   openFind(cx) {
     if (!this.file || !this.findInput) return;
+    if (!this.findOpen) this.findHistory?.reset();
     const text = this.currentSearchText();
     if (!this.blameMode && this.code) {
       try {
@@ -915,6 +925,8 @@ export default class SearchFiles extends Files {
   }
 
   closeFind(cx) {
+    this.findHistory?.remember(this.findQuery);
+    this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
     if (!this.findOpen) return;
     this.findOpen = false;
@@ -947,6 +959,11 @@ export default class SearchFiles extends Files {
     let nextQuery = '';
     try { nextQuery = this.findInput.value(); } catch { return; }
     if (nextQuery === this.findQuery) return;
+    this.findHistory?.edit(nextQuery);
+    this.findHistoryTimer?.cancel();
+    if (this.findHistory && nextQuery.trim()) {
+      this.findHistoryTimer = cx.timer.after(800, () => this.findHistory.remember(nextQuery));
+    }
     this.findQuery = nextQuery;
     this.cancelFindSearch();
 
@@ -1015,6 +1032,7 @@ export default class SearchFiles extends Files {
   }
 
   stepFind(delta, cx) {
+    this.findHistory?.remember(this.findQuery);
     if (!this.findOpen) {
       this.openFind(cx);
       return;
@@ -1050,6 +1068,16 @@ export default class SearchFiles extends Files {
     }
   }
 
+  recallFindHistory(direction, cx) {
+    const value = this.findInput.value(), next = this.findHistory.step(value, direction);
+    if (next !== value) {
+      this.findInput.set_value(next);
+      this.findInput.set_selected_range({ start: next.length, end: next.length });
+      this.handleFindInputChange(cx);
+    }
+    cx.stop_propagation();
+  }
+
   findBar(t, p) {
     if (!this.findOpen || !this.findInput) return null;
     const countText = this.findDebounceTimer ? '…' : formatMatchCount(this.findMatches, this.findIndex, {
@@ -1072,6 +1100,9 @@ export default class SearchFiles extends Files {
     return h_flex().id('files-find-bar').h(38).flex_none().px(10).gap(6).items_center()
       .bg(t.surface).border_b(1).border_color(t.border).text_size(12)
       .child(div().flex_1().min_w(100).h(26).rounded(6).overflow_hidden()
+        .key_context('SearchKeywordHistory').tooltip('↑ ↓ 搜索历史 · Enter / Shift+Enter 切换匹配')
+        .on_action('search-history.previous', (_ev, cx) => this.recallFindHistory(-1, cx))
+        .on_action('search-history.next', (_ev, cx) => this.recallFindHistory(1, cx))
         .bg(t.background).border_1()
         .border_color(this.findError ? alpha(p.redFill, 'aa') : noHit ? alpha(p.amberFill, '88') : t.border)
         .child(Input.new(this.findInput).w_full().h_full().text_size(12)))
