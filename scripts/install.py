@@ -29,7 +29,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes'], help='Install only this module without touching other modules, keys or layouts.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close'], help='Install only this module without touching other modules, keys or layouts.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -65,21 +65,21 @@ if cli_args.sync_cli is not None:
 
 source = repo_root / "mods" / "code-search"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
-if cli_args.only == 'sticky-notes':
-    notes_source = repo_root / 'mods/sticky-notes'
-    notes_destination = home / 'mods/sticky-notes'
+if cli_args.only:
+    notes_source = repo_root / 'mods' / cli_args.only
+    notes_destination = home / 'mods' / cli_args.only
     if notes_destination.exists() and not (notes_destination / '.herdr-code-search-owned').exists():
-        raise SystemExit('sticky-notes name already taken; refusing to overwrite')
+        raise SystemExit(f'{cli_args.only} name already taken; refusing to overwrite')
     subprocess.run(['herdr-app', 'check', str(notes_source)], check=True)
     backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     if notes_destination.exists():
-        shutil.copytree(notes_destination, backup / 'sticky-notes')
+        shutil.copytree(notes_destination, backup / cli_args.only)
     notes_destination.mkdir(parents=True, exist_ok=True)
     for name in ('model.js', 'mod.json', 'main.js'):
         shutil.copy2(notes_source / name, notes_destination / name)
     (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
     subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
-    print('Installed sticky-notes only; other modules, keys and layouts unchanged.')
+    print(f'Installed {cli_args.only} only; other modules, keys and layouts unchanged.')
     raise SystemExit(0)
 
 destination = home / "mods/code-search"
@@ -161,7 +161,7 @@ for name in ('main.js', 'model.js', 'downloader.js', 'mod.json'):
 subprocess.run(['herdr-app', 'check', str(dl_destination)], check=True)
 
 notes_source = source.parent / 'sticky-notes'
-notes_destination = home / 'mods/sticky-notes'
+notes_destination = home / 'mods' / cli_args.only
 subprocess.run(['herdr-app', 'check', str(notes_source)], check=True)
 if notes_destination.exists():
     if not (notes_destination / '.herdr-code-search-owned').exists():

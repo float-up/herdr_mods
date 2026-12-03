@@ -213,3 +213,5 @@ python3 scripts/benchmark.py <Herdr机器名> <绝对目录> include
 - **便签删除确认**：单击卡片选中、Enter/再次点击编辑；列表态 Delete/Backspace 或编辑器顶栏「删除」打开居中确认层，锁定便签 ID。Enter/确认按钮先保存最新内容到 `~/Documents/herdr_sticky_notes` 再移除索引卡片，保留本地文件，外部点击/Esc/取消仅撤销，取消后恢复原编辑器焦点；重复 Delete 和长按 Enter 不确认。正文删字键不拦截。删除任务排在已有保存后，保存失败保留文本与卡片；不要恢复旧版 2.5 秒双击删除逻辑。
 
 - 便签默认保存到 `~/Documents/herdr_sticky_notes/`，保存前 `mkdir -p` 自动创建；已有便签再次保存时迁入此目录，旧文件仅在内容未被外部修改时清理。删除卡片先保存并仅移除索引，不删除本地文件。
+
+- Agent 标签页关闭确认依据当前 `program` / 有效 Agent 状态判断；`program.shell=true` 优先排除，`pane.app` 可能在 quit 后保留（如 `codex`），不得仅凭该历史字段弹确认。同 Tab 其他分屏仍运行 Agent 时继续确认。可用 `python3 scripts/install.py --only scratch-close` 单独更新关闭保护。

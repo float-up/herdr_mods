@@ -7,7 +7,7 @@ import { isAgentTab } from '../mods/scratch-close/model.js';
 const source = readFileSync(new URL('../mods/scratch-close/main.js', import.meta.url), 'utf8')
   .replace(/^import .*;\n/gm, '').replace('export default class ScratchClose', 'class ScratchClose');
 
-function fixture({ agent = true, props = { overlay: 'launcher' } } = {}) {
+function fixture({ agent = true, paneSnapshot = [], props = { overlay: 'launcher' } } = {}) {
   const events = [], bindings = [], handlers = new Map();
   let tab = 'original';
   let tabs = [{ id: 'original', name: 'Agent task', active: true }, { id: 'other' }];
@@ -19,7 +19,7 @@ function fixture({ agent = true, props = { overlay: 'launcher' } } = {}) {
   const Controller = vm.runInNewContext(source + '\nScratchClose;', {
     View: class {}, isAgentTab, checking: () => false, modProps: () => props,
     focused: () => ({ tab, terminal: null }),
-    spaces: () => [{ active: true, tabs }], panes: () => [],
+    spaces: () => [{ active: true, tabs }], panes: () => paneSnapshot,
     agents: () => agent ? [{ tab: 'original' }] : [], terminals: () => [],
     openOverlay: spec => events.push({ type: 'open', spec }),
     closeOverlay: id => events.push({ type: 'dismiss', id }),
@@ -71,4 +71,13 @@ test('confirmation of a vanished tab never falls back to the currently focused t
   const f = fixture({ props: confirmProps }); f.removeOriginal(); f.focus('other');
   f.view.confirm();
   assert.equal(f.events.filter(e => e.type === 'run').length, 0);
+});
+
+test('Cmd-W routes a shell with a historical Codex app directly to the captured tab', () => {
+  const f = fixture({ agent: false, paneSnapshot: [
+    { tab: 'original', terminal: 'remote/t6', program: { shell: true, agent: false }, app: 'codex', status: null },
+  ] });
+  assert.deepEqual(f.events.map(e => e.type), ['dismiss', 'run']);
+  assert.equal(f.events[1].command, 'tab.close');
+  assert.equal(f.events[1].args.id, 'original');
 });
