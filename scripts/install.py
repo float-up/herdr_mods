@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from agents_patch import patch_agents
 from agy_hooks_installer import sync_agy_hooks
+from chrome_patch import patch_chrome
 from cli_installer import sync_cli
 from codex_copy_installer import sync_codex_copy
 from keys_installer import install_keys
@@ -161,7 +162,7 @@ for name in ('main.js', 'model.js', 'downloader.js', 'mod.json'):
 subprocess.run(['herdr-app', 'check', str(dl_destination)], check=True)
 
 notes_source = source.parent / 'sticky-notes'
-notes_destination = home / 'mods' / cli_args.only
+notes_destination = home / 'mods/sticky-notes'
 subprocess.run(['herdr-app', 'check', str(notes_source)], check=True)
 if notes_destination.exists():
     if not (notes_destination / '.herdr-code-search-owned').exists():
@@ -251,9 +252,23 @@ elif not (spaces_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(spaces_mod, backup / 'compact-spaces')
 patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
-shutil.copy2(source.parent / 'compact-spaces/sizing.js', spaces_mod / 'sizing.js')
+for name in ('sizing.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
+    shutil.copy2(source.parent / 'compact-spaces' / name, spaces_mod / name)
 (spaces_mod / 'main.js').write_text(patched_spaces)
 subprocess.run(['herdr-app', 'check', str(spaces_mod)], check=True)
+
+chrome_mod = home / 'mods/sidebar-chrome'
+if not chrome_mod.exists():
+    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'workspace-chrome', 'as': 'sidebar-chrome'})], check=True)
+    shutil.copy2(chrome_mod / 'main.js', chrome_mod / 'upstream.js')
+    (chrome_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+elif not (chrome_mod / '.herdr-code-search-owned').exists():
+    raise SystemExit('sidebar-chrome name already taken; refusing to overwrite')
+else:
+    shutil.copytree(chrome_mod, backup / 'sidebar-chrome')
+patched_chrome = patch_chrome((chrome_mod / 'upstream.js').read_text())
+(chrome_mod / 'main.js').write_text(patched_chrome)
+subprocess.run(['herdr-app', 'check', str(chrome_mod)], check=True)
 
 picker_mod = home / 'mods/smart-picker'
 if not picker_mod.exists():
@@ -295,7 +310,7 @@ elif not (status_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(status_mod, backup / 'remote-status')
 patched_status = patch_status((status_mod / 'upstream.js').read_text())
-for name in ('metrics.js', 'monitor.js'):
+for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg'):
     shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
 (status_mod / 'main.js').write_text(patched_status)
 subprocess.run(['herdr-app', 'check', str(status_mod)], check=True)
@@ -394,6 +409,21 @@ if spaces_node and spaces_node.get('content', {}).get('mod') in ('spaces', 'comp
         changed_spaces = True
     if changed_spaces:
         subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+changed_chrome = False
+for chrome_id in ('brand', 'sidebar-footer'):
+    chrome_node = find(tree, chrome_id)
+    if chrome_node and chrome_node.get('content', {}).get('mod') == 'workspace-chrome':
+        chrome_node['content']['mod'] = 'sidebar-chrome'
+        changed_chrome = True
+footer_node = find(tree, 'sidebar-footer')
+if footer_node and footer_node.get('content', {}).get('mod') == 'sidebar-chrome':
+    size = footer_node.get('size')
+    if isinstance(size, dict) and size.get('px') in (60, 69):
+        size['px'] = 64
+        changed_chrome = True
+if changed_chrome:
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 tabs_node = find(tree, 'tabs')
 if tabs_node and tabs_node.get('content', {}).get('mod') == 'tabs':
