@@ -1,9 +1,11 @@
 import { Core, KIND } from './core.js';
 import { readWorkspace } from './workspace.js';
 import { StringDecoder } from 'node:string_decoder';
+import { Features } from './features.js';
 
-export function bridge(ws, { coreFactory = () => new Core(), expires }) {
+export function bridge(ws, { coreFactory = () => new Core(), expires, notes }) {
   const core = coreFactory();
+  const features = new Features(coreFactory, notes);
   const streams = new Map();
   const eventDecoder = new StringDecoder('utf8');
   let eventsChannel, eventText = '', refreshTimer, publishTimer, refreshing = false, dirty = false, closed = false;
@@ -109,6 +111,14 @@ export function bridge(ws, { coreFactory = () => new Core(), expires }) {
       msg = JSON.parse(data.toString());
       await ready;
       if (closed) return;
+      if (msg.type === 'feature') {
+        if (typeof msg.id !== 'string' || msg.id.length > 80) throw new Error('Invalid request ID');
+        try {
+          const value = await features.call(msg.op, msg.params || {});
+          send({ type: 'feature', id: msg.id, value });
+        } catch (error) { send({ type: 'feature', id: msg.id, error: error.message, code: error.code }); }
+        return;
+      }
       if (msg.type === 'refresh') { scheduleRefresh(); return; }
       if (msg.type === 'attach') {
         if (attaching || streams.size >= 8) throw new Error('At most eight terminal panes can be attached');
@@ -150,6 +160,7 @@ export function bridge(ws, { coreFactory = () => new Core(), expires }) {
     closed = true;
     clearTimeout(expiryTimer); clearTimeout(refreshTimer); clearTimeout(publishTimer); clearInterval(heartbeat);
     core.close();
+    features.close();
   });
   ws.on('error', () => ws.terminate());
 }

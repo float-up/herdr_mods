@@ -8,6 +8,7 @@ import { sessionLabel } from '../../mods/session-agents/names.js';
 import { agentGroups } from './navigation.js';
 import { initSidebar } from './sidebar.js';
 import { icon } from './icons.js';
+import { FeatureUI } from './features.js';
 
 const $ = id => document.getElementById(id);
 let authenticated = false, authChanged = false, socket, retry, retryCount = 0, snapshot, spaceId, tabId, directTerminal;
@@ -58,6 +59,16 @@ const immersive = new Immersive({
     updateGate();
   },
 });
+function featureContext() {
+  const terminal = snapshot?.terminals.find(t => t.address === (directTerminal || activePane?.address));
+  const space = snapshot?.spaces.find(s => s.id === spaceId);
+  const address = terminal?.address || '';
+  const on = address.includes('/') ? address.slice(0, address.lastIndexOf('/')) : terminal ? null : space?.machine || null;
+  const root = terminal?.foreground?.cwd || terminal?.cwd || space?.folder;
+  if (!root?.startsWith('/')) throw new Error('当前会话没有可用目录');
+  return { root, on, space: space?.id, tab: tabId };
+}
+const featureUI = new FeatureUI({ send, connected: () => immersive.ready && socket?.readyState === WebSocket.OPEN, context: featureContext, notice });
 
 function updateGate() {
   const error = unsupportedReason();
@@ -105,6 +116,7 @@ function connect() {
       return;
     }
     const msg = JSON.parse(event.data);
+    if (msg.type === 'feature') { featureUI.receive(msg); return; }
     if (msg.type === 'workspace') { snapshot = msg.value; renderNavigation(); }
     else if (msg.type === 'attached') {
       const pane = pending.get(msg.request); pending.delete(msg.request); attaching = false;
@@ -127,7 +139,7 @@ function connect() {
   };
   ws.onclose = async event => {
     if (socket !== ws) return;
-    socket = null; clearPanes(); pending.clear(); attaching = false;
+    socket = null; featureUI.disconnect(); clearPanes(); pending.clear(); attaching = false;
     $('connection').textContent = '连接断开 · 正在重连';
     if (event.code === 4001) {
       authenticated = false; immersive.block('登录已过期，请重新输入密钥。'); return;
@@ -142,6 +154,7 @@ function connect() {
   ws.onerror = () => { $('connection').textContent = '连接失败'; };
 }
 function disconnect() {
+  featureUI.disconnect();
   clearTimeout(retry); retry = null;
   clearPanes();
   const ws = socket; socket = null; ws?.close();
@@ -349,6 +362,10 @@ function handleKey(event, pane = activePane) {
   const mod = /Mac/.test(navigator.platform) ? event.metaKey : event.ctrlKey;
   const inTerminal = event.target?.closest?.('.xterm');
   const key = event.key.toLowerCase();
+  try {
+    if (featureUI.key(event, mod)) { handled.add(event); event.preventDefault(); event.stopPropagation(); return true; }
+  } catch (error) { notice(error.message); event.preventDefault(); return true; }
+  if (event.target?.closest?.('#files-panel, #code-search-dialog, #notes-dialog')) return false;
   let action;
   if (mod && key === 'k' && !event.shiftKey) action = showPicker;
   else if (mod && key === 'f') action = () => { if (pane) { pane.find.hidden = false; pane.input.focus(); pane.input.select(); } };

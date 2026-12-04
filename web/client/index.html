@@ -36,14 +36,16 @@
         <div id="sidebar-resize" class="resize-handle" role="separator" tabindex="0" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar-sections" title="左右拖动调整宽度 · 双击重置"></div>
       </aside>
       <section class="work">
-        <header class="toolbar"><div id="tabs" role="tablist" aria-label="标签页"></div><button id="refresh" class="icon-button" title="重新加载会话" aria-label="重新加载会话"></button></header>
+        <header class="toolbar"><div id="tabs" role="tablist" aria-label="标签页"></div><div id="feature-actions"><button id="open-file-search" title="⌘/Ctrl P">文件搜索</button><button id="open-search" title="⌘/Ctrl Shift F">搜索</button><button id="open-files" title="⌘/Ctrl Shift E">Files</button><button id="open-notes" title="⌘/Ctrl Shift N">便签</button><button id="open-changes" title="⌘/Ctrl Shift G">Changes</button></div><button id="refresh" class="icon-button" title="重新加载会话" aria-label="重新加载会话"></button></header>
         <div class="breadcrumb"><span id="location">选择一个工作空间</span><span id="connection">连接中…</span></div>
-        <section id="terminal-area" aria-label="终端工作区"></section>
+        <div id="work-content"><section id="terminal-area" aria-label="终端工作区"></section><section id="changes-panel" hidden aria-label="Git 改动"></section><aside id="files-panel" hidden aria-label="Files 面板"></aside></div>
         <footer><span id="host">Herdr Core</span><span>⌘/Ctrl K 切换会话 <span class="divider">│</span> ⌘/Ctrl F 查找 <span class="divider">│</span> 长按 Esc 退出全屏</span></footer>
       </section>
       <div id="notice" role="status" hidden></div>
+      <dialog id="notes-dialog" aria-label="便签本"></dialog>
+      <dialog id="code-search-dialog" aria-label="代码与文件搜索"></dialog>
       <dialog id="picker"><div class="dialog-header">切换会话 <button class="close-dialog">Esc</button></div><input id="session-query" placeholder="搜索终端标题、目录或地址…" aria-label="搜索会话" /><div id="session-results"></div></dialog>
-      <dialog id="help-dialog"><div class="dialog-header">快捷键 <button class="close-dialog">Esc</button></div><dl><dt>切换会话</dt><dd>⌘ / Ctrl K</dd><dt>终端内查找</dt><dd>⌘ / Ctrl F</dd><dt>上一个 / 下一个标签页</dt><dd>Ctrl Shift [ / ]</dd><dt>复制选区</dt><dd>⌘ C / Ctrl Shift C</dd><dt>粘贴</dt><dd>⌘ V / Ctrl Shift V</dd><dt>关闭网页浮层</dt><dd>Esc</dd><dt>退出全屏</dt><dd>长按 Esc</dd></dl><p>网页焦点独立；现有终端与桌面端共享。新标签、关闭终端及原生 mod 的迁移将在后续版本提供。</p></dialog>
+      <dialog id="help-dialog"><div class="dialog-header">快捷键 <button class="close-dialog">Esc</button></div><dl><dt>文件搜索 / 代码搜索</dt><dd>⌘/Ctrl P / ⇧F</dd><dt>Files / Git Changes</dt><dd>⌘/Ctrl ⇧E / ⇧G</dd><dt>保存文件 / 便签本</dt><dd>⌘/Ctrl S / ⇧N</dd><dt>切换会话</dt><dd>⌘ / Ctrl K</dd><dt>终端内查找</dt><dd>⌘ / Ctrl F</dd><dt>上一个 / 下一个标签页</dt><dd>Ctrl Shift [ / ]</dd><dt>复制选区</dt><dd>⌘ C / Ctrl Shift C</dd><dt>粘贴</dt><dd>⌘ V / Ctrl Shift V</dd><dt>关闭网页浮层</dt><dd>Esc</dd><dt>退出全屏</dt><dd>长按 Esc</dd></dl><p>网页焦点独立；现有终端与桌面端共享。Files、搜索、Changes、便签已接入；新标签和关闭终端仍未迁移。</p></dialog>
     </main>
     <script type="module" src="/main.js"></script>
   </body>

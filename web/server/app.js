@@ -6,13 +6,13 @@ import { WebSocketServer } from 'ws';
 import { Auth } from './auth.js';
 import { bridge } from './bridge.js';
 
-export function createApp({ key, origin, dist, tls, coreFactory, sessionTTL }) {
+export function createApp({ key, origin, dist, tls, coreFactory, sessionTTL, notes }) {
   const url = new URL(origin);
   if (url.origin !== origin || !['http:', 'https:'].includes(url.protocol)) throw new Error('HERDR_WEB_ORIGIN must be an exact http(s) origin');
   if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Remote browser access requires an HTTPS origin');
   const auth = new Auth(key, { ttl: sessionTTL });
   const secure = url.protocol === 'https:';
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024, perMessageDeflate: false });
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024, perMessageDeflate: false });
   const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
   const headers = {
     'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -65,7 +65,7 @@ export function createApp({ key, origin, dist, tls, coreFactory, sessionTTL }) {
     }
     sockets.handleUpgrade(req, socket, head, ws => {
       ws.sessionToken = session.token;
-      bridge(ws, { coreFactory, expires: session.expires });
+      bridge(ws, { coreFactory, expires: session.expires, notes });
     });
   });
   server.requestTimeout = 10000;

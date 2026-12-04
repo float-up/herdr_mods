@@ -2,11 +2,11 @@
 
 连接当前 Herdr Core 的独立网页客户端。Node.js 服务运行在安装 Herdr 的机器上，复用已有本机/SSH 终端；桌面 App 与网页的焦点、弹窗和选中标签相互独立。
 
-这是会话终端客户端首版，并非全部原生 mod 的网页移植。
+当前已迁移终端、Files、代码/文件搜索、Git Changes 与便签的主要工作流，仍不是全部原生 mod 的等价移植。
 
 ## 启动
 
-需要 Node.js **22.12+**、PATH 中可用的 `hc`、桌面 Chrome / Chromium 系列浏览器。终端协议已在 core **0.1.23** 上实测；较旧版本通过握手检测，其他 Chromium 浏览器需自行验证键位。
+需要 Node.js **22.12+**、PATH 中可用的 `hc`、桌面 Chrome / Chromium 系列浏览器。Files 需要目标机器有 Python 3；搜索另需 rg，Git 功能需 git；不安装远端插件。终端协议已在 core **0.1.23** 上实测；较旧版本通过握手检测，其他 Chromium 浏览器需自行验证键位。
 
 ```sh
 cd web
@@ -34,16 +34,31 @@ npm start
 | 全部会话 | ⌘/Ctrl K 按标题、路径、地址筛选，最多显示 100 条 |
 | 终端查找 | ⌘/Ctrl F，Enter / ↑ / ↓ 跳转，Esc 返回终端 |
 | 标签页切换 | 点击标签，或 Ctrl Shift [ / ] |
+| Files | ⌘/Ctrl Shift E；目录浏览、隐藏文件开关、CodeMirror 编辑、行号/语法、⌘/Ctrl S 原子保存；未保存离开确认、外部冲突重新加载/强制覆盖 |
+| 文件内查找 | Files 内 ⌘/Ctrl F，基于未保存文本；大小写、全词、正则与循环跳转 |
+| 文件搜索 | ⌘/Ctrl P；路径/名称模糊匹配，空输入不枚举，最多 200 个候选 |
+| 代码搜索 | ⌘/Ctrl Shift F；大小写/全词/正则、包含/排除 glob、隐藏/ignore 开关；按文件分组，点击/Enter 打开 Files 定位 |
+| Git Changes | ⌘/Ctrl Shift G；工作区暂存/未暂存/未跟踪分组、基于 merge-base 的分支改动、基线切换、隐藏未跟踪、虚拟 Diff/行内高亮与全文跳转 |
+| 当前行 Blame | Files 顶栏 Blame；按当前光标行查询，展示作者/提交，按需解析 GitHub PR 或 GitLab/兼容仓库 MR 链接 |
+| 便签 | ⌘/Ctrl Shift N；按 Space 卡片展示，⌘/Ctrl N 新建，Esc/⌘W/⌘Enter 关闭编辑器并保存；移除确认后保留文件 |
 | 断线 | 1–15 秒退避重连，重新读取快照并 attach 同一终端，不重启任务 |
 | 退出 | 退出全屏、关闭网页或停止服务仅断开客户端 |
 
-首版不提供新建/关闭/调整空间结构，不迁移 Files、文件编辑保存、代码搜索、Git Changes、便签、通知信箱、hopen/hget。原生 mod pane 显示明确的未迁移提示，不执行 GPUI 脚本。系统通知、图片粘贴、Kitty 图形/特殊键盘协议与桌面端的全部一致性尚未验证。xterm 自动回复当前与普通输入共用 DATA；未使用私有 xterm API 区分自动回复。
+尚未迁移新建/关闭/调整空间结构、临时终端、通知信箱、远端资源监控、hopen/hget 事件消费和下载。Blame 当前是手动查询光标行，未迁移整页逐行视图/自动光标跟踪。原生 mod pane 仍显示未迁移提示，可通过网页顶栏打开对应功能。系统通知、图片粘贴、Kitty 图形/特殊键盘协议与桌面端的全部一致性尚未验证。xterm 自动回复当前与普通输入共用 DATA；未使用私有 xterm API 区分自动回复。
+
+Files 与搜索打开时固定机器、目录及空间，不随之后终端焦点变化。目录按需枚举，最多 1,500 项；编辑上限 1 MiB、UTF-8 普通文件，保留 CRLF 和权限/软链接。保存通过 `machine.exec` 的 stdin 传文本，以 SHA-256 检查原内容，同目录临时文件再原子替换；本服务同一路径写入串行。外部进程与最终替换间仍有极短的竞争窗口，属于文件系统无跨进程条件替换原语的限制。断线/退出全屏保留当前网页内未保存编辑，刷新/关闭网页会提示离开；未将源码草稿写入持久状态。语法包首次打开文件才加载（JS/TS、Python、C/C++、JSON、Markdown）。
+
+搜索复用原生 Python worker/RPC：800ms 防抖、Enter 立即执行、25 秒扫描、2,000 行/2 MiB 总内容结果、单文件 2 MiB、160 行一批、两次 poll 至少 180ms、空输入/关闭取消任务。rg 0.10 参数兼容；有超时/截断提示。文件名模式按有界 top 200 替换快照，按路径选择。结果/源码不落盘，无索引或后台常驻搜索进程。查询历史与最近文件暂未迁移。
+
+Changes 的 Git 读取沿用禁 optional locks/fsmonitor/autoRefreshIndex，路径走 argv 与 literal pathspec，无后台轮询，不提供 Git 暂存/提交写操作。Diff 最多 4,000 行；大输出拒绝显示不完整结果。分支筛选“仅已提交”沿用原模块的文件级语义，带本地改动的文件整体归入“本地”。
+
+便签文件保存在运行 Node 服务的机器 `~/Documents/herdr_sticky_notes/`，使用首行 45 字和日期命名、避重名，外部冲突另存；最多 300 张、单张 128 KiB。网页索引独立存放在 `HERDR_APP_HOME/data/sticky-notes-web/index.json`（默认 `~/.config/herdr-app`），不与原生 App 的便签索引双向合并。改标题另存时保留旧文件，清空和移除卡片也保留已保存文件。正常关闭编辑器/便签本时保存；意外断网/退出全屏仅保留网页内文本，恢复全屏后可以继续，尚无服务端崩溃草稿恢复。
 
 界面采用石墨灰底色与低饱和绿色选中态，提供线条图标、会话搜索入口、独立滚动的 Spaces/Agents 区域和紧凑终端边框。侧栏尺寸仅保存到浏览器 localStorage，不写入 Herdr 配置、不保存终端内容。Space 分组按机器限定的 ID 判断，不按名称或 cwd 猜测。
 
 同时查看同一终端时，core 按最后活动 viewer 决定终端尺寸。网页获得焦点或输入时可能触发桌面端同一终端重排，这是共享 PTY 的行为。每个浏览器连接最多显示 8 个终端，每个终端保留 5,000 行浏览器滚动历史、初次请求 1,500 行 core 历史。
 
-全屏锁定不意味着能接管操作系统保留键。未实现的 ⌘/Ctrl W、N、T、R、L、P、S 等浏览器冲突操作会在收到事件时被拦截并提示。操作系统截获的组合键无法保证送达网页。Chrome 扩展也可能影响快捷键。
+全屏锁定不意味着能接管操作系统保留键。除已接入 Files/搜索/便签上下文的键位外，未实现的 ⌘/Ctrl W、N、T、R、L 等浏览器冲突操作会在收到事件时被拦截并提示。操作系统截获的组合键无法保证送达网页。Chrome 扩展也可能影响快捷键。
 
 ## 从另一台电脑访问
 
@@ -87,8 +102,8 @@ npm run test:browser          # 本机已安装 Google Chrome
 npm run test:browser:headed   # 可见浏览器手动观察
 ```
 
-浏览器测试启动独立 core session、独立 socket/XDG 目录与 Python 回显终端，覆盖真实 Chrome 全屏/键盘锁定、认证拒绝、输入输出、400 KB 连续输出流控、WebSocket 故障重连、退出全屏和锁定失败，以及侧栏横纵拖拽、尺寸恢复、分组折叠/跳转与窄屏布局。测试不会操作用户现有终端。测试截图写入 gitignored `artifacts/`。
+浏览器测试启动独立 core session、独立 socket/XDG 目录与 Python 回显终端，覆盖真实 Chrome 全屏/键盘锁定、认证拒绝、输入输出、400 KB 连续输出流控、WebSocket 故障重连、退出全屏和锁定失败，以及侧栏横纵拖拽、尺寸恢复、分组折叠/跳转与窄屏布局，文件搜索→打开→编辑→保存/冲突、全文搜索、Git 两种视图和便签保存/移除。文件测试覆盖 CRLF、特殊路径、权限、软链接、超限和并发冲突。测试不会操作用户现有终端。测试截图写入 gitignored `artifacts/`。
 
 `server/core.js` 实现 [herdr-core generation 1 framed 协议](https://github.com/herdrdev/herdr-core/blob/main/schema/README.md)，通过 `hc connect` 接入，无 shell 命令拼接。`server/bridge.js` 将受限的 viewer 操作转接 WebSocket；状态事件在内存合并，文档变更/重连时才重读布局，没有周期性轮询。网页端在本地绘制界面，不调用 `herdr-app do`，不更改 App 焦点，也不直接改写其配置文件。
 
-构建通过仓库相对路径复用 `mods/session-agents/names.js`，其余原生业务逻辑可在后续迁移阶段逐项复用。`web/` 需要与仓库一起保留，不能单独复制源码目录后构建。
+构建通过仓库相对路径复用 Agent 标题、Git Diff/分组、Blame/MR、便签命名与搜索高亮/列号逻辑；服务端读取仓库内搜索 worker/RPC 并按次携带到目标机器。`web/` 需要与仓库一起保留，不能单独复制源码目录后构建。

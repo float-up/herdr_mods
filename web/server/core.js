@@ -102,7 +102,7 @@ export class Core extends EventEmitter {
         reject(new Error(`Core request timed out: ${method}`));
         // A late attach could otherwise leave an unowned viewer taking input.
         this.close(new Error('Core request timed out'));
-      }, 15000);
+      }, method === 'machine.exec' ? Math.min(65000, ((params.timeout || 12) + 5) * 1000) : 15000);
       this.pending.set(id, { resolve, reject, accept, timer });
       const data = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
       if (this.framed) this.send(0, KIND.DATA, data);

@@ -4,7 +4,7 @@
 
 已在 Herdr App 0.1.18、远端 core 0.1.22、Linux ripgrep 0.10.0 上验证。
 
-新增独立 [Herdr Web 子项目](web/README.md)：Node.js 服务提供密钥登录，网页仅允许桌面 Chromium **全屏 + Keyboard Lock** 模式，连接同一批本机/SSH 终端和 Agent。首版包含现有 Spaces、Tabs、分屏展示、会话切换、终端查找与断线重连；尚未迁移 Files、代码搜索、Git Changes 等原生 mod。它不修改 App 的布局或焦点，不由 mod 安装器部署。
+新增独立 [Herdr Web 子项目](web/README.md)：Node.js 服务提供密钥登录，网页仅允许桌面 Chromium **全屏 + Keyboard Lock** 模式，连接同一批本机/SSH 终端和 Agent。已包含现有 Spaces、Tabs、分屏、会话切换、断线重连，以及 Files 编辑/CAS 保存、代码/文件搜索、Git Changes、当前行 Blame 和按 Space 的便签；具体迁移边界见子项目说明。它不修改 App 的布局或焦点，不由 mod 安装器部署。
 
 ## 功能概览与快捷键
 
