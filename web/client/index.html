@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Herdr Web</title>
+  </head>
+  <body>
+    <section id="gate" aria-labelledby="gate-title">
+      <div class="gate-card">
+        <div class="brand-mark">h<span>erd</span>r<span class="brand-dot">●</span></div>
+        <p class="eyebrow">YOUR WORKSPACE, CONNECTED</p>
+        <h1 id="gate-title">全屏沉浸工作区</h1>
+        <p id="gate-message" role="alert">普通窗口模式不可用。请验证密钥，并进入全屏沉浸模式。</p>
+        <form id="login-form">
+          <label for="key">访问密钥</label>
+          <input id="key" name="key" type="password" autocomplete="current-password" required placeholder="输入服务端配置的访问密钥" />
+          <button type="submit" class="primary">验证密钥 <span>→</span></button>
+        </form>
+        <button id="enter" class="primary" hidden>进入全屏沉浸模式 <span>↗</span></button>
+        <p class="gate-hint">仅支持桌面 Chrome / Chromium 系列浏览器<br />退出全屏将断开网页连接，终端任务继续运行。</p>
+      </div>
+      <span class="gate-footer">HERDR WEB · PRIVATE WORKSPACE</span>
+    </section>
+    <main id="workspace" hidden inert>
+      <aside class="sidebar">
+        <div class="sidebar-brand">herdr<span>web</span><button id="logout" title="退出登录" aria-label="退出登录">⇥</button></div>
+        <div class="section-title">SPACES <span id="space-count"></span></div>
+        <nav id="spaces" aria-label="工作空间"></nav>
+        <div class="section-title agents-title">AGENTS <span id="agent-count"></span></div>
+        <nav id="agents" aria-label="Agent 会话"></nav>
+        <div class="sidebar-bottom"><span class="dot"></span> 沉浸模式 <button id="help" title="快捷键">⌘</button></div>
+      </aside>
+      <section class="work">
+        <header class="toolbar"><div id="tabs" role="tablist" aria-label="标签页"></div><button id="refresh" title="重新加载会话" aria-label="重新加载会话">↻</button></header>
+        <div class="breadcrumb"><span id="location">选择一个工作空间</span><span id="connection">连接中…</span></div>
+        <section id="terminal-area" aria-label="终端工作区"></section>
+        <footer><span id="host">Herdr Core</span><span>⌘/Ctrl K 切换会话 <span class="divider">│</span> ⌘/Ctrl F 查找 <span class="divider">│</span> 长按 Esc 退出全屏</span></footer>
+      </section>
+      <div id="notice" role="status" hidden></div>
+      <dialog id="picker"><div class="dialog-header">切换会话 <button class="close-dialog">Esc</button></div><input id="session-query" placeholder="搜索终端标题、目录或地址…" aria-label="搜索会话" /><div id="session-results"></div></dialog>
+      <dialog id="help-dialog"><div class="dialog-header">快捷键 <button class="close-dialog">Esc</button></div><dl><dt>切换会话</dt><dd>⌘ / Ctrl K</dd><dt>终端内查找</dt><dd>⌘ / Ctrl F</dd><dt>上一个 / 下一个标签页</dt><dd>Ctrl Shift [ / ]</dd><dt>复制选区</dt><dd>⌘ C / Ctrl Shift C</dd><dt>粘贴</dt><dd>⌘ V / Ctrl Shift V</dd><dt>关闭网页浮层</dt><dd>Esc</dd><dt>退出全屏</dt><dd>长按 Esc</dd></dl><p>网页焦点独立；现有终端与桌面端共享。新标签、关闭终端及原生 mod 的迁移将在后续版本提供。</p></dialog>
+    </main>
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>

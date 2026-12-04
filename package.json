@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "web:build": "npm --prefix web run build",
+    "web:start": "npm --prefix web start",
+    "web:test": "npm --prefix web test",
     "test": "python3 -m unittest discover -s tests -v && node --test tests/*.test.js",
     "install-mod": "python3 scripts/install.py",
     "sync-cli": "python3 scripts/install.py --sync-cli"

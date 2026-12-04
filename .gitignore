@@ -4,6 +4,10 @@ artifacts/
 .DS_Store
 .env
 .env.local
+web/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/
 # Generated from the installed Herdr version by herdr-app check.
 mods/**/gpui-kit.d.ts
 mods/**/herdr.d.ts

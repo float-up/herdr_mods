@@ -38,6 +38,8 @@ python3 scripts/install.py --only sticky-notes     # 另支持 scratch-close、f
 
 ## 原生 GPUI 约束
 
+`web/` 是独立的 Node.js + Chromium 网页客户端，不适用本节 GPUI 运行时限制。它通过 `hc connect` generation 1 framed 协议复用 core，浏览器工作区必须全屏且 Keyboard Lock 成功；退出全屏立即断开 viewer，禁止结束终端任务。App 的焦点/弹窗不同步。浏览器测试必须使用独立 `HC_SESSION`、socket 和 XDG 目录，不向用户已有终端写测试输入，不停止用户 core。Web 依赖和构建独立于 mod 安装器；新增浏览器能力要更新 `web/README.md` 的支持范围。
+
 - 没有 DOM、CSS、浏览器或 Node 运行时；使用 `cx.timer` / `cx.sleep`，不用 `setTimeout`。属性优先从 `herdr.props()` 读取，`init` 参数可能为空。
 - 不跨回调保存 `cx`；输入/编辑器状态在 init 或有效回调创建，不在 render 分配。`checking()` 下不启动实际任务。
 - 虚拟行 renderer 在布局阶段执行，不能注册点击事件；在列表上使用 `on_item_click((key, cx) => ...)`，key 是字符串。列表必须有明确高度，尺寸与 `settings().zoom` 保持一致。
