@@ -123,3 +123,41 @@ dl { display: grid; grid-template-columns: 1fr 1fr; gap: 17px; padding: 10px; }d
 #spaces, #agents, #session-results { scrollbar-width: thin; scrollbar-color: #424e53 transparent; }
 @media(max-width: 850px) { footer > span:last-child { display: none; } .work { padding: 6px 7px 0; } .agent-state { display: none; } }
 @media(max-height: 600px) { .sidebar-brand { height: 48px; } #quick-switch { margin-bottom: 8px; } .gate-card { padding: 22px 30px; } .brand-mark { margin-bottom: 24px; } .gate-footer { display: none; } }
+.secondary { width: 100%; margin-top: 12px; padding: 12px; border: 1px solid #4a5b50; color: #c7dbcc; }
+#profile-picker { display: grid; gap: 7px; margin-top: 18px; color: var(--muted); font-size: 11px; }
+#connection-profile { padding: 8px; background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 6px; }
+#mobile-bar { display: none; }
+#touch-keys { display: flex; gap: 5px; padding: 6px 0; }
+#touch-keys button { padding: 6px 10px; border: 1px solid var(--line); color: #b6c9bd; font-size: 11px; }
+#touch-keys #close-terminal { margin-left: auto; color: #dcae9d; }
+#touch-keys [data-key] { display: none; }
+.limited-mode #touch-keys [data-key] { display: block; }
+.limited-mode #mode-label { color: #d9bf88; }
+@media(max-width: 680px) {
+  #workspace { height: 100dvh; }
+  .sidebar { display: none; }
+  .show-mobile-sidebar .sidebar { display: flex; position: absolute; top: 42px; bottom: 0; left: 0; width: min(85vw, 330px); z-index: 20; box-shadow: 14px 0 40px #0009; }
+  #sidebar-resize { display: none; }
+  #mobile-bar { display: flex; align-items: center; justify-content: space-between; min-height: 36px; font-size: 10px; color: var(--muted); }
+  #mobile-bar button { padding: 8px 6px; color: var(--text); }
+  .toolbar { flex-wrap: wrap; height: auto; min-height: 78px; gap: 3px; }
+  #tabs { flex-basis: calc(100% - 40px); order: 0; }
+  #refresh { order: 1; }
+  #feature-actions { order: 2; width: 100%; justify-content: space-between; }
+  #feature-actions button { padding: 7px 9px; font-size: 11px; }
+  #files-panel { position: absolute; inset: 128px 7px 67px; width: auto; z-index: 10; }
+  #changes-panel .changes-files { min-width: 115px; width: 37%; }
+  .diff-line { width: 28px; }
+  .diff-tools .open-full { font-size: 9px; }
+  .split { flex-direction: column; }
+  .gate-card { padding: 25px; width: calc(100vw - 28px); }
+  .gate-footer { display: none; }
+  #touch-keys { gap: 3px; flex-wrap: wrap; }
+  #touch-keys button { padding: 8px; font-size: 11px; }
+  #touch-keys #close-terminal { font-size: 10px; padding: 6px; }
+  dialog { width: 94vw; }
+  .note-edit { inset: 8% 4%; padding: 12px; }
+  .note-edit-actions span { display: none; }
+  .search-flags { flex-wrap: wrap; gap: 8px; }
+  .tab { min-width: 80px; max-width: 180px; }
+}

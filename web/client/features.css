@@ -72,3 +72,11 @@ mark { background: #af874852; color: #ffe3a5; }
 .note-edit textarea { flex: 1; min-height: 0; width: 100%; resize: none; background: #161d19; color: #d5e5d2; border: 1px solid #435441; border-radius: 8px; padding: 20px; font: 15px/1.8 inherit; outline: none; }
 .note-edit-actions { display: flex; align-items: center; gap: 10px; font-size: 10px; color: #95a591; }.note-edit-actions span { flex: 1; }.note-edit-actions button, .note-confirm button { padding: 7px; background: #b9dcb718; color: #cee5c8; }
 .note-confirm { font-size: 12px; padding: 10px; background: #453623; }.note-confirm button { margin-left: 8px; }
+@media(max-width: 680px) {
+  #files-panel { position: absolute; inset: 128px 7px 67px; width: auto; z-index: 10; }
+  #changes-panel .changes-files { min-width: 115px; width: 37%; }
+  .diff-line { width: 28px; }
+  .note-edit { inset: 8% 4%; padding: 12px; }
+  .note-edit-actions span { display: none; }
+  .search-flags { flex-wrap: wrap; gap: 8px; }
+}

@@ -10,8 +10,9 @@ export class Immersive {
   constructor({ active, blocked, win = window }) {
     this.win = win; this.onActive = active; this.onBlocked = blocked;
     this.ready = false; this.revision = 0;
+    this.mode = null;
     win.document.addEventListener('fullscreenchange', () => {
-      if (!win.document.fullscreenElement) this.block('已退出全屏，普通窗口模式不可用。请重新进入全屏。');
+      if (!win.document.fullscreenElement && this.mode !== 'limited') this.block('已退出全屏，请选择沉浸模式或受限模式重新接入。');
     });
     win.addEventListener('pagehide', () => this.block('连接已暂停。请重新进入全屏。'));
   }
@@ -19,6 +20,7 @@ export class Immersive {
     const error = unsupportedReason(this.win);
     if (error) { this.onBlocked(error); return; }
     const revision = ++this.revision;
+    this.mode = 'immersive';
     try {
       await this.win.document.documentElement.requestFullscreen();
       await this.win.navigator.keyboard.lock();
@@ -29,6 +31,12 @@ export class Immersive {
       this.block('无法进入沉浸模式：全屏或键盘锁定被拒绝，请检查浏览器设置后重试。');
       if (this.win.document.fullscreenElement) await this.win.document.exitFullscreen().catch(() => {});
     }
+  }
+  enterLimited() {
+    if (!this.win.isSecureContext) { this.onBlocked('请通过 HTTPS 或 localhost 打开此页面。'); return; }
+    this.revision++; this.mode = 'limited'; this.ready = true;
+    this.win.navigator.keyboard?.unlock?.();
+    this.onActive();
   }
   block(message) {
     this.revision++; this.ready = false;

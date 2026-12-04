@@ -58,3 +58,23 @@ test('HTTP and WebSocket reject unauthenticated or cross-origin access; logout r
 test('remote HTTP origin is refused', () => {
   assert.throws(() => createApp({ key, origin: 'http://remote.test:4318', dist: '/tmp' }), /HTTPS/);
 });
+
+test('vault unlock is authenticated and session-local; public API exposes labels only', async t => {
+  const origin = 'http://localhost:4319'; let unlocks = 0;
+  const app = createApp({ key, origin, dist: '/nonexistent', profiles: {
+    async unlock(password) { unlocks++; if (password !== 'vault-passphrase-12345678') throw new Error('wrong vault key'); return [{ id: 'remote', name: 'Remote', host: 'private.test', transport: 'ssh', port: 22 }]; },
+    connect() { throw new Error('must not connect'); },
+  } });
+  app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening'); t.after(() => app.close());
+  const address = `http://127.0.0.1:${app.server.address().port}`;
+  const headers = { Host: 'localhost:4319', Origin: origin, 'Content-Type': 'application/json' };
+  assert.equal((await request(`${address}/api/profiles`, { headers })).status, 401);
+  await request(`${address}/api/login`, { method: 'POST', headers, body: JSON.stringify({ key: 'bad', vaultKey: 'vault-passphrase-12345678' }) });
+  assert.equal(unlocks, 0);
+  assert.equal((await request(`${address}/api/login`, { method: 'POST', headers, body: JSON.stringify({ key, vaultKey: 'bad' }) })).status, 401);
+  assert.equal(app.auth.sessions.size, 0);
+  const response = await request(`${address}/api/login`, { method: 'POST', headers, body: JSON.stringify({ key, vaultKey: 'vault-passphrase-12345678' }) });
+  const cookie = response.headers.get('set-cookie').split(';')[0];
+  const profiles = await (await request(`${address}/api/profiles`, { headers: { ...headers, Cookie: cookie } })).json();
+  assert.deepEqual(profiles, { profiles: [{ id: 'remote', name: 'Remote' }] });
+});

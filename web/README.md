@@ -20,7 +20,7 @@ npm start
 
 也可以从仓库根目录运行 `npm run web:build` / `npm run web:start` / `npm run web:test`。生产启动直接执行 Node.js 服务，前端必须先构建，不依赖 Vite 开发服务器。
 
-普通窗口会显示错误说明，工作区不可用，尚未全屏时不连接 core。浏览器要求由用户点击进入全屏，所以入口页仍提供登录和进入按钮。全屏成功但 Keyboard Lock 失败也不进入工作区。退出全屏立即隐藏并禁用工作区、释放网页 viewer；终端和 Agent 继续运行。长按 Esc 可以退出浏览器键盘锁定。
+登录后可选择沉浸模式或普通窗口/手机受限模式，选择前不连接 core。浏览器要求由用户点击进入全屏，所以入口页仍提供登录和进入按钮。沉浸模式全屏成功但 Keyboard Lock 失败不进入工作区，可返回选择受限模式。退出全屏立即隐藏并禁用工作区、释放网页 viewer；终端和 Agent 继续运行。长按 Esc 可以退出浏览器键盘锁定。
 
 ## 支持范围
 
@@ -44,7 +44,7 @@ npm start
 | 断线 | 1–15 秒退避重连，重新读取快照并 attach 同一终端，不重启任务 |
 | 退出 | 退出全屏、关闭网页或停止服务仅断开客户端 |
 
-尚未迁移新建/关闭/调整空间结构、临时终端、通知信箱、远端资源监控、hopen/hget 事件消费和下载。Blame 当前是手动查询光标行，未迁移整页逐行视图/自动光标跟踪。原生 mod pane 仍显示未迁移提示，可通过网页顶栏打开对应功能。系统通知、图片粘贴、Kitty 图形/特殊键盘协议与桌面端的全部一致性尚未验证。xterm 自动回复当前与普通输入共用 DATA；未使用私有 xterm API 区分自动回复。
+尚未迁移新建/调整空间结构和完整 Tab 关闭逻辑、临时终端、通知信箱、远端资源监控、hopen/hget 事件消费和下载。Blame 当前是手动查询光标行，未迁移整页逐行视图/自动光标跟踪。原生 mod pane 仍显示未迁移提示，可通过网页顶栏打开对应功能。系统通知、图片粘贴、Kitty 图形/特殊键盘协议与桌面端的全部一致性尚未验证。xterm 自动回复当前与普通输入共用 DATA；未使用私有 xterm API 区分自动回复。
 
 Files 与搜索打开时固定机器、目录及空间，不随之后终端焦点变化。目录按需枚举，最多 1,500 项；编辑上限 1 MiB、UTF-8 普通文件，保留 CRLF 和权限/软链接。保存通过 `machine.exec` 的 stdin 传文本，以 SHA-256 检查原内容，同目录临时文件再原子替换；本服务同一路径写入串行。外部进程与最终替换间仍有极短的竞争窗口，属于文件系统无跨进程条件替换原语的限制。断线/退出全屏保留当前网页内未保存编辑，刷新/关闭网页会提示离开；未将源码草稿写入持久状态。语法包首次打开文件才加载（JS/TS、Python、C/C++、JSON、Markdown）。
 
@@ -107,3 +107,53 @@ npm run test:browser:headed   # 可见浏览器手动观察
 `server/core.js` 实现 [herdr-core generation 1 framed 协议](https://github.com/herdrdev/herdr-core/blob/main/schema/README.md)，通过 `hc connect` 接入，无 shell 命令拼接。`server/bridge.js` 将受限的 viewer 操作转接 WebSocket；状态事件在内存合并，文档变更/重连时才重读布局，没有周期性轮询。网页端在本地绘制界面，不调用 `herdr-app do`，不更改 App 焦点，也不直接改写其配置文件。
 
 构建通过仓库相对路径复用 Agent 标题、Git Diff/分组、Blame/MR、便签命名与搜索高亮/列号逻辑；服务端读取仓库内搜索 worker/RPC 并按次携带到目标机器。`web/` 需要与仓库一起保留，不能单独复制源码目录后构建。
+
+## 加密连接档案与脱离 MacBook 部署
+
+连接档案只包含连接配置，**不包含 SSH 私钥、SSH agent、CloudIDE 登录票据或运行中进程**。AES-256-GCM + 随机盐/IV + scrypt（N=32768/r=8/p=1），文件权限 0600；认证成功后才解密到服务端会话内存。连接目录 API 只返回名称和 ID；密钥错误或文件被修改会拒绝加载。登录密钥 `HERDR_WEB_KEY` 与档案密钥可以不同；导出时设置 `HERDR_VAULT_KEY`，否则使用登录密钥；浏览器的档案密钥输入留空表示复用登录密钥。
+
+在目前能访问远端的机器导出（不覆盖已有文件）：
+
+```sh
+cd web
+npm run connections -- export connections.vault
+# 也可以在路径后指定一个或多个 hc machine name
+npm run connections -- check connections.vault
+```
+
+普通 SSH 解析为实际 hostname/user/port/proxyJump；依赖 ProxyCommand 的 CloudIDE 连接保存为 `ssh-config` 档案及迁移说明，部署机器需要同名 SSH Host、连接工具和登录态。保存的 ProxyCommand **不会自动执行或安装**，运行时仅采用部署机器自己的 SSH 配置。已知远端 core ID 写入档案并在握手校验，目标身份改变时需核对并重新导出。known_hosts 严格检查，不关闭主机验证，不转发 SSH agent。
+
+手工配置的示例在 `deploy/ssh-profiles.example.json`、`deploy/local-profiles.example.json`。生成加密档案：
+
+```sh
+npm run connections -- pack connections.vault deploy/local-profiles.example.json
+```
+
+把整个仓库（含已构建的 `web/dist`，或在部署机器重新构建）和加密档案放到常在线机器，在 `web/.env` 设置：
+
+```dotenv
+HERDR_WEB_VAULT=/absolute/path/connections.vault
+HERDR_WEB_KEY=your-random-login-key-at-least-32-characters
+HERDR_WEB_HC=/home/developer/.local/bin/herdr-core
+HERDR_WEB_ORIGIN=https://your-web-origin.example.com
+```
+
+浏览器登录解密后可选择连接。每个浏览器会话选一个远端 core，空间与终端实时从该 core 读取。SSH 模式服务直接执行 `ssh … herdr-core connect`，**不经过 MacBook core**；local 模式直接连接服务所在空间自己的 core。在 CloudIDE 空间内运行是最少依赖的方式，不需要把 MacBook SSH 凭据迁过去。不同连接间不迁移网页未保存编辑；先保存/放弃再切换。
+
+`npm start` 在 `web/` 内执行；任意 cwd 可用 `npm --prefix /absolute/path/herdr_mods/web start`。构建要求 Node 22.12+；已构建产物的服务端也在 Node 20.20.2 验证过，可用 `node --env-file=.env server/main.js`（cwd 为 web），只需生产依赖 `ws`。Linux user-systemd 示例见 `deploy/herdr-web.service.example`，路径需调整。测试部署使用 hc 的独立后台终端并不依赖 SSH 会话寿命，但不保证空间停止/回收后自动恢复；常驻服务应配置进程管理与空间保活策略。
+
+MacBook 关机不影响远端部署的 Web/core，但**远端空间必须保持运行，访问设备必须能到达 HTTPS 入口或 SSH 隧道**。CloudIDE/企业 SSO、网络入口、端口配额仍由平台控制；加密档案不绕过这些要求。没有 HTTPS 入口时，可从任意已配置 SSH 的电脑运行：
+
+```sh
+ssh -N -L 4318:127.0.0.1:4318 your-cloudide-host
+```
+
+服务 origin 对应 `http://localhost:4318`，访问该地址即可。手机通常应使用平台提供的已认证 HTTPS 入口。
+
+## 普通窗口与手机受限模式
+
+登录后选择「普通窗口 / 手机接入」，无需 Fullscreen 或 Keyboard Lock，仍要求 HTTPS/localhost。桌面 Chrome 已实测，手机以 Chrome 的 390px 视口与移动 UA 测试；未宣称真机 iOS/Android 兼容性全部验证。
+
+受限的是**键盘接管能力**，不是账号权限：Files/搜索/Git/便签仍可通过按钮使用，普通文字和终端输入可用；网页不拦截应用级快捷键，Ctrl/Cmd W/T/N/L/R/P/F/S/K 等浏览器组合键不送入终端/编辑器。触控栏提供 Esc/Tab/↑/↓/Ctrl C/Enter，手机侧栏用「空间」按钮展开。
+
+沉浸模式终端内 `⌘W` / `Ctrl W` 打开结束当前终端的确认框；确认会结束真实终端及依赖进程（桌面端同步受影响），**不是只关闭网页连接**。Files 内依然是收起 Files 并检查脏文件，便签内依然是保存/关闭卡片。受限模式用「结束当前终端」按钮，不接管浏览器关闭标签页。Chrome 全屏 Keyboard Lock 的真实按键测试已验证 Cmd W 确认和取消后终端继续运行。

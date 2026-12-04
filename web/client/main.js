@@ -16,6 +16,7 @@ let panes = [], activePane, noticeTimer, requestSerial = 0, generation = 0, atta
 const pending = new Map(), channels = new Map();
 const foldedGroups = new Set();
 let navigationGroups = [];
+let connectedProfile;
 initSidebar();
 for (const [id, name] of [['logout', 'logout'], ['help', 'keyboard'], ['refresh', 'refresh']]) $(id).append(icon(name));
 $('quick-switch').prepend(icon('search'));
@@ -48,7 +49,20 @@ function notice(message) {
 const immersive = new Immersive({
   active() {
     if (!authenticated) return;
+    const profile = $('connection-profile').value || 'local';
+    if (connectedProfile && connectedProfile !== profile) {
+      if (featureUI.files.dirty() || !featureUI.notes.edit.hidden) {
+        immersive.block('切换连接前，请返回原连接保存或放弃未保存的文件与便签。'); return;
+      }
+      featureUI.files.editor?.destroy(); featureUI.files.editor = null; featureUI.files.file = null;
+      featureUI.files.node.hidden = true; featureUI.changes.close();
+      snapshot = null; spaceId = tabId = directTerminal = null; foldedGroups.clear();
+      for (const id of ['spaces', 'agents', 'tabs']) $(id).replaceChildren();
+    }
+    connectedProfile = profile;
     $('gate').hidden = true; $('workspace').hidden = false; $('workspace').inert = false;
+    document.documentElement.classList.toggle('limited-mode', immersive.mode === 'limited');
+    $('mode-label').textContent = immersive.mode === 'limited' ? '受限模式' : '沉浸模式';
     connect();
   },
   blocked(message) {
@@ -72,24 +86,33 @@ const featureUI = new FeatureUI({ send, connected: () => immersive.ready && sock
 
 function updateGate() {
   const error = unsupportedReason();
-  $('login-form').hidden = authenticated || !!error;
+  $('login-form').hidden = authenticated || !isSecureContext;
   $('enter').hidden = !authenticated || !!error;
-  if (error) $('gate-message').textContent = error;
+  $('enter-limited').hidden = !authenticated || !isSecureContext;
+  if (error) $('gate-message').textContent = isSecureContext ? '当前浏览器可使用普通窗口 / 手机受限模式。' : error;
 }
 $('login-form').addEventListener('submit', async event => {
   event.preventDefault();
   const submit = event.submitter; submit.disabled = true;
   try {
-    const response = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: $('key').value }) });
+    const response = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: $('key').value, vaultKey: $('vault-key').value }) });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
-    authenticated = true; authChanged = true; $('key').value = '';
-    $('gate-message').textContent = '密钥验证通过。点击下方按钮进入全屏并启用键盘锁定。';
-    updateGate(); $('enter').focus();
+    authenticated = true; authChanged = true; $('key').value = ''; $('vault-key').value = '';
+    $('gate-message').textContent = '密钥验证通过。选择沉浸模式或受限模式。';
+    await loadProfiles(); updateGate(); ($('enter').hidden ? $('enter-limited') : $('enter')).focus();
   } catch (error) { $('gate-message').textContent = error.message; }
   finally { submit.disabled = false; }
 });
 $('enter').addEventListener('click', () => immersive.enter());
+$('enter-limited').addEventListener('click', () => immersive.enterLimited());
+async function loadProfiles() {
+  const response = await fetch('/api/profiles');
+  if (!response.ok) return;
+  const data = await response.json();
+  $('connection-profile').replaceChildren(...data.profiles.map(profile => { const option = document.createElement('option'); option.value = profile.id; option.textContent = profile.name; return option; }));
+  $('profile-picker').hidden = data.profiles.length < 2;
+}
 $('logout').addEventListener('click', async () => {
   try {
     const response = await fetch('/api/logout', { method: 'POST' });
@@ -104,7 +127,8 @@ function connect() {
   if (!immersive.ready || !authenticated) return;
   clearTimeout(retry);
   $('connection').textContent = '连接中…';
-  const ws = socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
+  const profile = $('connection-profile').value;
+  const ws = socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws${profile ? `?profile=${encodeURIComponent(profile)}` : ''}`);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { if (socket !== ws) return; retryCount = 0; $('connection').textContent = '● 已连接'; };
   ws.onmessage = event => {
@@ -326,6 +350,7 @@ function createPane(address) {
   const focus = () => {
     if (activePane && activePane !== pane) { activePane.element.classList.remove('focused'); if (activePane.channel) send({ type: 'focus', channel: activePane.channel, active: false }); }
     activePane = pane; element.classList.add('focused');
+    if (innerWidth <= 680) document.documentElement.classList.remove('show-mobile-sidebar');
     if (pane.channel) send({ type: 'focus', channel: pane.channel, active: document.hasFocus() });
   };
   element.addEventListener('focusin', focus);
@@ -358,6 +383,7 @@ function clearPanes() {
 const handled = new WeakSet();
 function handleKey(event, pane = activePane) {
   if (!immersive.ready || event.type !== 'keydown' || event.isComposing) return false;
+  if (immersive.mode === 'limited') return false;
   if (handled.has(event)) return true;
   const mod = /Mac/.test(navigator.platform) ? event.metaKey : event.ctrlKey;
   const inTerminal = event.target?.closest?.('.xterm');
@@ -367,7 +393,8 @@ function handleKey(event, pane = activePane) {
   } catch (error) { notice(error.message); event.preventDefault(); return true; }
   if (event.target?.closest?.('#files-panel, #code-search-dialog, #notes-dialog')) return false;
   let action;
-  if (mod && key === 'k' && !event.shiftKey) action = showPicker;
+  if (mod && key === 'w') action = () => requestTerminalClose();
+  else if (mod && key === 'k' && !event.shiftKey) action = showPicker;
   else if (mod && key === 'f') action = () => { if (pane) { pane.find.hidden = false; pane.input.focus(); pane.input.select(); } };
   else if (event.ctrlKey && event.shiftKey && ['[', ']', '{', '}'].includes(key)) action = () => {
     const tabs = snapshot?.spaces.find(s => s.id === spaceId)?.tabs ?? [];
@@ -383,6 +410,32 @@ function handleKey(event, pane = activePane) {
   handled.add(event); event.preventDefault(); event.stopPropagation(); action(); return true;
 }
 document.addEventListener('keydown', event => handleKey(event), true);
+// In limited mode browser shortcut chords never enter xterm/CodeMirror handlers.
+document.addEventListener('keydown', event => {
+  if (immersive.mode === 'limited' && (event.metaKey || event.ctrlKey && ['w','t','n','l','r','p','f','s','k'].includes(event.key.toLowerCase()))) event.stopImmediatePropagation();
+}, true);
+let closingTerminal;
+function requestTerminalClose() {
+  if (!activePane) return;
+  closingTerminal = activePane.address;
+  const terminal = snapshot?.terminals.find(t => t.address === closingTerminal);
+  $('close-terminal-message').textContent = `结束 ${title(terminal)}（${closingTerminal}）？这会结束终端及其依赖进程${terminal?.status?.app ? '，包括正在运行的 Agent' : ''}，桌面端也会受影响。`;
+  if (!$('close-terminal-dialog').open) $('close-terminal-dialog').showModal();
+}
+$('close-terminal').onclick = requestTerminalClose;
+$('cancel-terminal-close').onclick = () => $('close-terminal-dialog').close();
+$('confirm-terminal-close').onclick = async () => {
+  const terminal = closingTerminal; $('confirm-terminal-close').disabled = true;
+  try { await featureUI.rpc('terminal.end', { terminal }); $('close-terminal-dialog').close(); }
+  catch (error) { notice(error.message); }
+  finally { $('confirm-terminal-close').disabled = false; }
+};
+$('toggle-sidebar').onclick = () => document.documentElement.classList.toggle('show-mobile-sidebar');
+$('mobile-picker').onclick = showPicker;
+for (const key of document.querySelectorAll('[data-key]')) key.onclick = () => {
+  const data = { escape: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', 'ctrl-c': '\x03', enter: '\r' }[key.dataset.key];
+  if (activePane?.channel) { send({ type: 'input', channel: activePane.channel, data }); activePane.term.focus(); }
+};
 for (const name of ['focus', 'blur']) window.addEventListener(name, () => { if (activePane?.channel) send({ type: 'focus', channel: activePane.channel, active: name === 'focus' }); });
 $('refresh').addEventListener('click', () => send({ type: 'refresh' }));
 $('help').addEventListener('click', () => $('help-dialog').showModal());
@@ -398,4 +451,5 @@ function renderPicker() {
 $('session-query').addEventListener('input', renderPicker);
 $('session-query').addEventListener('keydown', event => { if (event.key === 'Enter') document.querySelector('#session-results button')?.click(); });
 updateGate();
-fetch('/api/session').then(r => r.json()).then(result => { if (!authChanged) { authenticated = result.authenticated; updateGate(); } }).catch(() => { if (!authChanged) $('gate-message').textContent = '无法连接服务，请稍后重试。'; });
+fetch('/api/config').then(r => r.json()).then(config => { $('vault-key-label').hidden = $('vault-key').hidden = !config.vault; }).catch(() => {});
+fetch('/api/session').then(r => r.json()).then(async result => { if (!authChanged) { authenticated = result.authenticated; if (authenticated) await loadProfiles(); updateGate(); } }).catch(() => { if (!authChanged) $('gate-message').textContent = '无法连接服务，请稍后重试。'; });

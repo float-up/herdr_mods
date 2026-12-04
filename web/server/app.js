@@ -6,7 +6,7 @@ import { WebSocketServer } from 'ws';
 import { Auth } from './auth.js';
 import { bridge } from './bridge.js';
 
-export function createApp({ key, origin, dist, tls, coreFactory, sessionTTL, notes }) {
+export function createApp({ key, origin, dist, tls, coreFactory, sessionTTL, notes, profiles }) {
   const url = new URL(origin);
   if (url.origin !== origin || !['http:', 'https:'].includes(url.protocol)) throw new Error('HERDR_WEB_ORIGIN must be an exact http(s) origin');
   if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Remote browser access requires an HTTPS origin');
@@ -37,7 +37,17 @@ export function createApp({ key, origin, dist, tls, coreFactory, sessionTTL, not
         const body = await bodyJSON(req);
         const result = auth.login(body.key, req.socket.remoteAddress);
         if (result.status !== 200) return json(res, result.status, { error: result.status === 429 ? '尝试过于频繁，请稍后再试' : '密钥不正确' });
+        if (profiles) {
+          try { result.session.profiles = await profiles.unlock(body.vaultKey || body.key); }
+          catch (error) { auth.sessions.delete(result.token); return json(res, 401, { error: error.message }); }
+        }
         return json(res, 200, { authenticated: true }, { 'Set-Cookie': auth.cookie(result.token, secure) });
+      }
+      if (path === '/api/config' && req.method === 'GET') return json(res, 200, { vault: !!profiles });
+      if (path === '/api/profiles' && req.method === 'GET') {
+        const session = auth.get(req);
+        if (!session) return json(res, 401, { error: '请先登录' });
+        return json(res, 200, { profiles: session.profiles?.map(p => ({ id: p.id, name: p.name })) || [{ id: 'local', name: '当前 Herdr Core' }] });
       }
       if (path === '/api/session' && req.method === 'GET') return json(res, 200, { authenticated: !!auth.get(req) });
       if (path === '/api/logout' && req.method === 'POST') {
@@ -60,12 +70,14 @@ export function createApp({ key, origin, dist, tls, coreFactory, sessionTTL, not
   }
   server.on('upgrade', (req, socket, head) => {
     const session = auth.get(req);
-    if (!valid(req) || req.headers.origin !== origin || req.url !== '/ws' || !session || sockets.clients.size >= 8) {
+    const wsUrl = new URL(req.url, origin);
+    const selected = session?.profiles?.find(p => p.id === wsUrl.searchParams.get('profile'));
+    if (!valid(req) || req.headers.origin !== origin || wsUrl.pathname !== '/ws' || !session || sockets.clients.size >= 8 || profiles && !selected) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return;
     }
     sockets.handleUpgrade(req, socket, head, ws => {
       ws.sessionToken = session.token;
-      bridge(ws, { coreFactory, expires: session.expires, notes });
+      bridge(ws, { coreFactory: profiles ? () => profiles.connect(selected) : coreFactory, expires: session.expires, notes });
     });
   });
   server.requestTimeout = 10000;

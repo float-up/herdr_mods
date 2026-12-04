@@ -3,11 +3,11 @@ import { test, expect } from '@playwright/test';
 test('real Chrome: login, fullscreen/keyboard lock, terminal input, credit, reconnect and exit gate', async ({ page }) => {
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   let transport;
-  await page.routeWebSocket('**/ws', route => { transport = route; route.connectToServer(); });
+  await page.routeWebSocket(/\/ws(?:\?|$)/, route => { transport = route; route.connectToServer(); });
   let socketCount = 0; page.on('websocket', () => socketCount++);
   await page.goto('/');
   await expect(page.locator('#workspace')).toBeHidden();
-  await expect(page.locator('#gate-message')).toContainText('普通窗口模式不可用');
+  await expect(page.locator('#gate-message')).toContainText('受限模式');
   expect(socketCount).toBe(0);
   await page.locator('#key').fill('wrong-key'); await page.getByRole('button', { name: '验证密钥' }).click();
   await expect(page.locator('#gate-message')).toContainText('密钥不正确');
@@ -166,4 +166,38 @@ test('notes save on editor close, survive reopen and retain files after removal'
   const { readdir, readFile } = await import('node:fs/promises');
   const names = await readdir(folder); expect(names.length).toBeGreaterThan(0);
   expect(await readFile(`${folder}/${names[0]}`, 'utf8')).toContain('Remember this task');
+});
+
+test('limited mobile layout does not require keyboard lock and preserves browser shortcuts', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 Mobile Safari' });
+    if (navigator.keyboard) navigator.keyboard.lock = async () => { throw new Error('Must not lock'); };
+  });
+  await page.goto('/'); await page.locator('#key').fill('test-only-key-012345678901234567890123456789');
+  await page.getByRole('button', { name: '验证密钥' }).click(); await expect(page.locator('#enter')).toBeHidden();
+  await page.locator('#enter-limited').click(); await expect(page.locator('.pane-state')).toHaveText('LIVE');
+  expect(await page.evaluate(() => !!document.fullscreenElement)).toBe(false);
+  await expect(page.locator('#touch-keys [data-key=escape]')).toBeVisible();
+  await page.locator('.xterm-helper-textarea').focus(); await page.keyboard.type('mobile-input'); await page.locator('[data-key=enter]').click();
+  await expect(page.locator('.xterm-screen')).toContainText('REPLY:mobile-input');
+  const cancelled = await page.locator('.xterm-helper-textarea').evaluate(el => {
+    const event = new KeyboardEvent('keydown', { key: 'w', metaKey: true, bubbles: true, cancelable: true }); el.dispatchEvent(event); return event.defaultPrevented;
+  });
+  expect(cancelled).toBe(false); await expect(page.locator('#close-terminal-dialog')).toBeHidden();
+  await page.locator('#toggle-sidebar').click(); await expect(page.locator('.sidebar')).toBeVisible();
+  await page.locator('#toggle-sidebar').click(); await page.locator('#open-files').click(); await expect(page.locator('#files-panel')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: '../artifacts/herdr-web-mobile.png' });
+});
+
+test('immersive Cmd W opens terminal confirmation; cancel preserves the running agent', async ({ page }) => {
+  await page.goto('/'); await page.locator('#key').fill('test-only-key-012345678901234567890123456789');
+  await page.getByRole('button', { name: '验证密钥' }).click(); await page.locator('#enter').click(); await expect(page.locator('.pane-state')).toHaveText('LIVE');
+  await page.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+w' : 'Control+w');
+  await expect(page.locator('#close-terminal-dialog')).toBeVisible(); await expect(page.locator('#close-terminal-message')).toContainText('Agent');
+  await page.locator('#cancel-terminal-close').click(); await expect(page.locator('.pane-state')).toHaveText('LIVE');
+  await page.locator('.xterm-helper-textarea').focus(); await page.keyboard.type('close-cancelled'); await page.keyboard.press('Enter');
+  await expect(page.locator('.xterm-screen')).toContainText('REPLY:close-cancelled');
 });

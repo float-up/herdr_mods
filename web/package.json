@@ -11,7 +11,8 @@
     "test": "node --test tests/*.test.js",
     "test:browser": "playwright test",
     "test:browser:headed": "playwright test --headed",
-    "keygen": "node server/keygen.js"
+    "keygen": "node server/keygen.js",
+    "connections": "node --env-file-if-exists=.env server/connections-cli.js"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

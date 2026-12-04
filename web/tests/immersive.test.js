@@ -28,3 +28,12 @@ test('lock failure and pending lock followed by exit never allow the workspace',
   assert.equal(active, 0); assert.equal(gate.ready, false);
   win.isSecureContext = false; assert.match(unsupportedReason(win), /HTTPS/);
 });
+
+test('limited mode needs no fullscreen or keyboard lock, works on a mobile secure browser', () => {
+  const win = browser(); let active = 0;
+  win.navigator.userAgent = 'Mobile Safari'; win.navigator.keyboard = undefined; win.document.fullscreenEnabled = false;
+  const gate = new Immersive({ win, active: () => active++, blocked() {} });
+  gate.enterLimited(); assert.equal(gate.ready, true); assert.equal(gate.mode, 'limited'); assert.equal(active, 1);
+  gate.block('logout'); assert.equal(gate.ready, false);
+  win.isSecureContext = false; gate.enterLimited(); assert.equal(gate.ready, false);
+});

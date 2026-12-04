@@ -12,14 +12,18 @@
         <div class="brand-mark"><span class="brand-symbol">h</span>herdr <span class="web-badge">WEB</span></div>
         <p class="eyebrow">你的工作，随时继续</p>
         <h1 id="gate-title">进入你的工作空间<span class="title-dot">.</span></h1>
-        <p id="gate-message" role="alert">普通窗口模式不可用。请验证密钥，并进入全屏沉浸模式。</p>
+        <p id="gate-message" role="alert">验证密钥后选择全屏沉浸模式，或适合手机临时接入的受限模式。</p>
         <form id="login-form">
           <label for="key">访问密钥</label>
           <input id="key" name="key" type="password" autocomplete="current-password" required placeholder="输入服务端配置的访问密钥" />
+          <label id="vault-key-label" for="vault-key" hidden>连接档案密钥（与登录密钥相同时留空）</label>
+          <input id="vault-key" type="password" autocomplete="off" hidden placeholder="仅用于解密服务端连接档案" />
           <button type="submit" class="primary">验证密钥 <span>→</span></button>
         </form>
         <button id="enter" class="primary" hidden>进入全屏沉浸模式 <span>↗</span></button>
-        <p class="gate-hint">仅支持桌面 Chrome / Chromium 系列浏览器<br />退出全屏将断开网页连接，终端任务继续运行。</p>
+        <button id="enter-limited" class="secondary" hidden>普通窗口 / 手机接入</button>
+        <label id="profile-picker" hidden>连接空间<select id="connection-profile"></select></label>
+        <p class="gate-hint">沉浸模式支持桌面 Chrome 键盘锁定。<br />受限模式保留浏览器快捷键，使用按钮操作；关闭页面不结束任务。</p>
       </div>
       <span class="gate-footer">HERDR WEB · PRIVATE WORKSPACE</span>
     </section>
@@ -32,17 +36,19 @@
           <div id="sidebar-split" class="resize-handle" role="separator" tabindex="0" aria-label="调整工作空间与 Agents 高度" aria-orientation="horizontal" aria-controls="spaces-section" title="上下拖动调整分区 · 双击重置"></div>
           <section id="agents-section"><div class="section-title">Agents <span id="agent-count"></span></div><nav id="agents" aria-label="Agent 会话"></nav></section>
         </div>
-        <div class="sidebar-bottom"><span class="dot"></span> 沉浸模式 <button id="help" class="icon-button" title="快捷键" aria-label="快捷键"></button></div>
+        <div class="sidebar-bottom"><span class="dot"></span><span id="mode-label">沉浸模式</span><button id="help" class="icon-button" title="快捷键" aria-label="快捷键"></button></div>
         <div id="sidebar-resize" class="resize-handle" role="separator" tabindex="0" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar-sections" title="左右拖动调整宽度 · 双击重置"></div>
       </aside>
-      <section class="work">
+      <section class="work"><div id="mobile-bar"><button id="toggle-sidebar">☰ 空间</button><span>受限模式 · 保留浏览器快捷键</span><button id="mobile-picker">切换会话</button></div>
         <header class="toolbar"><div id="tabs" role="tablist" aria-label="标签页"></div><div id="feature-actions"><button id="open-file-search" title="⌘/Ctrl P">文件搜索</button><button id="open-search" title="⌘/Ctrl Shift F">搜索</button><button id="open-files" title="⌘/Ctrl Shift E">Files</button><button id="open-notes" title="⌘/Ctrl Shift N">便签</button><button id="open-changes" title="⌘/Ctrl Shift G">Changes</button></div><button id="refresh" class="icon-button" title="重新加载会话" aria-label="重新加载会话"></button></header>
         <div class="breadcrumb"><span id="location">选择一个工作空间</span><span id="connection">连接中…</span></div>
         <div id="work-content"><section id="terminal-area" aria-label="终端工作区"></section><section id="changes-panel" hidden aria-label="Git 改动"></section><aside id="files-panel" hidden aria-label="Files 面板"></aside></div>
+        <div id="touch-keys"><button data-key="escape">Esc</button><button data-key="tab">Tab</button><button data-key="up">↑</button><button data-key="down">↓</button><button data-key="ctrl-c">Ctrl C</button><button data-key="enter">Enter</button><button id="close-terminal">结束当前终端</button></div>
         <footer><span id="host">Herdr Core</span><span>⌘/Ctrl K 切换会话 <span class="divider">│</span> ⌘/Ctrl F 查找 <span class="divider">│</span> 长按 Esc 退出全屏</span></footer>
       </section>
       <div id="notice" role="status" hidden></div>
       <dialog id="notes-dialog" aria-label="便签本"></dialog>
+      <dialog id="close-terminal-dialog"><div class="dialog-header">结束终端<button id="cancel-terminal-close">取消</button></div><p id="close-terminal-message"></p><button id="confirm-terminal-close" class="primary">确认结束终端进程</button></dialog>
       <dialog id="code-search-dialog" aria-label="代码与文件搜索"></dialog>
       <dialog id="picker"><div class="dialog-header">切换会话 <button class="close-dialog">Esc</button></div><input id="session-query" placeholder="搜索终端标题、目录或地址…" aria-label="搜索会话" /><div id="session-results"></div></dialog>
       <dialog id="help-dialog"><div class="dialog-header">快捷键 <button class="close-dialog">Esc</button></div><dl><dt>文件搜索 / 代码搜索</dt><dd>⌘/Ctrl P / ⇧F</dd><dt>Files / Git Changes</dt><dd>⌘/Ctrl ⇧E / ⇧G</dd><dt>保存文件 / 便签本</dt><dd>⌘/Ctrl S / ⇧N</dd><dt>切换会话</dt><dd>⌘ / Ctrl K</dd><dt>终端内查找</dt><dd>⌘ / Ctrl F</dd><dt>上一个 / 下一个标签页</dt><dd>Ctrl Shift [ / ]</dd><dt>复制选区</dt><dd>⌘ C / Ctrl Shift C</dd><dt>粘贴</dt><dd>⌘ V / Ctrl Shift V</dd><dt>关闭网页浮层</dt><dd>Esc</dd><dt>退出全屏</dt><dd>长按 Esc</dd></dl><p>网页焦点独立；现有终端与桌面端共享。Files、搜索、Changes、便签已接入；新标签和关闭终端仍未迁移。</p></dialog>

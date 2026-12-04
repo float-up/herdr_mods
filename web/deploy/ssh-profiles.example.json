@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "dev-server",
+      "name": "Development server",
+      "transport": "ssh",
+      "host": "dev.example.com",
+      "user": "developer",
+      "port": 22,
+      "session": "default",
+      "identityFile": "/home/developer/.ssh/id_ed25519"
+    }
+  ]
+}

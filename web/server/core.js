@@ -30,7 +30,7 @@ export class FrameDecoder {
 }
 
 export class Core extends EventEmitter {
-  constructor({ executable = 'hc', env = process.env } = {}) {
+  constructor({ executable = 'hc', args = ['connect'], env = process.env, expectedCoreId } = {}) {
     super();
     this.pending = new Map();
     this.serial = 0;
@@ -38,8 +38,8 @@ export class Core extends EventEmitter {
     this.plain = Buffer.alloc(0);
     // Do not pass the web login secret or a parent terminal identity to hc.
     const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
-      !key.startsWith('HERDR_WEB_') && key !== 'HC_TERMINAL_ID'));
-    this.child = spawn(executable, ['connect'], { env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+      !key.startsWith('HERDR_WEB_') && !key.startsWith('HERDR_VAULT_') && key !== 'HC_TERMINAL_ID'));
+    this.child = spawn(executable, args, { env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child.stderr.on('data', () => {}); // Do not log core paths or terminal data.
     this.child.on('error', error => this.close(error));
     this.child.on('exit', () => this.close(new Error('Herdr Core connection closed')));
@@ -49,6 +49,7 @@ export class Core extends EventEmitter {
     });
     this.ready = this.call('hello', { generation: 1, framed: true }, result => {
       if (result.generation !== 1 || !result.framed) throw new Error('Core does not support protocol generation 1');
+      if (expectedCoreId && result.core?.id !== expectedCoreId) throw new Error('远端 Core 身份与连接档案不一致，请核对目标后重新导出');
       this.hello = result;
       this.framed = true;
     });

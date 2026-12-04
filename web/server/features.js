@@ -126,6 +126,10 @@ export class Features {
   }
   async call(op, params) {
     if (this.closed) throw new Error('连接已关闭');
+    if (op === 'terminal.end') {
+      const terminal = text(params.terminal, 256);
+      return this.withCore(core => core.call('terminal.kill', { terminal }));
+    }
     if (['notes.list', 'notes.save', 'notes.remove'].includes(op)) return this.notes.call(op, params);
     if (op === 'search.stop') { this.stopSearch(); return {}; }
     const context = target(params.target);
