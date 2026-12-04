@@ -1,3 +1,4 @@
+import { SEARCH_DEBOUNCE_MS, POLL_INTERVAL_MS } from '../../mods/code-search/task.js';
 import { VirtualRows, el, button } from './virtual.js';
 import { literalParts } from '../../mods/code-search/model.js';
 export class SearchPanel {
@@ -36,7 +37,7 @@ export class SearchPanel {
   stop() { this.generation++; clearTimeout(this.timer); this.timer = null; this.rpc('search.stop', {}).catch(() => {}); }
   schedule() {
     this.stop(); this.rows = []; this.selection = -1; this.virtual.set([]); this.message.textContent = this.query.value.trim() ? '等待搜索…' : '输入关键词开始搜索';
-    if (this.query.value.trim()) this.timer = setTimeout(() => this.start(), 800);
+    if (this.query.value.trim()) this.timer = setTimeout(() => this.start(), SEARCH_DEBOUNCE_MS);
   }
   async start() {
     this.stop(); if (!this.query.value.trim()) return;
@@ -50,13 +51,14 @@ export class SearchPanel {
       const { token } = await this.rpc('search.start', params); if (generation !== this.generation || !token) return;
       while (generation === this.generation && this.node.open) {
         const data = await this.rpc('search.poll', { target: context, token }); if (generation !== this.generation) return;
+        if (data.pending) { await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS)); continue; }
         const selectedPath = this.rows[this.selection]?.path;
         this.rows = data.replace ? data.rows : [...this.rows, ...(data.rows || [])].slice(0, 2000);
         this.selection = selectedPath ? this.rows.findIndex(r => r.path === selectedPath) : this.rows.length ? 0 : -1;
         this.rebuild(false);
         this.message.textContent = data.error || `${this.rows.length} 条结果${data.done ? ' · 完成' : ' · 搜索中…'}${data.reason && data.reason !== 'complete' ? ` · ${data.reason}（结果可能不完整）` : ''}${data.limited ? ' · 仅显示最佳 200 项' : ''}`;
         if (data.done) return;
-        await new Promise(resolve => setTimeout(resolve, 180));
+        await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
       }
     } catch (error) { if (generation === this.generation) this.message.textContent = error.message; }
   }

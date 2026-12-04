@@ -1,3 +1,4 @@
+import { WORKER_TIMEOUT_MS, workerArgs, rpcArgs, parseRpc, launchSearch, pollSearch, cancelSearch } from '../../mods/code-search/task.js';
 import { readFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { Notes } from './notes.js';
@@ -138,33 +139,31 @@ export class Features {
       const query = text(params.query, params.mode === 'files' ? 256 : 4096);
       if (!query.trim()) return { token: null };
       const core = this.coreFactory(), token = randomBytes(16).toString('hex');
-      const task = { core, token, context, started: Date.now() }; this.search = task;
-      core.ready.then(async () => {
-        if (this.search !== task) return;
+      const task = { core, token, id: token, context, started: Date.now() }; this.search = task;
+      void launchSearch(task, async () => {
+        await core.ready;
+        if (this.search !== task) return { code: 0 };
         const options = { root: context.root, query, mode: params.mode === 'files' ? 'files' : 'text' };
         for (const key of ['case', 'regex', 'word', 'hidden', 'ignored']) options[key] = !!params[key];
         for (const key of ['include', 'exclude']) options[key] = text(params[key] || '').split(/[;\n]/).map(s => s.trim()).filter(Boolean).slice(0, 64);
         // Separate connection: cancelling closes this exec and kills its rg process tree.
-        const result = await execute(core, ['python3', '-c', worker, 'run', token, JSON.stringify(options)], context, undefined, 40);
-        if (result.code !== 0) task.error = result.stdout || result.stderr;
-      }).catch(error => { task.error = error.message; });
+        return execute(core, ['python3', ...workerArgs(worker, token, options)], context, undefined, WORKER_TIMEOUT_MS / 1000);
+      });
       task.timer = setTimeout(() => { if (this.search === task) this.stopSearch(); }, 43000);
       return { token };
     }
     if (op === 'search.poll') {
       const task = this.search;
       if (!task || task.token !== params.token) return { done: true, rows: [], reason: 'cancelled' };
-      if (task.error) throw new Error(task.error);
-      if (task.polling) throw new Error('搜索正在获取结果');
-      task.polling = true;
-      try {
-        const wait = 180 - (Date.now() - (task.lastPoll || 0)); if (wait > 0) await sleep(wait);
-        const result = await this.withCore(core => execute(core, ['python3', '-c', rpcSource, task.token, 'poll'], task.context));
-        task.lastPoll = Date.now();
-        const value = JSON.parse(checked(result));
-        if (value.done && this.search === task) { clearTimeout(task.timer); this.search = null; task.core.close(); }
-        return value;
-      } finally { task.polling = false; }
+      let value;
+      try { value = await pollSearch(task, {
+        current: () => this.search === task, sleep, elapsed: true,
+        call: async (job, command) => parseRpc(await this.withCore(core =>
+          execute(core, ['python3', ...rpcArgs(rpcSource, job.id, command)], job.context))),
+      }); } catch (error) { if (this.search === task) this.stopSearch(); throw error; }
+      if (!value) return { done: true, rows: [], reason: 'cancelled' };
+      if (value.done && this.search === task) { clearTimeout(task.timer); this.search = null; task.core.close(); }
+      return value;
     }
     return this.withCore(async core => {
       if (['files.list', 'files.read', 'files.save'].includes(op)) return fileOperation(core, context, op.split('.')[1], params);
@@ -180,17 +179,14 @@ export class Features {
     // Ask the worker to kill/wait rg and unlink its socket, then close its exec connection.
     // The worker can still be booting when cancellation arrives.
     const cleanup = this.coreFactory();
-    (async () => {
-      try {
+    void cancelSearch(task, {
+      call: async (job, command) => {
         await cleanup.ready;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          const result = await execute(cleanup, ['python3', '-c', rpcSource, task.token, 'stop'], task.context, undefined, 3);
-          if (!JSON.parse(result.stdout || '{}').pending) break;
-          await sleep(180);
-        }
-      } catch { /* Closing machine.exec is the final process-tree cancellation fallback. */ }
-      finally { cleanup.close(); task.core.close(); }
-    })();
+        return parseRpc(await execute(cleanup, ['python3', ...rpcArgs(rpcSource, job.id, command)], job.context, undefined, 3));
+      },
+      sleep, attempts: 4, delay: 180,
+      release: () => { cleanup.close(); task.core.close(); },
+    });
   }
   close() { this.closed = true; this.stopSearch(); for (const core of this.connections) core.close(); }
 }

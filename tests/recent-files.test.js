@@ -1,3 +1,4 @@
+import * as searchTask from '../mods/code-search/task.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -48,7 +49,7 @@ function controller() {
   let history = [entry('recent.js')];
   const events = [], timers = [];
   const FileSearch = vm.runInNewContext(strip('../mods/code-search/main.js') + '\n' + strip('../mods/file-search/main.js') + '\nFileSearch;', {
-    View: class {}, RECENT_FILES_KEY, recentFileRows,
+    View: class {}, ...searchTask, RECENT_FILES_KEY, recentFileRows,
     shared: key => { assert.equal(key, RECENT_FILES_KEY); return history; },
     groupResults: () => ({ items: [] }),
     layout: () => ({ id: 'files', content: { mod: 'code-search-files' } }),

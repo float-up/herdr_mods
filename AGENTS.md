@@ -38,6 +38,8 @@ python3 scripts/install.py --only sticky-notes     # 另支持 scratch-close、f
 
 便签保存流程由 `mods/sticky-notes/persistence.js` 共享：原生 `main.js` 注入 Herdr 文件/索引接口，Web `server/notes.js` 注入 Node/SHA 接口。共享层不得导入 GPUI/Node 或访问全局文件系统。原生默认保存顺序与回退语义保持不变；Web 的旧文件保留、错误分类和索引格式由适配器决定。完整安装及 `--only sticky-notes` 均须打包该文件；无需运行时跨 mod 导入。重构验证使用临时 bundle，未经本次明确安装需求不覆盖运行中的原生模块。
 
+搜索生命周期由 `mods/code-search/task.js` 共享：argv/RPC 解析、worker 退出与错误、单飞轮询、启动超时、取消重试。原生注入当前回调的 `cx.sleep`/Herdr exec；Web 注入 Node sleep/core 连接回收，禁止把原生 cx 保存在任务中。UI 防抖调度、历史/最近文件、候选选择仍归各端。完整及 `--only file-search` 的文件搜索 bundle 必须包含 `task.js`；code-search 完整安装时先发布依赖再发布入口；file-search 先在临时 bundle 中检查全部依赖。
+
 ## 原生 GPUI 约束
 
 `web/` 是独立的 Node.js + Chromium 网页客户端，不适用本节 GPUI 运行时限制。它通过 `hc connect` generation 1 framed 协议复用 core，沉浸模式要求全屏且 Keyboard Lock 成功；受限模式可非全屏并保留浏览器快捷键。退出全屏/关闭网页仅断开 viewer；显式结束终端必须确认。连接档案只加密配置，不迁移私钥；登录后解密并直连所选 core，不默认依赖本机 MacBook。App 的焦点/弹窗不同步。浏览器测试必须使用独立 `HC_SESSION`、socket 和 XDG 目录，不向用户已有终端写测试输入，不停止用户 core。Web 依赖和构建独立于 mod 安装器；新增浏览器能力要更新 `web/README.md` 的支持范围。

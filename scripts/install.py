@@ -83,7 +83,7 @@ if cli_args.only == 'file-search':
             for file in ('history.js', 'recent-files.js'):
                 shutil.copy2(source / file, bundle / file)
             if name == 'file-search':
-                for file in ('model.js', 'worker.py', 'rpc.py'):
+                for file in ('model.js', 'task.js', 'worker.py', 'rpc.py'):
                     shutil.copy2(source / file, bundle / file)
                 shutil.copy2(source / 'main.js', bundle / 'search-base.js')
             subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
@@ -123,7 +123,7 @@ if destination.exists():
         raise SystemExit("Mod name is already taken; refusing to overwrite")
     shutil.copytree(destination, backup / "code-search")
 destination.mkdir(parents=True, exist_ok=True)
-for file in source.iterdir():
+for file in sorted(source.iterdir(), key=lambda file: file.name == 'main.js'):
     if file.is_file():
         shutil.copy2(file, destination / file.name)
 (destination / ".herdr-code-search-owned").write_text("herdr-code-search\n")
@@ -138,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix='herdr-file-search-') as temporary_bundl
     bundle = Path(temporary_bundle)
     for name in ('main.js', 'mod.json'):
         shutil.copy2(source.parent / 'file-search' / name, bundle / name)
-    for name in ('model.js', 'history.js', 'recent-files.js', 'worker.py', 'rpc.py'):
+    for name in ('model.js', 'task.js', 'history.js', 'recent-files.js', 'worker.py', 'rpc.py'):
         shutil.copy2(source / name, bundle / name)
     shutil.copy2(source / 'main.js', bundle / 'search-base.js')
     subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
