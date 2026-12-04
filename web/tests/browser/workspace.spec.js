@@ -67,3 +67,45 @@ test('keyboard lock rejection never connects to core', async ({ page }) => {
   await page.getByRole('button', { name: '验证密钥' }).click(); await page.locator('#enter').click();
   await expect(page.locator('#workspace')).toBeHidden(); expect(sockets).toBe(0);
 });
+
+test('sidebar resizes and persists; agents group, collapse and navigate by Space', async ({ page }) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/');
+  await page.locator('#key').fill('test-only-key-012345678901234567890123456789');
+  await page.getByRole('button', { name: '验证密钥' }).click(); await page.locator('#enter').click();
+  await expect(page.locator('.pane-state')).toHaveText('LIVE');
+  await expect(page.locator('.agent-group')).toHaveCount(2);
+  const group = page.locator('.agent-group').filter({ has: page.locator('.group-name', { hasText: 'Design review' }) });
+  await expect(group.locator('.agent')).toHaveCount(1);
+  await group.locator('.agent-group-header').click();
+  await expect(group.locator('.agent')).toBeHidden();
+  await group.locator('.agent-group-header').click();
+  await group.locator('.agent').click();
+  await expect(page.locator('#spaces .selected')).toContainText('Design review');
+  await expect(page.locator('.xterm-screen')).toContainText('DESIGN_REVIEW_READY');
+  const width = await page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width);
+  const drag = async (selector, dx, dy) => {
+    const box = await page.locator(selector).boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down(); await page.mouse.move(box.x + box.width / 2 + dx, box.y + box.height / 2 + dy, { steps: 12 }); await page.mouse.up();
+  };
+  await drag('#sidebar-resize', 90, 0);
+  await expect.poll(() => page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width)).toBeCloseTo(width + 90, 0);
+  const height = await page.locator('#spaces-section').evaluate(el => el.getBoundingClientRect().height);
+  await drag('#sidebar-split', 0, -65);
+  await expect.poll(() => page.locator('#spaces-section').evaluate(el => el.getBoundingClientRect().height)).toBeLessThan(height - 50);
+  await page.locator('.xterm-helper-textarea').focus(); await page.keyboard.type('after-resize'); await page.keyboard.press('Enter');
+  await expect(page.locator('.xterm-screen')).toContainText('DESIGN:after-resize');
+  const saved = await page.evaluate(() => localStorage.getItem('herdr-web.sidebar.v1'));
+  await page.screenshot({ path: '../artifacts/herdr-web-sidebar-redesign.png' });
+  await page.reload(); await page.locator('#enter').click();
+  await expect(page.locator('.pane-state')).toHaveText('LIVE');
+  await expect.poll(() => page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width)).toBeCloseTo(width + 90, 0);
+  expect(await page.evaluate(() => localStorage.getItem('herdr-web.sidebar.v1'))).toBe(saved);
+  await page.locator('#sidebar-resize').dblclick();
+  await expect.poll(() => page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width)).toBe(264);
+  await page.setViewportSize({ width: 850, height: 600 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: '../artifacts/herdr-web-sidebar-narrow.png' });
+  expect(errors).toEqual([]);
+});

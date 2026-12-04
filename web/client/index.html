@@ -9,9 +9,9 @@
   <body>
     <section id="gate" aria-labelledby="gate-title">
       <div class="gate-card">
-        <div class="brand-mark">h<span>erd</span>r<span class="brand-dot">●</span></div>
-        <p class="eyebrow">YOUR WORKSPACE, CONNECTED</p>
-        <h1 id="gate-title">全屏沉浸工作区</h1>
+        <div class="brand-mark"><span class="brand-symbol">h</span>herdr <span class="web-badge">WEB</span></div>
+        <p class="eyebrow">你的工作，随时继续</p>
+        <h1 id="gate-title">进入你的工作空间<span class="title-dot">.</span></h1>
         <p id="gate-message" role="alert">普通窗口模式不可用。请验证密钥，并进入全屏沉浸模式。</p>
         <form id="login-form">
           <label for="key">访问密钥</label>
@@ -25,15 +25,18 @@
     </section>
     <main id="workspace" hidden inert>
       <aside class="sidebar">
-        <div class="sidebar-brand">herdr<span>web</span><button id="logout" title="退出登录" aria-label="退出登录">⇥</button></div>
-        <div class="section-title">SPACES <span id="space-count"></span></div>
-        <nav id="spaces" aria-label="工作空间"></nav>
-        <div class="section-title agents-title">AGENTS <span id="agent-count"></span></div>
-        <nav id="agents" aria-label="Agent 会话"></nav>
-        <div class="sidebar-bottom"><span class="dot"></span> 沉浸模式 <button id="help" title="快捷键">⌘</button></div>
+        <div class="sidebar-brand"><span class="brand-symbol">h</span>herdr<span class="web-badge">WEB</span><button id="logout" class="icon-button" title="退出登录" aria-label="退出登录"></button></div>
+        <button id="quick-switch"><span class="quick-label">切换会话</span><kbd>⌘ K</kbd></button>
+        <div id="sidebar-sections">
+          <section id="spaces-section"><div class="section-title">工作空间 <span id="space-count"></span></div><nav id="spaces" aria-label="工作空间"></nav></section>
+          <div id="sidebar-split" class="resize-handle" role="separator" tabindex="0" aria-label="调整工作空间与 Agents 高度" aria-orientation="horizontal" aria-controls="spaces-section" title="上下拖动调整分区 · 双击重置"></div>
+          <section id="agents-section"><div class="section-title">Agents <span id="agent-count"></span></div><nav id="agents" aria-label="Agent 会话"></nav></section>
+        </div>
+        <div class="sidebar-bottom"><span class="dot"></span> 沉浸模式 <button id="help" class="icon-button" title="快捷键" aria-label="快捷键"></button></div>
+        <div id="sidebar-resize" class="resize-handle" role="separator" tabindex="0" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar-sections" title="左右拖动调整宽度 · 双击重置"></div>
       </aside>
       <section class="work">
-        <header class="toolbar"><div id="tabs" role="tablist" aria-label="标签页"></div><button id="refresh" title="重新加载会话" aria-label="重新加载会话">↻</button></header>
+        <header class="toolbar"><div id="tabs" role="tablist" aria-label="标签页"></div><button id="refresh" class="icon-button" title="重新加载会话" aria-label="重新加载会话"></button></header>
         <div class="breadcrumb"><span id="location">选择一个工作空间</span><span id="connection">连接中…</span></div>
         <section id="terminal-area" aria-label="终端工作区"></section>
         <footer><span id="host">Herdr Core</span><span>⌘/Ctrl K 切换会话 <span class="divider">│</span> ⌘/Ctrl F 查找 <span class="divider">│</span> 长按 Esc 退出全屏</span></footer>

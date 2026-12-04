@@ -5,11 +5,21 @@ import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { Immersive, unsupportedReason } from './immersive.js';
 import { sessionLabel } from '../../mods/session-agents/names.js';
+import { agentGroups } from './navigation.js';
+import { initSidebar } from './sidebar.js';
+import { icon } from './icons.js';
 
 const $ = id => document.getElementById(id);
 let authenticated = false, authChanged = false, socket, retry, retryCount = 0, snapshot, spaceId, tabId, directTerminal;
 let panes = [], activePane, noticeTimer, requestSerial = 0, generation = 0, attaching = false, attachQueue = [];
 const pending = new Map(), channels = new Map();
+const foldedGroups = new Set();
+let navigationGroups = [];
+initSidebar();
+for (const [id, name] of [['logout', 'logout'], ['help', 'keyboard'], ['refresh', 'refresh']]) $(id).append(icon(name));
+$('quick-switch').prepend(icon('search'));
+$('quick-switch').querySelector('kbd').textContent = /Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+$('quick-switch').addEventListener('click', showPicker);
 const button = (label, className, action, title = label) => {
   const element = document.createElement('button'); element.textContent = label; element.className = className; element.title = title;
   element.addEventListener('click', action); return element;
@@ -145,32 +155,67 @@ function renderNavigation() {
   const selected = spaces.find(s => s.id === spaceId);
   if (!selected?.tabs.some(t => t.id === tabId)) tabId = selected?.tabs[0]?.id;
   $('space-count').textContent = spaces.length;
+  const spaceScroll = $('spaces').scrollTop, agentScroll = $('agents').scrollTop;
+  const focusedGroup = document.activeElement?.closest?.('.agent-group')?.dataset.group;
+  const focusedWasHeader = document.activeElement?.classList.contains('agent-group-header');
   $('spaces').replaceChildren();
   let machine;
   for (const space of spaces) {
     if (machine !== (space.machine ?? 'local')) {
       machine = space.machine ?? 'local';
-      const heading = document.createElement('div'); heading.className = 'machine'; heading.textContent = space.machine || snapshot.host;
+      const heading = document.createElement('div'); heading.className = 'machine'; heading.textContent = space.machine || snapshot.host; heading.prepend(icon('server'));
       $('spaces').append(heading);
     }
-    $('spaces').append(button(`◇  ${space.name}`, `nav-row ${space.id === spaceId && !directTerminal ? 'selected' : ''}`, () => {
+    const row = button('', `nav-row ${space.id === spaceId ? 'selected' : ''}`, () => {
       spaceId = space.id; tabId = space.tabs[0]?.id; directTerminal = null; renderNavigation();
-    }, `${space.machine || '本机'} · ${space.folder}`));
+    }, `${space.machine || '本机'} · ${space.folder}`);
+    const label = document.createElement('span'); label.className = 'row-label'; label.textContent = space.name;
+    const count = document.createElement('span'); count.className = 'row-count'; count.textContent = space.tabs.length;
+    row.append(icon('folder'), label, count); $('spaces').append(row);
   }
-  const agents = snapshot.terminals.filter(t => t.status?.app || t.reported);
-  $('agent-count').textContent = agents.length;
+  navigationGroups = agentGroups(spaces, snapshot.terminals);
+  const liveIds = new Set(navigationGroups.map(g => g.id));
+  for (const id of foldedGroups) if (!liveIds.has(id)) foldedGroups.delete(id);
+  $('agent-count').textContent = navigationGroups.reduce((total, group) => total + group.agents.length, 0);
   $('agents').replaceChildren();
-  for (const terminal of agents) {
-    const item = button(title(terminal), `nav-row agent ${directTerminal === terminal.address ? 'selected' : ''}`, () => selectTerminal(terminal.address), `${title(terminal)} · ${terminal.address}`);
-    const status = document.createElement('span'); status.className = `status ${['working', 'done', 'blocked', 'error'].includes(terminal.status?.state) ? terminal.status.state : ''}`;
-    item.prepend(status); $('agents').append(item);
+  for (const group of navigationGroups) {
+    const section = document.createElement('section'); section.className = 'agent-group'; section.dataset.group = group.id;
+    const name = group.space?.name || '未归属空间';
+    const machine = group.space?.machine || group.machine || snapshot.host;
+    section.setAttribute('aria-label', `${name} · ${machine}`);
+    const heading = button('', 'agent-group-header', () => {
+      if (foldedGroups.has(group.id)) foldedGroups.delete(group.id); else foldedGroups.add(group.id);
+      renderNavigation();
+    }, `${name} · ${machine}`);
+    heading.setAttribute('aria-expanded', String(!foldedGroups.has(group.id)));
+    const label = document.createElement('span'); label.className = 'group-name'; label.textContent = name;
+    const host = document.createElement('small'); host.textContent = machine;
+    const count = document.createElement('span'); count.className = 'row-count'; count.textContent = group.agents.length;
+    heading.append(icon('chevron'), label, host, count); section.append(heading);
+    const list = document.createElement('div'); list.hidden = foldedGroups.has(group.id);
+    for (const { terminal } of group.agents) {
+      const selectedAgent = directTerminal === terminal.address || !directTerminal && activePane?.address === terminal.address;
+      const state = terminal.status?.state;
+      const item = button('', `nav-row agent ${selectedAgent ? 'selected' : ''}`, () => selectTerminal(terminal.address), `${title(terminal)} · ${terminal.address}`);
+      const status = document.createElement('span'); status.className = `status ${['working', 'done', 'blocked', 'error'].includes(state) ? state : ''}`;
+      const label = document.createElement('span'); label.className = 'row-label'; label.textContent = title(terminal);
+      const badge = document.createElement('span'); badge.className = `agent-state ${state || 'idle'}`;
+      badge.textContent = { working: '进行中', done: '已完成', blocked: '待处理', error: '出错' }[state] || '';
+      item.append(status, label, badge); list.append(item);
+    }
+    section.append(list); $('agents').append(section);
+    if (focusedWasHeader && focusedGroup === group.id) heading.focus({ preventScroll: true });
   }
+  if (!navigationGroups.length) {
+    const empty = document.createElement('div'); empty.className = 'nav-empty'; empty.textContent = '暂无 Agent 会话'; $('agents').append(empty);
+  }
+  $('spaces').scrollTop = spaceScroll; $('agents').scrollTop = agentScroll;
   $('tabs').replaceChildren();
   for (const tab of selected?.tabs ?? []) {
     const first = collectTerminals(tab.root)[0];
     const label = /^\d+$/.test(tab.name) ? title(snapshot.terminals.find(t => t.address === first)) : tab.name;
     const item = button(label, `tab ${tab.id === tabId && !directTerminal ? 'selected' : ''}`, () => { tabId = tab.id; directTerminal = null; renderNavigation(); });
-    item.setAttribute('role', 'tab'); item.setAttribute('aria-selected', String(tab.id === tabId && !directTerminal)); $('tabs').append(item);
+    item.prepend(icon('terminal')); item.setAttribute('role', 'tab'); item.setAttribute('aria-selected', String(tab.id === tabId && !directTerminal)); $('tabs').append(item);
   }
   if (directTerminal) $('tabs').append(button(title(snapshot.terminals.find(t => t.address === directTerminal)), 'tab selected', () => {}));
   $('location').textContent = directTerminal ? snapshot.terminals.find(t => t.address === directTerminal)?.foreground?.cwd || directTerminal : selected?.folder || '未找到工作空间';
@@ -180,7 +225,14 @@ function renderNavigation() {
 }
 
 function collectTerminals(node) { return !node ? [] : node.type === 'terminal' ? [node.terminal] : (node.children ?? []).flatMap(collectTerminals); }
-function selectTerminal(address) { directTerminal = address; renderNavigation(); $('picker').close(); }
+function selectTerminal(address) {
+  const group = navigationGroups.find(g => g.agents.some(a => a.terminal.address === address));
+  if (group?.space) {
+    spaceId = group.space.id;
+    tabId = group.agents.find(a => a.terminal.address === address)?.tab?.id || group.space.tabs[0]?.id;
+  }
+  directTerminal = address; renderNavigation(); $('picker').close();
+}
 let renderedKey;
 function renderTerminals(root) {
   if (directTerminal) root = { type: 'terminal', terminal: directTerminal };

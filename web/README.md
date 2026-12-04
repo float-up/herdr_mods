@@ -28,7 +28,8 @@ npm start
 | --- | --- |
 | 密钥验证 | 服务端验证；HttpOnly / SameSite=Strict cookie，8 小时到期；注销立即断开该会话 WebSocket |
 | Spaces / Tabs | 读取 core 的 `herdr-app` 文档；保留机器归属和现有分屏方向，网页独立选中 |
-| Agents | 实时状态、项目共用的标题选择逻辑；点击切换终端 |
+| Agents | 按 Space 分组，显示机器名、数量与状态，可折叠；子 Agent 沿父终端归属，无法确定归属时独立显示；点击同时切换对应网页 Space/Tab |
+| 侧栏布局 | 拖动右边缘调宽（200–480px，保留终端空间）；拖动工作空间 / Agents 分隔线调整上下比例；双击重置、方向键微调，浏览器记住尺寸 |
 | 现有终端 | xterm.js 实时输入输出、滚动、尺寸变化、鼠标字节、粘贴、浏览器剪贴板 |
 | 全部会话 | ⌘/Ctrl K 按标题、路径、地址筛选，最多显示 100 条 |
 | 终端查找 | ⌘/Ctrl F，Enter / ↑ / ↓ 跳转，Esc 返回终端 |
@@ -37,6 +38,8 @@ npm start
 | 退出 | 退出全屏、关闭网页或停止服务仅断开客户端 |
 
 首版不提供新建/关闭/调整空间结构，不迁移 Files、文件编辑保存、代码搜索、Git Changes、便签、通知信箱、hopen/hget。原生 mod pane 显示明确的未迁移提示，不执行 GPUI 脚本。系统通知、图片粘贴、Kitty 图形/特殊键盘协议与桌面端的全部一致性尚未验证。xterm 自动回复当前与普通输入共用 DATA；未使用私有 xterm API 区分自动回复。
+
+界面采用石墨灰底色与低饱和绿色选中态，提供线条图标、会话搜索入口、独立滚动的 Spaces/Agents 区域和紧凑终端边框。侧栏尺寸仅保存到浏览器 localStorage，不写入 Herdr 配置、不保存终端内容。Space 分组按机器限定的 ID 判断，不按名称或 cwd 猜测。
 
 同时查看同一终端时，core 按最后活动 viewer 决定终端尺寸。网页获得焦点或输入时可能触发桌面端同一终端重排，这是共享 PTY 的行为。每个浏览器连接最多显示 8 个终端，每个终端保留 5,000 行浏览器滚动历史、初次请求 1,500 行 core 历史。
 
@@ -84,7 +87,7 @@ npm run test:browser          # 本机已安装 Google Chrome
 npm run test:browser:headed   # 可见浏览器手动观察
 ```
 
-浏览器测试启动独立 core session、独立 socket/XDG 目录与 Python 回显终端，覆盖真实 Chrome 全屏/键盘锁定、认证拒绝、输入输出、400 KB 连续输出流控、WebSocket 故障重连、退出全屏和锁定失败。测试不会操作用户现有终端。测试截图写入 gitignored `artifacts/`。
+浏览器测试启动独立 core session、独立 socket/XDG 目录与 Python 回显终端，覆盖真实 Chrome 全屏/键盘锁定、认证拒绝、输入输出、400 KB 连续输出流控、WebSocket 故障重连、退出全屏和锁定失败，以及侧栏横纵拖拽、尺寸恢复、分组折叠/跳转与窄屏布局。测试不会操作用户现有终端。测试截图写入 gitignored `artifacts/`。
 
 `server/core.js` 实现 [herdr-core generation 1 framed 协议](https://github.com/herdrdev/herdr-core/blob/main/schema/README.md)，通过 `hc connect` 接入，无 shell 命令拼接。`server/bridge.js` 将受限的 viewer 操作转接 WebSocket；状态事件在内存合并，文档变更/重连时才重读布局，没有周期性轮询。网页端在本地绘制界面，不调用 `herdr-app do`，不更改 App 焦点，也不直接改写其配置文件。
 
