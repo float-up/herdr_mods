@@ -30,7 +30,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search'], help='Install only this module without touching other modules, keys or layouts.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search'], help='Install the selected module and required integration bundles without touching keys or layouts.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -66,9 +66,10 @@ if cli_args.sync_cli is not None:
 
 source = repo_root / "mods" / "code-search"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
-if cli_args.only == 'file-search':
+if cli_args.only in ('file-search', 'code-search'):
     # Stage and check both ends of the successful-open history contract before writing.
-    destinations = {name: home / 'mods' / name for name in ('file-search', 'code-search-files')}
+    names = ('file-search', 'code-search-files') + (('code-search',) if cli_args.only == 'code-search' else ())
+    destinations = {name: home / 'mods' / name for name in names}
     for name, destination in destinations.items():
         if not (destination / '.herdr-code-search-owned').exists():
             raise SystemExit(f'{name} must already be installed and owned; run the full installer first')
@@ -78,7 +79,7 @@ if cli_args.only == 'file-search':
             bundle = Path(tmp) / name
             shutil.copytree(destination, bundle)
             for file in (repo_root / 'mods' / name).iterdir():
-                if file.is_file() and file.suffix in ('.js', '.json', '.txt'):
+                if file.is_file() and file.suffix in ('.js', '.json', '.txt', '.py'):
                     shutil.copy2(file, bundle / file.name)
             for file in ('history.js', 'recent-files.js'):
                 shutil.copy2(source / file, bundle / file)
@@ -89,8 +90,10 @@ if cli_args.only == 'file-search':
             subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
         for name, destination in destinations.items():
             shutil.copytree(destination, backup / name)
-            shutil.copytree(Path(tmp) / name, destination, dirs_exist_ok=True)
-    print('Installed file-search and its Files integration; keys and layouts unchanged.')
+            for file in sorted((Path(tmp) / name).iterdir(), key=lambda file: file.name in ('main.js', 'search-base.js')):
+                if file.is_file():
+                    shutil.copy2(file, destination / file.name)
+    print('Installed ' + ', '.join(names) + '; keys and layouts unchanged. Backup: ' + str(backup))
     raise SystemExit(0)
 
 if cli_args.only:

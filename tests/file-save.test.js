@@ -152,3 +152,36 @@ test('saveTextFile remote (python3): single-chunk, multi-chunk, CAS conflict, fo
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('remote multi-batch append failure aborts owned temp file and leaves original unchanged', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-save-abort-'));
+  try {
+    const file = path.join(dir, 'source.txt'); fs.writeFileSync(file, 'original');
+    const ops = [];
+    await assert.rejects(saveTextFile({ path: file, text: 'x'.repeat(3000), expected: 'original', on: 'ssh', chunkSize: 64,
+      exec: async (cmd, args) => {
+        ops.push(args[2]);
+        if (args[2] === 'append') return { code: 1, stdout: '', stderr: 'simulated transport error' };
+        return realExec(cmd, args);
+      },
+    }), /simulated transport error/);
+    assert.deepEqual(ops, ['begin', 'append', 'abort']);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+    assert.deepEqual(fs.readdirSync(dir), ['source.txt']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('remote chunked commit detects a concurrent external edit and cleans the temporary file', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-save-commit-'));
+  try {
+    const file = path.join(dir, 'source.txt'); fs.writeFileSync(file, 'original');
+    await assert.rejects(saveTextFile({ path: file, text: 'x'.repeat(1500), expected: 'original', on: 'ssh', chunkSize: 64,
+      exec: async (cmd, args) => {
+        if (args[2] === 'commit') fs.writeFileSync(file, 'external');
+        return realExec(cmd, args);
+      },
+    }), error => error.code === 'CONFLICT');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'external');
+    assert.deepEqual(fs.readdirSync(dir), ['source.txt']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

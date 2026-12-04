@@ -110,7 +110,9 @@ npm run test:browser:headed   # 可见浏览器手动观察
 
 便签现在直接复用 `mods/sticky-notes/persistence.js` 的保存流程（命名、重名重试、CAS 冲突另存、索引提交顺序）。原生端注入 `readTextFile/writeTextFile`，网页端注入 Node 文件操作与 SHA 校验；两端保留现有各自索引，不做数据迁移。网页端保留改名前的旧文件，原生端仍仅在新索引提交后清理未被外部修改的旧文件。带 `(2)` 等后缀的网页便签正常编辑会更新原文件，不再反复生成副本。
 
-共享文件更新后，两端需要分别打包/部署才生效：原生安装器将共享文件放在模块本目录，Web 发布时携带仓库内对应文件并重启服务。业务重构本身不自动安装或热替换正在运行的 App 模块。Files 保存服务暂未合并。
+共享文件更新后，两端需要分别打包/部署才生效：原生安装器将共享文件放在模块本目录，Web 发布时携带仓库内对应文件并重启服务。业务重构本身不自动安装或热替换正在运行的 App 模块。
+
+Files 保存内核也已共享：Web 导入 `mods/code-search-files/file-save.js` 的 `REMOTE_WRITE_PY` 并使用 stdin 入口，原生 SSH 继续使用原有 base64 分片入口，共用临时文件写入、权限保留和原子替换逻辑。原生本机仍调用 Herdr 原生 CAS 文件 API，不增加 Python 依赖。Web 的有界读取/保存、严格权限报错及最终摘要复核保留为入口策略。定向安装可用 `python3 scripts/install.py --only code-search` 同步两类搜索与 Files，另用 `--only sticky-notes` 同步便签，不改键位或布局。
 
 搜索生命周期也已共享 `mods/code-search/task.js`：启动 argv、RPC 校验、worker 退出/错误、单飞轮询、启动超时与有界取消重试。800ms 防抖、180ms 轮询、40s worker 超时使用同一组常量；原生 `cx.sleep` 和 Web core 连接仍由各端适配，UI/历史/最近文件不改。切换任务后旧 poll 返回值会被丢弃；Web 增加与原生一致的 10 秒未就绪判断，报错后取消旧任务。搜索 worker 与 RPC Python 文件未改动。
 

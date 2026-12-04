@@ -18,9 +18,12 @@ python3 scripts/install.py                         # 全量安装并同步已连
 python3 scripts/install.py --skip-remote-cli       # 跳过远端 CLI 同步
 python3 scripts/install.py --sync-cli              # 仅同步 CLI 及相关 hooks/Codex 配置
 python3 scripts/install.py --only sticky-notes     # 另支持 scratch-close、file-search
+python3 scripts/install.py --only code-search      # 同步 code-search、file-search 与 Files 集成
 ```
 
 `--only file-search` 同时同步 Files 集成，要求两个模块已安装；`--only` 不改键位/布局。`.env` 中的 `HERDR_GIT_MR_BASE_URL` 仅供本机配置，完整安装以 `0600` 同步。
+
+Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.js` 的 `REMOTE_WRITE_PY`。原生本机仍使用 Herdr `writeTextFile`，SSH 沿用 argv 分片协议；Web 经 stdin 入口复用同一临时文件写入/权限/replace 内核，并保留 1 MiB、普通 UTF-8 文件、严格权限错误及替换前再次校验的策略。不要重新在 `web/server/files.py` 实现保存分支。
 
 ## 代码入口
 

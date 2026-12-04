@@ -1,3 +1,4 @@
+import { REMOTE_WRITE_PY } from '../../mods/code-search-files/file-save.js';
 import { WORKER_TIMEOUT_MS, workerArgs, rpcArgs, parseRpc, launchSearch, pollSearch, cancelSearch } from '../../mods/code-search/task.js';
 import { readFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
@@ -45,7 +46,8 @@ export async function fileOperation(core, context, op, params) {
     payload.expected = params.expected; payload.force = params.force === true;
   }
   const run = async () => {
-    const result = await execute(core, ['python3', '-c', filesSource], context, JSON.stringify(payload));
+    const argv = op === 'save' ? ['python3', '-c', REMOTE_WRITE_PY, 'stdin'] : ['python3', '-c', filesSource];
+    const result = await execute(core, argv, context, JSON.stringify(payload));
     if (result.truncated || result.timed_out) checked(result);
     const value = JSON.parse(result.stdout);
     if (value.error) throw Object.assign(new Error(value.error), { code: value.code });

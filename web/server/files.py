@@ -1,5 +1,5 @@
 """Bounded filesystem operations carried to the selected machine over hc stdin."""
-import hashlib, json, os, stat, sys, tempfile
+import hashlib, json, os, stat, sys
 
 LIMIT = 1024 * 1024
 request = json.load(sys.stdin)
@@ -32,28 +32,6 @@ try:
     elif op == 'read':
         data, text = read(path)
         result = {'path': path, 'text': text, 'sha': hashlib.sha256(data).hexdigest()}
-    elif op == 'save':
-        data = request['text'].encode('utf-8')
-        if len(data) > LIMIT: raise ValueError('保存内容超过 1 MiB')
-        target = os.path.realpath(path)
-        original, _ = read(target)
-        if not request.get('force') and hashlib.sha256(original).hexdigest() != request.get('expected'):
-            raise ValueError('CONFLICT:文件已被外部修改，请重新加载或强制覆盖')
-        fd, tmp = tempfile.mkstemp(prefix='.herdr-web-save-', dir=os.path.dirname(target))
-        try:
-            with os.fdopen(fd, 'wb') as out:
-                out.write(data)
-                out.flush()
-                os.fsync(out.fileno())
-            os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
-            # Recheck immediately before replacement, including during slow writes.
-            latest, _ = read(target)
-            if not request.get('force') and hashlib.sha256(latest).hexdigest() != request.get('expected'):
-                raise ValueError('CONFLICT:文件已被外部修改，请重新加载或强制覆盖')
-            os.replace(tmp, target)
-        finally:
-            if os.path.exists(tmp): os.unlink(tmp)
-        result = {'sha': hashlib.sha256(data).hexdigest()}
     else: raise ValueError('Unknown file operation')
     print(json.dumps(result, ensure_ascii=True))
 except Exception as error:
