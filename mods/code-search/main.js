@@ -4,7 +4,7 @@ import { exec, appHome, readTextFile, spaces, panes, focused, theme, settings, c
 import { filters, token, location, label, groupResults, literalParts } from "./model.js";
 import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
 
-const SEARCH_DEBOUNCE_MS = 800;
+import { SEARCH_DEBOUNCE_MS, WORKER_TIMEOUT_MS, workerArgs, rpcArgs, parseRpc, launchSearch, pollSearch, cancelSearch } from './task.js';
 
 export default class CodeSearch extends View {
   init(props, cx) {
@@ -64,9 +64,8 @@ export default class CodeSearch extends View {
   }
 
   async call(job, command) {
-    const result = await exec("python3", ["-c", this.rpc, job.id, command], { on: job.on, timeout: 3500 });
-    if (result.code !== 0) throw new Error(result.stderr || result.stdout || "无法连接搜索进程");
-    return JSON.parse(result.stdout);
+    const result = await exec("python3", rpcArgs(this.rpc, job.id, command), { on: job.on, timeout: 3500 });
+    return parseRpc(result);
   }
 
   stop(cx) {
@@ -76,13 +75,7 @@ export default class CodeSearch extends View {
     this.job = null;
     this.busy = false;
     if (job) cx.spawn(async cx => {
-      try {
-        // Cancellation can overtake process startup on the SSH transport.
-        for (let attempt = 0; attempt < 10 && !job.exited; attempt++) {
-          if (!(await this.call(job, "stop")).pending) break;
-          await cx.sleep(100);
-        }
-      } catch { /* Worker lease bounds failed cleanup. */ }
+      await cancelSearch(job, { call: (job, command) => this.call(job, command), sleep: ms => cx.sleep(ms) });
     });
   }
 
@@ -113,25 +106,17 @@ export default class CodeSearch extends View {
     // Keep the long-lived exec separate: the app transport buffers its stdout.
     // This process writes no search output; short RPCs fetch bounded batches.
     cx.spawn(async cx => {
-      try {
-        const result = await exec("python3", ["-c", this.worker, "run", job.id, JSON.stringify(options)],
-          { on: job.on, timeout: 40000 });
-        if (result.code !== 0) job.failure = result.stderr || result.stdout || "搜索进程异常退出";
-      } catch (error) { job.failure = String(error); }
-      job.exited = true;
+      await launchSearch(job, () => exec("python3", workerArgs(this.worker, job.id, options),
+        { on: job.on, timeout: WORKER_TIMEOUT_MS }));
     });
     cx.spawn(async cx => {
       try {
         while (this.job === job) {
-          await cx.sleep(180);
-          if (this.job !== job) return;
-          if (job.failure) throw new Error(job.failure);
-          const batch = await this.call(job, "poll");
-          if (this.job !== job) return;
-          if (batch.pending) {
-            if (job.exited || Date.now() - job.started > 10000) throw new Error("搜索进程未就绪或连接已中断；请重试");
-            continue;
-          }
+          const batch = await pollSearch(job, {
+            current: () => this.job === job, sleep: ms => cx.sleep(ms), call: (job, command) => this.call(job, command),
+          });
+          if (!batch) return;
+          if (batch.pending) continue;
           const count = this.rows.length;
           if (this.fileMode) this.acceptFiles(batch);
           else {
@@ -198,13 +183,10 @@ export default class CodeSearch extends View {
     const job = this.job; this.job = null;
     for (const input of [this.query, this.root, this.include, this.exclude]) input.release();
     if (job && this.rpc) {
-      try {
-        for (let attempt = 0; attempt < 3 && !job.exited; attempt++) {
-          if (!(await this.call(job, "stop")).pending) break;
-          if (cx?.sleep) await cx.sleep(60);
-          else break;
-        }
-      } catch {}
+      await cancelSearch(job, {
+        call: (job, command) => this.call(job, command),
+        sleep: cx?.sleep ? ms => cx.sleep(ms) : null, attempts: 3, delay: 60,
+      });
     }
   }
 

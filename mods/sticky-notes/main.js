@@ -1,8 +1,9 @@
+import { saveNote } from './persistence.js';
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps, focused, spaces } from "herdr";
 import {
-  COLORS, MAX_NOTES, noteFileName, nameMatches, baseName, dirName, parseIndex, serializeIndex,
+  COLORS, MAX_NOTES, noteFileName, baseName, parseIndex, serializeIndex,
   assignLegacySpace, visibleNotes, gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp,
 } from "./model.js";
 
@@ -134,45 +135,21 @@ export default class StickyNotes extends View {
   }
 
   async saveNow(note) {
-    const text = note.text ?? '';
-    if (!text.trim()) {
-      // Removing a blank card must preserve its last saved local file.
-      this.notes = this.notes.filter(n => n !== note);
-      await this.writeIndex();
-      return;
-    }
-    const inFolder = note.path && dirName(note.path) === this.folder;
-    if (inFolder && text === note.saved && nameMatches(note.path, text, note.created)) return;
-    const directory = await exec('mkdir', ['-p', this.folder]);
-    if (directory.code !== 0) throw new Error('无法创建 ~/Documents/herdr_sticky_notes');
-    note.updated = Date.now();
-    if (inFolder && nameMatches(note.path, text, note.created)) {
-      try {
-        await writeTextFile(note.path, text, note.saved);
-        note.saved = text;
+    return saveNote(note, {
+      folder: this.folder,
+      removeBlank: async note => {
+        this.notes = this.notes.filter(n => n !== note);
         await this.writeIndex();
-        return;
-      } catch {
-        // Edited elsewhere since we read it: keep both, save ours under a new name.
-        note.path = null; note.saved = null;
-      }
-    }
-    const previous = note.path ? { path: note.path, saved: note.saved } : null;
-    let written = null;
-    for (let attempt = 1; attempt <= 50 && !written; attempt++) {
-      const path = `${this.folder}/${noteFileName(text, note.created, attempt)}`;
-      if (previous && path === previous.path) continue;
-      if (await readTextFile(path).catch(() => null) != null) continue;
-      try { await writeTextFile(path, text, null); written = path; } catch { /* taken: try next */ }
-    }
-    if (!written) throw new Error('无法在 ~/Documents/herdr_sticky_notes 中创建便签文件');
-    note.path = written; note.saved = text;
-    await this.writeIndex();
-    // The first line changed: drop the old file only if nobody else edited it.
-    if (previous) {
-      const current = await readTextFile(previous.path).catch(() => null);
-      if (current === previous.saved) await exec('rm', ['-f', '--', previous.path]).catch(() => null);
-    }
+      },
+      ensureFolder: async () => {
+        const directory = await exec('mkdir', ['-p', this.folder]);
+        if (directory.code !== 0) throw new Error('无法创建 ~/Documents/herdr_sticky_notes');
+      },
+      read: path => readTextFile(path),
+      write: (path, text, expected) => writeTextFile(path, text, expected),
+      persist: () => this.writeIndex(),
+      removePrevious: path => exec('rm', ['-f', '--', path]),
+    });
   }
 
   // ---------- editing ----------

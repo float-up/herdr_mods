@@ -1,0 +1,15 @@
+# Install as a user systemd service after replacing paths. Never run as root.
+[Unit]
+Description=Herdr Web
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/developer/herdr_mods/web
+ExecStart=/usr/bin/node --env-file=.env server/main.js
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

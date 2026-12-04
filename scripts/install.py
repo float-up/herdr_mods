@@ -30,7 +30,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search'], help='Install only this module without touching other modules, keys or layouts.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search'], help='Install the selected module and required integration bundles without touching keys or layouts.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -66,9 +66,10 @@ if cli_args.sync_cli is not None:
 
 source = repo_root / "mods" / "code-search"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
-if cli_args.only == 'file-search':
+if cli_args.only in ('file-search', 'code-search'):
     # Stage and check both ends of the successful-open history contract before writing.
-    destinations = {name: home / 'mods' / name for name in ('file-search', 'code-search-files')}
+    names = ('file-search', 'code-search-files') + (('code-search',) if cli_args.only == 'code-search' else ())
+    destinations = {name: home / 'mods' / name for name in names}
     for name, destination in destinations.items():
         if not (destination / '.herdr-code-search-owned').exists():
             raise SystemExit(f'{name} must already be installed and owned; run the full installer first')
@@ -78,19 +79,21 @@ if cli_args.only == 'file-search':
             bundle = Path(tmp) / name
             shutil.copytree(destination, bundle)
             for file in (repo_root / 'mods' / name).iterdir():
-                if file.is_file() and file.suffix in ('.js', '.json', '.txt'):
+                if file.is_file() and file.suffix in ('.js', '.json', '.txt', '.py'):
                     shutil.copy2(file, bundle / file.name)
             for file in ('history.js', 'recent-files.js'):
                 shutil.copy2(source / file, bundle / file)
             if name == 'file-search':
-                for file in ('model.js', 'worker.py', 'rpc.py'):
+                for file in ('model.js', 'task.js', 'worker.py', 'rpc.py'):
                     shutil.copy2(source / file, bundle / file)
                 shutil.copy2(source / 'main.js', bundle / 'search-base.js')
             subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
         for name, destination in destinations.items():
             shutil.copytree(destination, backup / name)
-            shutil.copytree(Path(tmp) / name, destination, dirs_exist_ok=True)
-    print('Installed file-search and its Files integration; keys and layouts unchanged.')
+            for file in sorted((Path(tmp) / name).iterdir(), key=lambda file: file.name in ('main.js', 'search-base.js')):
+                if file.is_file():
+                    shutil.copy2(file, destination / file.name)
+    print('Installed ' + ', '.join(names) + '; keys and layouts unchanged. Backup: ' + str(backup))
     raise SystemExit(0)
 
 if cli_args.only:
@@ -103,7 +106,7 @@ if cli_args.only:
     if notes_destination.exists():
         shutil.copytree(notes_destination, backup / cli_args.only)
     notes_destination.mkdir(parents=True, exist_ok=True)
-    for name in ('model.js', 'mod.json', 'main.js'):
+    for name in ('model.js',) + (('persistence.js',) if cli_args.only == 'sticky-notes' else ()) + ('mod.json', 'main.js'):
         shutil.copy2(notes_source / name, notes_destination / name)
     (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
     subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
@@ -123,7 +126,7 @@ if destination.exists():
         raise SystemExit("Mod name is already taken; refusing to overwrite")
     shutil.copytree(destination, backup / "code-search")
 destination.mkdir(parents=True, exist_ok=True)
-for file in source.iterdir():
+for file in sorted(source.iterdir(), key=lambda file: file.name == 'main.js'):
     if file.is_file():
         shutil.copy2(file, destination / file.name)
 (destination / ".herdr-code-search-owned").write_text("herdr-code-search\n")
@@ -138,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix='herdr-file-search-') as temporary_bundl
     bundle = Path(temporary_bundle)
     for name in ('main.js', 'mod.json'):
         shutil.copy2(source.parent / 'file-search' / name, bundle / name)
-    for name in ('model.js', 'history.js', 'recent-files.js', 'worker.py', 'rpc.py'):
+    for name in ('model.js', 'task.js', 'history.js', 'recent-files.js', 'worker.py', 'rpc.py'):
         shutil.copy2(source / name, bundle / name)
     shutil.copy2(source / 'main.js', bundle / 'search-base.js')
     subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
@@ -196,7 +199,7 @@ if notes_destination.exists():
         raise SystemExit('sticky-notes name already taken; refusing to overwrite')
     shutil.copytree(notes_destination, backup / 'sticky-notes')
 notes_destination.mkdir(parents=True, exist_ok=True)
-for name in ('main.js', 'model.js', 'mod.json'):
+for name in ('model.js', 'persistence.js', 'mod.json', 'main.js'):
     shutil.copy2(notes_source / name, notes_destination / name)
 (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)

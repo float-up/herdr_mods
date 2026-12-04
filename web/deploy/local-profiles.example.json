@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "profiles": [
+    { "id": "this-space", "name": "This development space", "transport": "local", "session": "default" }
+  ]
+}
