@@ -63,3 +63,21 @@ test('notes persist by Space, preserve external edits and retain files after rem
   assert.equal((await notes.call('notes.list', { space: 's1' })).notes.length, 0);
   assert.equal(await readFile(second.path, 'utf8'), 'Title\nsecond');
 });
+
+test('shared note workflow updates suffixed files in place and retains files when renaming or clearing', async () => {
+  const { Notes } = await import('../server/notes.js');
+  const root = await mkdtemp(join(tmpdir(), 'herdr-web-notes-shared-'));
+  const notes = new Notes({ stateDir: join(root, 'index'), folder: join(root, 'files') });
+  const a = await notes.call('notes.save', { space: 's', text: 'Same\nA' });
+  const b = await notes.call('notes.save', { space: 's', text: 'Same\nB' });
+  assert.notEqual(a.path, b.path);
+  const edited = await notes.call('notes.save', { id: b.id, space: 's', text: 'Same\nEdited', expected: b.sha });
+  assert.equal(edited.path, b.path);
+  const renamed = await notes.call('notes.save', { id: b.id, space: 's', text: 'New title\nEdited', expected: edited.sha });
+  assert.notEqual(renamed.path, b.path);
+  assert.equal(await readFile(b.path, 'utf8'), edited.text);
+  await notes.call('notes.save', { id: b.id, space: 's', text: '  ', expected: renamed.sha });
+  assert.equal(await readFile(renamed.path, 'utf8'), renamed.text);
+  const index = await notes.call('notes.list', { space: 's' });
+  assert.equal(index.notes.length, 2);
+});

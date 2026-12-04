@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import * as model from '../mods/sticky-notes/model.js';
+import { saveNote } from '../mods/sticky-notes/persistence.js';
 
 const source = readFileSync(new URL('../mods/sticky-notes/main.js', import.meta.url), 'utf8')
   .replace(/^import[\s\S]*?from ["'][^"']+["'];\n/gm, '')
@@ -21,7 +22,7 @@ function fixture(overrides = {}) {
     return proxy;
   }
   const Notes = vm.runInNewContext(source + '\nStickyNotes;', {
-    View: class {}, ...model, div: element, v_flex: element, h_flex: element,
+    View: class {}, ...model, saveNote, div: element, v_flex: element, h_flex: element,
     theme: () => ({}), settings: () => ({}), spaces: () => [{ id: 'a', name: 'Project A' }],
     closeOverlay: () => assert.fail('Cancel must not close the notepad'), ...overrides,
   });
@@ -155,4 +156,48 @@ test('save creates the dedicated directory and migrates unchanged legacy files s
   assert.ok(note.path.startsWith('/Documents/herdr_sticky_notes/'));
   assert.equal(files.get(note.path), 'Title\nBody');
   assert.equal(JSON.parse(f.writes[0])[0].path, note.path);
+});
+
+test('native persistence: unchanged, CAS conflict, safe rename and edited-old-file retention', async () => {
+  for (const scenario of ['unchanged', 'conflict', 'rename', 'external-rename', 'index-failure']) {
+    const created = new Date(2026, 11, 2).getTime(), folder = '/Documents/herdr_sticky_notes';
+    const oldPath = `${folder}/${model.noteFileName('Title\nold', created)}`;
+    const old = 'Title\nold';
+    const files = new Map([[oldPath, scenario === 'conflict' || scenario === 'external-rename' ? 'external' : old]]);
+    const events = [];
+    const f = fixture({
+      exec: async (cmd, args) => { events.push([cmd, ...args]); if (cmd === 'rm') files.delete(args.at(-1)); return { code: 0 }; },
+      readTextFile: async path => files.get(path) ?? null,
+      writeTextFile: async (path, text, expected) => {
+        events.push(['write', path, expected]);
+        if ((files.get(path) ?? null) !== expected) throw new Error('CAS conflict');
+        files.set(path, text);
+      },
+    });
+    const note = f.view.notes[0]; Object.assign(note, { created, path: oldPath, saved: old,
+      text: ['rename', 'external-rename', 'index-failure'].includes(scenario) ? 'Renamed\nnew' : scenario === 'unchanged' ? old : 'Title\nnew' });
+    f.view.folder = folder;
+    f.view.writeIndex = async () => { events.push(['index', note.path]); if (scenario === 'index-failure') throw new Error('Index unavailable'); };
+    const saving = Object.getPrototypeOf(f.view).saveNow.call(f.view, note);
+    if (scenario === 'index-failure') await assert.rejects(saving, /Index unavailable/); else await saving;
+    if (scenario === 'unchanged') { assert.deepEqual(events, []); continue; }
+    assert.equal(files.get(note.path), note.text);
+    assert.ok(events.some(e => e[0] === 'index'));
+    if (scenario === 'rename') {
+      assert.equal(files.has(oldPath), false);
+      assert.ok(events.findIndex(e => e[0] === 'rm') > events.findIndex(e => e[0] === 'index'));
+    } else {
+      assert.equal(files.get(oldPath), scenario === 'index-failure' ? old : 'external');
+      assert.ok(!events.some(e => e[0] === 'rm'));
+    }
+    if (scenario === 'conflict') assert.match(note.path, / \(2\)\.txt$/);
+  }
+});
+
+test('native bounded name collisions leave the old file and never publish an unwritten path', async () => {
+  const f = fixture({ exec: async () => ({ code: 0 }), readTextFile: async () => 'occupied', writeTextFile: () => assert.fail('must not overwrite existing files') });
+  f.view.folder = '/Documents/herdr_sticky_notes';
+  const note = f.view.notes[0]; note.created = Date.now(); note.saved = note.text;
+  await assert.rejects(Object.getPrototypeOf(f.view).saveNow.call(f.view, note), /创建便签文件/);
+  assert.equal(note.path, '/a.txt'); assert.deepEqual(f.writes, []);
 });

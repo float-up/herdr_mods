@@ -103,7 +103,7 @@ if cli_args.only:
     if notes_destination.exists():
         shutil.copytree(notes_destination, backup / cli_args.only)
     notes_destination.mkdir(parents=True, exist_ok=True)
-    for name in ('model.js', 'mod.json', 'main.js'):
+    for name in ('model.js',) + (('persistence.js',) if cli_args.only == 'sticky-notes' else ()) + ('mod.json', 'main.js'):
         shutil.copy2(notes_source / name, notes_destination / name)
     (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
     subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
@@ -196,7 +196,7 @@ if notes_destination.exists():
         raise SystemExit('sticky-notes name already taken; refusing to overwrite')
     shutil.copytree(notes_destination, backup / 'sticky-notes')
 notes_destination.mkdir(parents=True, exist_ok=True)
-for name in ('main.js', 'model.js', 'mod.json'):
+for name in ('model.js', 'persistence.js', 'mod.json', 'main.js'):
     shutil.copy2(notes_source / name, notes_destination / name)
 (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)

@@ -1,8 +1,8 @@
-import { writeFile, mkdir, rename, open } from 'node:fs/promises';
+import { writeFile, mkdir, rename, open, unlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { noteFileName } from '../../mods/sticky-notes/model.js';
+import { saveNote } from '../../mods/sticky-notes/persistence.js';
 const sha = text => createHash('sha256').update(text).digest('hex');
 const MAX_TEXT = 128 * 1024;
 async function bounded(path, limit = MAX_TEXT) {
@@ -29,6 +29,25 @@ export class Notes {
     const tmp = join(this.stateDir, `index-${randomUUID()}.tmp`);
     await writeFile(tmp, JSON.stringify(index), { mode: 0o600, flag: 'wx' }); await rename(tmp, join(this.stateDir, 'index.json'));
   }
+  async writeNote(path, text, expected) {
+    if (expected === null) {
+      await writeFile(path, text, { flag: 'wx', mode: 0o600 });
+      return;
+    }
+    const check = async () => {
+      let current;
+      try { current = await bounded(path); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (current === undefined || sha(current) !== expected) throw Object.assign(new Error('便签已被外部修改'), { code: 'CONFLICT' });
+    };
+    await check();
+    const tmp = join(this.folder, `.herdr-note-${randomUUID()}`);
+    try {
+      await writeFile(tmp, text, { mode: 0o600, flag: 'wx' });
+      await check();
+      await rename(tmp, path);
+    } finally { await unlink(tmp).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+  }
   async operation(op, params) {
     const index = await this.index();
     if (op === 'notes.list') {
@@ -54,31 +73,26 @@ export class Notes {
       if (op === 'notes.remove' && !isNew) await this.persist(index.filter(n => n.id !== note.id));
       return { ...note, text: '', sha: params.expected };
     }
-    await mkdir(this.folder, { recursive: true });
-    let canUpdate = false;
-    if (note.name && note.name === noteFileName(params.text, note.created)) {
-      try { canUpdate = sha(await bounded(join(this.folder, note.name))) === params.expected; } catch { /* Save separately. */ }
-    }
-    if (canUpdate) {
-      const path = join(this.folder, note.name), tmp = join(this.folder, `.herdr-note-${randomUUID()}`);
-      await writeFile(tmp, params.text, { mode: 0o600, flag: 'wx' });
-      // Retain the original if another editor saved during the write.
-      if (sha(await bounded(path)) !== params.expected) {
-        const conflictName = noteFileName(params.text, note.created, Date.now());
-        await rename(tmp, join(this.folder, conflictName)); note.name = conflictName;
-      } else await rename(tmp, path);
-    } else {
-      let written = false;
-      for (let attempt = 1; attempt < 10000; attempt++) {
-        const name = noteFileName(params.text, note.created, attempt);
-        try { await writeFile(join(this.folder, name), params.text, { flag: 'wx', mode: 0o600 }); note.name = name; written = true; break; }
-        catch (error) { if (error.code !== 'EEXIST') throw error; }
-      }
-      if (!written) throw new Error('无法生成便签文件名');
-    }
-    note.updated = Date.now();
-    if (isNew) index.push(note);
-    await this.persist(op === 'notes.remove' ? index.filter(n => n.id !== note.id) : index);
+    const draft = { ...note, path: note.name ? join(this.folder, note.name) : null,
+      text: params.text, saved: params.expected };
+    await saveNote(draft, {
+      folder: this.folder,
+      ensureFolder: () => mkdir(this.folder, { recursive: true }),
+      read: bounded,
+      write: (path, text, expected) => this.writeNote(path, text, expected),
+      removeBlank: async () => {}, // Empty-card index policy remains in operation().
+      unchanged: () => false, // A SHA token is not native saved text; always persist index operations.
+      retryUpdate: error => error.code === 'CONFLICT',
+      retryCreate: error => error.code === 'EEXIST',
+      attempts: 9999,
+      createError: '无法生成便签文件名',
+      persist: async () => {
+        note.name = basename(draft.path); note.updated = draft.updated;
+        if (isNew && !index.includes(note)) index.push(note);
+        await this.persist(op === 'notes.remove' ? index.filter(n => n.id !== note.id) : index);
+      },
+      // Web retains old files on rename; never inject native removePrevious here.
+    });
     return { ...note, text: params.text, sha: sha(params.text), path: join(this.folder, basename(note.name)) };
   }
 }
