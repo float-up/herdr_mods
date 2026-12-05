@@ -1,5 +1,5 @@
 // Instant Cmd+W router for terminals:
-// 1. If a floating scratch terminal (`herdr.scratch=1`) is open/focused, destroy and close it.
+// 1. If a floating scratch terminal (`herdr.scratch=1`) is open/focused, hide its window (keep shell alive; `✕` destroys).
 // 2. If the current tab runs an agent, ask in a dismissible confirmation dialog.
 // 3. Otherwise forward immediately to `tab.close`.
 import { View, div } from 'gpui-kit';
@@ -11,8 +11,10 @@ const SCRATCH_LABEL_KEY = 'herdr.scratch';
 const SCRATCH_LABEL_VALUE = '1';
 const STATE = globalThis[Symbol.for('herdr.scratchTerminal.v2')] ??= {
   registry: new Map(),
+  session: null,
   lastClosedAt: 0,
 };
+if (!('session' in STATE)) STATE.session = null;
 const REGISTRY = STATE.registry;
 export default class ScratchClose extends View {
   init(initialProps, cx) {
@@ -34,7 +36,8 @@ export default class ScratchClose extends View {
     const selfOverlay = p.overlay ?? null;
 
     // If opening this popup just tore down the modal scratch-terminal dialog,
-    // `ScratchTerminal.close()` has already killed the terminal and stamped `lastClosedAt`.
+    // `ScratchTerminal.close()` has already hidden the window (keeping the shell alive)
+    // and stamped `lastClosedAt`. Do not forward `tab.close` to the tab underneath.
     const justClosedScratch = STATE.lastClosedAt > 0 && Date.now() - STATE.lastClosedAt < 500;
     if (justClosedScratch) {
       STATE.lastClosedAt = 0;
@@ -42,7 +45,9 @@ export default class ScratchClose extends View {
       return;
     }
 
-    // Fast path: when no scratch terminal is tracked in REGISTRY, only check focused label.
+    // Fast path: when no open scratch dialog is tracked in REGISTRY, only check if
+    // the currently focused terminal itself is a scratch terminal. Hidden background
+    // scratch terminals must never intercept `cmd-w` meant for normal tabs.
     const f = focused();
     const focusedAddr = f?.terminal ?? null;
     let targetAddr = null;
@@ -66,8 +71,14 @@ export default class ScratchClose extends View {
     if (targetAddr) {
       const winOverlay = REGISTRY.get(targetAddr) ?? null;
       REGISTRY.delete(targetAddr);
+      if (!STATE.session || STATE.session.address !== targetAddr) {
+        STATE.session = {
+          address: targetAddr,
+          machine: targetAddr.includes('/') ? targetAddr.split('/')[0] : null,
+          cwd: '',
+        };
+      }
       if (winOverlay) closeOverlay(winOverlay);
-      run('terminal.kill', { terminal: targetAddr });
       return;
     }
 

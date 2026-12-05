@@ -22,7 +22,7 @@
 | 搜索跳转 Files 定位 & 提交信息 | 点击结果或 `Enter` | — | `code-search-files` |
 | Agents 会话标题侧边栏 | — | — | `session-agents` |
 | 便签本（悬浮窗，自动存到 ~/Documents/herdr_sticky_notes） | `⌘⇧N`；窗内 `⌘N` 新建 / `Esc`·`⌘W` 完成 | 便签本 / Sticky Notes | `sticky-notes` |
-| 临时终端（当前本机或 SSH 目录） | `⌘⇧\`；窗内 `⌘W` 销毁 | 临时悬浮终端 / Scratch Terminal | `scratch-terminal` + `scratch-close` |
+| 临时终端（当前本机或 SSH 目录） | `⌘⇧\` 打开/唤回；窗内 `⌘W` 隐藏，点 `✕` 销毁 | 临时悬浮终端 / Scratch Terminal | `scratch-terminal` + `scratch-close` |
 
 ### 1. 代码文本搜索（`code-search`）
 - 自动绑定打开面板时的机器（SSH 或本机）、当前目录与 space/tab；可在“筛选”中修改搜索目录。
@@ -90,7 +90,7 @@
 - 删除会先保存最新内容到 `~/Documents/herdr_sticky_notes`，再从便签本索引移除卡片，本地文件保留。清空内容后关闭也只移除卡片，保留此前保存的文件；空白新便签不保存。选中卡片按 `Delete` / `Backspace`（或编辑顶栏「删除」）打开确认弹窗；点击「确认删除」/ Enter 执行，点击弹窗外 / Esc /「取消」仅取消。编辑正文时 Delete / Backspace 仍正常删字。编辑中每 0.9s 写一份草稿到 `~/.config/herdr-app/data/sticky-notes/draft.json`，崩溃后下次打开自动恢复；便签列表索引在同目录 `index.json`（不会扫描整个 Documents）。
 
 ### 9. 临时终端（`scratch-terminal`）
-- `⌘⇧\` 在当前 space 的机器和目录新建临时 shell，显示于居中浮窗；`⌘W` 或右上角 `✕` 销毁并关闭。
+- `⌘⇧\` 在当前 space 的机器和目录新建临时 shell，显示于居中浮窗；窗内按 `⌘W`（或点击窗外）仅**隐藏关闭浮窗**并保留后台终端进程，再次按 `⌘⇧\` 直接重新挂载回该终端；点击标题栏右上角 `✕` 才真正**销毁终端并关闭窗口**。
 - 启动占位层无边框、阴影和背景，不闪过横线；拿到终端地址后直接显示原生终端，不再通过 8ms 轮询等待终端列表同步。实际 shell 就绪时间仍取决于本机/SSH 连接与 shell 初始化。
 - 在有 Agent 的普通标签页内按 `⌘W`，弹出关闭确认；`Enter` 或点「确认关闭」才结束该标签页的终端与会话。`Esc`、点取消或弹窗外均取消，不关闭标签页。普通 shell 标签页仍直接关闭；临时终端和 Files 沿用各自的关闭行为。
 

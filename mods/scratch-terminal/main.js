@@ -1,10 +1,10 @@
-// Floating temporary terminal (`cmd-shift-\` to open, `cmd-w` to destroy and close).
+// Floating temporary terminal (`cmd-shift-\` to open/reopen, `cmd-w` to hide, `✕` to destroy).
 // Dual-mode view:
-//   1. Launcher (`mode !== 'titlebar'`): frameless placeholder that spawns a shell via `hc run`
-//      on the current space's machine/cwd, opens a modal `kind: "dialog"` overlay
-//      embedding `{ terminal: address }`, focuses it, and closes itself.
+//   1. Launcher (`mode !== 'titlebar'`): frameless placeholder that either re-attaches the
+//      floating dialog to an existing live hidden scratch terminal, toggles an open one hidden,
+//      or spawns a fresh shell via `hc run` on the current space's machine/cwd.
 //   2. Titlebar (`mode === 'titlebar'`): compact draggable header inside the floating window;
-//      shows machine/cwd, handles `cmd-w` and `✕`, and kills the terminal on `close()`.
+//      shows machine/cwd, hides without killing on `cmd-w`/dismiss, and kills only on `✕`.
 import { View, div, svg } from 'gpui-kit';
 import { h_flex } from 'gpui-base';
 import {
@@ -21,10 +21,14 @@ import {
 
 // Shared across copies in the same JS VM so `scratch-close` (`cmd-w`) can coordinate
 // with the floating dialog without accidentally forwarding `tab.close` to the tab underneath.
+// `registry` tracks only currently OPEN dialog overlays (`address -> overlayId`);
+// `session` tracks the hidden-or-open live scratch terminal (`{ address, machine, cwd }`).
 const STATE = globalThis[Symbol.for('herdr.scratchTerminal.v2')] ??= {
   registry: new Map(),
+  session: null,
   lastClosedAt: 0,
 };
+if (!('session' in STATE)) STATE.session = null;
 const REGISTRY = STATE.registry;
 
 function alpha(hex, aa) {
@@ -51,6 +55,14 @@ export default class ScratchTerminal extends View {
 
     if (this.mode === 'launcher') {
       const selfOverlay = p.overlay ?? null;
+      // Pressing `cmd-shift-\` while the floating dialog is already open tears down the modal
+      // dialog first, stamping `lastClosedAt`. Treat that as a clean toggle-hide instead of
+      // immediately reopening.
+      if (STATE.lastClosedAt > 0 && Date.now() - STATE.lastClosedAt < 200) {
+        STATE.lastClosedAt = 0;
+        if (selfOverlay) closeOverlay(selfOverlay);
+        return;
+      }
       const origin = resolveScratchOrigin(spaces(), panes(), focused());
       cx.spawn(async cx => {
         let closedSelf = false;
@@ -79,48 +91,27 @@ export default class ScratchTerminal extends View {
     const addr = p.terminal ?? null;
     const winOverlay = p.overlay ?? null;
     if (addr && winOverlay) REGISTRY.set(addr, winOverlay);
+    if (addr) {
+      STATE.session = {
+        address: addr,
+        machine: p.machine ?? (addr.includes('/') ? addr.split('/')[0] : null),
+        cwd: p.cwd ?? '',
+      };
+    }
     cx.spawn(async () => {
       for (;;) {
         const command = await nextCommand();
         if (/(^|\.)close$/.test(command)) {
-          this.destroyNow();
+          this.hideNow();
           return;
         }
       }
     });
   }
 
-  async launchOrFocus(origin, closeSelf) {
-    // Fast path: skip full `terminals()` FFI copy when no scratch terminal is tracked.
-    if (REGISTRY.size > 0) {
-      const existing = findLiveScratchTerminal(terminals(), REGISTRY);
-      if (existing) {
-        closeSelf();
-        return;
-      }
-      REGISTRY.clear();
-    }
-
-    const { machine, cwd } = origin;
-    let res = await hc(buildHcRunArgs({ machine, cwd }));
-    if (res.code !== 0 && cwd) {
-      // Match Herdr's tab.new behavior: if inherited cwd fails, retry in that machine's home.
-      res = await hc(buildHcRunArgs({ machine, cwd: '' }));
-    }
-    if (res.code !== 0) {
-      const detail = (res.stderr || res.stdout || `exit ${res.code}`).trim();
-      throw new Error(detail);
-    }
-
-    const address = parseRunAddress(res.stdout, machine);
-    if (!address) {
-      throw new Error(`未获取到终端地址：${res.stdout.trim()}`);
-    }
-
-    // The native terminal block subscribes to its address; don't wait for the
-    // terminals() snapshot to catch up or copy the entire list in a polling loop.
+  openScratchDialog({ address, machine, cwd }, closeSelf) {
     // Close the launcher popup BEFORE opening the modal dialog so popup teardown
-    // does not steal keyboard focus away from the new floating terminal.
+    // does not steal keyboard focus away from the floating terminal.
     closeSelf();
 
     // Use `kind: "dialog", modal: true` so Herdr automatically gives keyboard focus
@@ -154,6 +145,71 @@ export default class ScratchTerminal extends View {
       },
     });
     REGISTRY.set(address, overlayId);
+    STATE.session = { address, machine, cwd };
+  }
+
+  async launchOrFocus(origin, closeSelf) {
+    // Fast path: skip full `terminals()` FFI copy when no scratch terminal is tracked.
+    if (REGISTRY.size > 0 || STATE.session) {
+      const tracked = new Map(REGISTRY);
+      if (STATE.session?.address && !tracked.has(STATE.session.address)) {
+        tracked.set(STATE.session.address, null);
+      }
+      const existing = findLiveScratchTerminal(terminals(), tracked);
+      if (existing) {
+        // Already open on screen: keep it open and dismiss launcher.
+        if (REGISTRY.has(existing.address)) {
+          closeSelf();
+          return;
+        }
+        // Hidden in background: re-attach dialog to the existing live shell.
+        const address = existing.address;
+        const machine = STATE.session?.address === address
+          ? STATE.session.machine
+          : (address.includes('/') ? address.split('/')[0] : null);
+        const cwd = existing.cwd || (STATE.session?.address === address ? STATE.session.cwd : '');
+        this.openScratchDialog({ address, machine, cwd }, closeSelf);
+        return;
+      }
+      REGISTRY.clear();
+      STATE.session = null;
+    }
+
+    const { machine, cwd } = origin;
+    let res = await hc(buildHcRunArgs({ machine, cwd }));
+    if (res.code !== 0 && cwd) {
+      // Match Herdr's tab.new behavior: if inherited cwd fails, retry in that machine's home.
+      res = await hc(buildHcRunArgs({ machine, cwd: '' }));
+    }
+    if (res.code !== 0) {
+      const detail = (res.stderr || res.stdout || `exit ${res.code}`).trim();
+      throw new Error(detail);
+    }
+
+    const address = parseRunAddress(res.stdout, machine);
+    if (!address) {
+      throw new Error(`未获取到终端地址：${res.stdout.trim()}`);
+    }
+
+    // The native terminal block subscribes to its address; don't wait for the
+    // terminals() snapshot to catch up or copy the entire list in a polling loop.
+    this.openScratchDialog({ address, machine, cwd }, closeSelf);
+  }
+
+  hideNow() {
+    if (this.destroyed) return;
+    const addr = this.props?.terminal ?? null;
+    const overlayId = this.props?.overlay ?? (addr ? REGISTRY.get(addr) : null);
+    if (addr) {
+      REGISTRY.delete(addr);
+      STATE.session = {
+        address: addr,
+        machine: this.props?.machine ?? (addr.includes('/') ? addr.split('/')[0] : null),
+        cwd: this.props?.cwd ?? '',
+      };
+    }
+    STATE.lastClosedAt = Date.now();
+    if (overlayId) closeOverlay(overlayId);
   }
 
   destroyNow() {
@@ -162,6 +218,8 @@ export default class ScratchTerminal extends View {
     const addr = this.props?.terminal ?? null;
     const overlayId = this.props?.overlay ?? (addr ? REGISTRY.get(addr) : null);
     if (addr) REGISTRY.delete(addr);
+    if (!addr || STATE.session?.address === addr) STATE.session = null;
+    STATE.lastClosedAt = 0;
     if (overlayId) closeOverlay(overlayId);
     if (addr) run('terminal.kill', { terminal: addr });
   }
@@ -171,12 +229,14 @@ export default class ScratchTerminal extends View {
     const addr = this.props?.terminal ?? null;
     if (addr) REGISTRY.delete(addr);
     if (this.destroyed || !addr) return;
-    this.destroyed = true;
-    // Record implicit dialog teardown (e.g. triggered by `mod.open:scratch-close` on ⌘W)
-    // so `scratch-close` knows the scratch terminal was just closed and must not close a tab.
+    // Closing the floating dialog (via ⌘W, outside click, etc.) hides the window
+    // while keeping the temporary shell alive; only clicking `✕` calls `destroyNow()`.
+    STATE.session = {
+      address: addr,
+      machine: this.props?.machine ?? (addr.includes('/') ? addr.split('/')[0] : null),
+      cwd: this.props?.cwd ?? '',
+    };
     STATE.lastClosedAt = Date.now();
-    // Ensure closing via ⌘W, layout switch or app quit destroys the temporary shell.
-    run('terminal.kill', { terminal: addr });
   }
 
   render() {
@@ -213,7 +273,7 @@ export default class ScratchTerminal extends View {
       .when(Boolean(displayCwd), el => el.child(div().flex_1().min_w(0).truncate()
         .text_size(11).text_color(t.dim).child(displayCwd)))
       .when(!displayCwd, el => el.child(div().flex_1()))
-      .child(div().flex_none().text_size(10).text_color(t.dim).child('⌘W 销毁'))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child('⌘W 隐藏 · ✕ 销毁'))
       .child(div()
         .id('scratch-close-btn')
         .w(22)
@@ -225,8 +285,8 @@ export default class ScratchTerminal extends View {
         .rounded(5)
         .text_color(t.muted)
         .cursor_pointer()
-        .hover(s => s.bg(t.hover).text_color(t.foreground))
-        .tooltip('销毁并关闭临时终端 (⌘W)')
+        .hover(s => s.bg(alpha(t.blocked, dark ? '28' : '1a')).text_color(t.blocked))
+        .tooltip('销毁临时终端')
         .on_mouse_down('left', stop)
         .on_click(() => this.destroyNow())
         .child('✕'));
