@@ -273,7 +273,6 @@ export default class ScratchTerminal extends View {
       .when(Boolean(displayCwd), el => el.child(div().flex_1().min_w(0).truncate()
         .text_size(11).text_color(t.dim).child(displayCwd)))
       .when(!displayCwd, el => el.child(div().flex_1()))
-      .child(div().flex_none().text_size(10).text_color(t.dim).child('⌘W 隐藏 · ✕ 销毁'))
       .child(div()
         .id('scratch-close-btn')
         .w(22)
