@@ -146,7 +146,13 @@ class CupertinoThemesTests(unittest.TestCase):
             "background": "canvas",
             "divider": {"width": 1, "color": "border"},
             "children": [
-                {"id": "sidebar", "type": "column", "children": []},
+                {
+                    "id": "sidebar",
+                    "type": "column",
+                    "children": [
+                        {"id": "sidebar-lists", "type": "column", "children": []},
+                    ],
+                },
                 {
                     "id": "work",
                     "type": "column",
@@ -198,6 +204,11 @@ class CupertinoThemesTests(unittest.TestCase):
         self.assertEqual(sample["theme"], THEME_PAIR)
         self.assertEqual(sample["background"], "chrome")
         self.assertNotIn("divider", sample)
+        sidebar_lists = sample["children"][0]["children"][0]
+        self.assertEqual(
+            sidebar_lists["divider"],
+            {"width": 1, "color": "border", "hover": "accent", "active": "accent"},
+        )
         work_children = sample["children"][1]["children"]
         self.assertEqual(work_children[0]["size"]["px"], 46)
         self.assertEqual(work_children[1]["padding"], [0, 10])

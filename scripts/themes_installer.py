@@ -111,6 +111,16 @@ def apply_cupertino_layout(tree, *, home=None, force_theme=False):
     tree["background"] = "chrome"
     tree.pop("divider", None)
 
+    # Give the major SPACES / AGENTS split an interactive full-bleed divider.
+    sidebar_lists = _find(tree, "sidebar-lists")
+    if sidebar_lists is not None:
+        sidebar_lists["divider"] = {
+            "width": 1,
+            "color": "border",
+            "hover": "accent",
+            "active": "accent",
+        }
+
     # Align top chrome horizon: brand (46px) and tabs (46px).
     tabs_node = _find(tree, "tabs")
     if tabs_node and isinstance(tabs_node.get("size"), dict):
