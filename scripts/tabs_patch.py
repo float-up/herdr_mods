@@ -27,7 +27,7 @@ def patch_tabs(source):
     before = '.when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))'
     after = (
         '.when(enabled.includes("changes"), el => el.child('
-        'h_flex().id("panel-changes").h(26).px(8).gap(5).flex_none().items_center().rounded(6)'
+        'h_flex().id("panel-changes").h(28).px(8).gap(5).flex_none().items_center().rounded(6)'
         '.text_size(12).bg(isChangesTabActive() ? t.selected : t.chrome)'
         '.text_color(isChangesTabActive() ? t.foreground : t.muted)'
         '.hover(s => s.bg(t.hover)).on_mouse_down("left", stop)'
@@ -37,6 +37,17 @@ def patch_tabs(source):
     if source.count(before) != 1:
         raise ValueError('Installed Tabs version is incompatible with Git Changes tab button: ' + before)
     source = source.replace(before, after, 1)
+
+    # Remove redundant bottom hairline and align toolbar control height to 28px when matching shipped Tabs chrome.
+    bar_before = '.items_center().bg(t.chrome).border_b(1).border_color(t.border)'
+    if source.count(bar_before) == 1:
+        source = source.replace(bar_before, '.items_center().bg(t.chrome)', 1)
+    panel_btn_before = 'h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)'
+    if source.count(panel_btn_before) == 1:
+        source = source.replace(panel_btn_before, 'h_flex().id(`panel-${id}`).h(28).px(8).gap(5).flex_none().items_center().rounded(6)', 1)
+    add_btn_before = 'const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6)'
+    if source.count(add_btn_before) == 1:
+        source = source.replace(add_btn_before, 'const button = (id, label, action) => div().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(6)', 1)
 
     root_mouse_before = '      .on_mouse_up("left", () => { this.pressed = null; })\n'
     root_mouse_after = (

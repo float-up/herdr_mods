@@ -94,6 +94,11 @@
 - 启动占位层无边框、阴影和背景，不闪过横线；拿到终端地址后直接显示原生终端，不再通过 8ms 轮询等待终端列表同步。实际 shell 就绪时间仍取决于本机/SSH 连接与 shell 初始化。
 - 在有 Agent 的普通标签页内按 `⌘W`，弹出关闭确认；`Enter` 或点「确认关闭」才结束该标签页的终端与会话。`Esc`、点取消或弹窗外均取消，不关闭标签页。普通 shell 标签页仍直接关闭；临时终端和 Files 沿用各自的关闭行为。
 
+### 10. Cupertino Studio 主题与浮动圆角工作区（`themes/cupertino-dark.json` / `themes/cupertino-light.json`）
+- 依据 Apple Human Interface Guidelines 设计的深浅双外观主题对：深色采用低眩光冷灰黑外壳（`#13151a`）配微浮工作区卡片（`#1a1d24`），浅色采用 macOS 瓷白卡片（`#ffffff`）配冷灰外壳（`#eceef3`），所有正文、次级元数据、状态信号与 16 色 ANSI 终端配色均通过 WCAG AA（≥4.5:1）对比度校验。
+- 增强布局统一顶部栏高度至 `46px`（与左侧品牌区齐平），去除外壳多余分割线与单窗格高亮外框（`focus_lone: false`），将主终端区与右侧 Files 面板纳入一致的 `11px` 圆角浮动卡片，并启用 `sheet-pane` 无割裂标题栏（支持 `program_background`）与分屏淡化（`veil: 0.14`）。
+- 布局默认配置为 `{"light": "cupertino-light", "dark": "cupertino-dark"}` 跟随系统/应用外观；可在 Herdr Settings 随时切换其他主题，也可运行 `python3 scripts/install.py --only theme` 单独安装或重新应用该主题与布局外观。
+
 ## 项目结构
 
 ```text
@@ -136,12 +141,16 @@
 │       ├── metrics.js        # cgroup v2/v1 + /proc 只读探测脚本、解析与格式化纯函数
 │       └── monitor.js        # 2 秒轮询调度、失焦休眠、退避重试与状态栏渲染
 ├── scripts/
-│   ├── install.py            # 检查、备份、安装全部模块、克隆接入布局、合并快捷键与同步 hopen CLI
+│   ├── install.py            # 检查、备份、安装全部模块与主题、克隆接入布局、合并快捷键与同步 CLI
+│   ├── themes_installer.py   # Cupertino Studio 深浅主题安全安装器与浮动圆角工作区布局收敛
 │   ├── cli_installer.py      # 本机与 SSH 远端 hopen CLI 安全安装/同步器（基于 hc exec -i）
 │   ├── agents_patch.py       # 对克隆后的官方 agents 源码执行可校验的局部补丁
 │   ├── tabs_patch.py         # 对克隆后的官方 tabs 源码执行可校验的局部补丁
 │   ├── status_patch.py       # 对克隆后的官方 workspace-status 源码执行可校验的局部补丁
 │   └── benchmark.py          # 通过 Herdr 远端通道执行只读搜索并统计耗时/传输量/RSS
+├── themes/
+│   ├── cupertino-dark.json   # Cupertino Studio 深色主题（WCAG AA 全量校验）
+│   └── cupertino-light.json  # Cupertino Studio 浅色主题（WCAG AA 全量校验）
 ├── tests/
 │   ├── test_worker.py        # Python worker 集成测试（内容搜索、文件名模糊排序、取消、失联回收等）
 │   ├── test_hopen.py         # hopen CLI 解析、预检、tabs 补丁与本机/远端安装器测试
