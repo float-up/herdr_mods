@@ -61,7 +61,7 @@ def patch_spaces(source):
         (
             'const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];',
             '''const headed = machineIndex > 0
-        ? v_flex().flex_none().mt(collapsed ? 5 : 6).pt(collapsed ? 5 : 6).border_t(1).border_color(t.border).when(collapsed, el => el.items_center()).child(cell(head))
+        ? v_flex().flex_none().when(collapsed, el => el.items_center()).child(div().h(1).w_full().px(collapsed ? 6 : 8).mt(collapsed ? 5 : 6).mb(collapsed ? 4 : 5).child(div().size_full().bg(t.border + "66"))).child(cell(head))
         : cell(head);
       const items = [headed, ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];''',
         ),
@@ -143,7 +143,7 @@ def patch_spaces(source):
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar()''',
             '''    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(12.5)
-      .child(h_flex().h(28).pl(12).pr(8).items_center().justify_between().text_size(11.5).font_semibold().text_color(t.dim)
+      .child(h_flex().h(28).pl(12).pr(8).items_center().justify_between().text_size(11.5).font_semibold().text_color(t.muted)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child("SPACES"))
         .child(div().id("space-new").size(22).flex_none().flex().items_center().justify_center().rounded(5).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))

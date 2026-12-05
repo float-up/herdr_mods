@@ -24,7 +24,7 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("spaceIconSpec(w, g, tree)", patched)
         self.assertNotIn("bg(fill).items_center().justify_center().text_size(10.5).font_bold()", patched)
         self.assertIn("machineIndex > 0", patched)
-        self.assertIn(".border_t(1).border_color(t.border)", patched)
+        self.assertIn('bg(t.border + "66")', patched)
         self.assertIn(".text_size(12.5)", patched)
         self.assertNotIn("g.ahead > 0", patched)
         self.assertNotIn("g.behind > 0", patched)
@@ -40,7 +40,8 @@ class SidebarPatchTests(unittest.TestCase):
         patched = patch_agents(source)
         self.assertIn("const header = (g, gi = 0) =>", patched)
         self.assertIn("gi > 0", patched)
-        self.assertIn(".border_t(1).border_color(t.border)", patched)
+        self.assertIn('bg(t.border + "66")', patched)
+        self.assertIn('bg(t.dim + "48")', patched)
         self.assertIn(".text_size(12.5)", patched)
         self.assertIn("icon(a.program, 15, t.foreground)", patched)
 

@@ -1,0 +1,35 @@
+{
+  "background": "#1a1d24",
+  "foreground": "#edf0f7",
+  "selection": "#2a4166",
+  "cursor": "#5ca4ff",
+  "ansi": [
+    "#3b4252", "#ff6b6b", "#5fd38d", "#f5c26b", "#5ca4ff", "#c792ea", "#56d4dd", "#d6dce8",
+    "#8b95a8", "#ff8585", "#7be3a4", "#ffd485", "#7cb8ff", "#d8b0f5", "#7be6ee", "#f5f7fb"
+  ],
+  "colors": {
+    "background": "#1a1d24",
+    "foreground": "#edf0f7",
+    "surface": "#1f232c",
+    "canvas": "#13151a",
+    "chrome": "#13151a",
+    "popover": "#222630",
+    "raised": "#252a35",
+    "hover": "#282e3b",
+    "selected": "#243146",
+    "border": "#2a2f3b",
+    "input": "#15181f",
+    "muted": "#b2bacb",
+    "dim": "#919bad",
+    "accent": "#52a0ff",
+    "accent_foreground": "#0b1424",
+    "solid": "#edf0f7",
+    "solid_foreground": "#13151a",
+    "ring": "#52a0ff",
+    "working": "#ffb340",
+    "blocked": "#ff6961",
+    "done": "#34d058",
+    "idle": "#838d9f",
+    "unknown": "#838d9f"
+  }
+}

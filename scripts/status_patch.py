@@ -48,6 +48,15 @@ def patch_status(source):
         1,
     )
 
+    bar_anchor = 'return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)'
+    if source.count(bar_anchor) != 1:
+        raise ValueError('Installed workspace-status version is incompatible (status bar container missing)')
+    source = source.replace(
+        bar_anchor,
+        'return h_flex().size_full().px(10).gap(14).items_center().bg(t.chrome).text_size(11.5).text_color(t.muted)',
+        1,
+    )
+
     body_anchor = '''      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
       .when(Boolean(space?.branch), el => el.child(label("branch", space.branch)))
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} ${list.length === 1 ? "agent" : "agents"}`)
@@ -64,11 +73,11 @@ def patch_status(source):
       .child(
         h_flex()
           .id("shortcuts-help")
-          .h(20)
-          .px(6)
+          .h(22)
+          .px(7)
           .gap(5)
           .items_center()
-          .rounded(4)
+          .rounded(5)
           .cursor_pointer()
           .text_size(11.5)
           .text_color(t.dim)

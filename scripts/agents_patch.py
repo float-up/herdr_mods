@@ -167,7 +167,7 @@ def patch_agents(source):
           .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
           .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
       return gi > 0
-        ? v_flex().flex_none().mt(6).pt(5).border_t(1).border_color(t.border).child(headRow)
+        ? v_flex().flex_none().child(div().h(1).w_full().px(8).mt(6).mb(4).child(div().size_full().bg(t.border + "66"))).child(headRow)
         : headRow;
     };
     const rows = collapsed
@@ -175,7 +175,10 @@ def patch_agents(source):
       : groups.flatMap((g, gi) => [header(g, gi), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);''',
         ),
         (
-            '''      .text_size(13)
+            '''      .bg(t.chrome)
+      .border_t(1)
+      .border_color(t.border)
+      .text_size(13)
       .when(!collapsed, (el) =>
         el.child(
           h_flex()
@@ -199,33 +202,43 @@ def patch_agents(source):
             ),
         ),
       )''',
-            '''      .text_size(12.5)
+            '''      .bg(t.chrome)
+      .text_size(12.5)
       .when(!collapsed, (el) =>
-        el.child(
-          h_flex()
-            .pl(12)
-            .pr(8)
-            .h(28)
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .child(div().text_size(11.5).font_semibold().text_color(t.dim).child("AGENTS"))
-            .child(
-              div()
-                .id("ag-sort")
-                .size(22)
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(5)
-                .text_color(t.dim)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_click(() => openOverlay({ mod: "session-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-                .tooltip(`Sort agents: ${sort.label}`)
-                .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(13)),
-            ),
-        ),
+        el
+          .child(
+            h_flex()
+              .h(9)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .child(div().w(28).h(2.5).rounded_full().bg(t.dim + "48")),
+          )
+          .child(
+            h_flex()
+              .pl(12)
+              .pr(8)
+              .h(26)
+              .flex_none()
+              .items_center()
+              .justify_between()
+              .child(div().text_size(11.5).font_semibold().text_color(t.muted).child("AGENTS"))
+              .child(
+                div()
+                  .id("ag-sort")
+                  .size(22)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(5)
+                  .text_color(t.dim)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(() => openOverlay({ mod: "session-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
+                  .tooltip(`Sort agents: ${sort.label}`)
+                  .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(13)),
+              ),
+          ),
       )''',
         ),
         (

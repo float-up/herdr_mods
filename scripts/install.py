@@ -17,6 +17,7 @@ from picker_patch import patch_picker
 from spaces_patch import patch_spaces
 from status_patch import patch_status
 from tabs_patch import patch_tabs
+from themes_installer import PREVIEW_SVG, apply_cupertino_layout, install_themes
 
 parser = argparse.ArgumentParser(description="Install Herdr Mods and the hopen CLI.")
 parser.add_argument(
@@ -30,7 +31,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search'], help='Install the selected module and required integration bundles without touching keys or layouts.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'theme'], help='Install the selected module (or theme) without touching unrelated modules or keys.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -66,6 +67,24 @@ if cli_args.sync_cli is not None:
 
 source = repo_root / "mods" / "code-search"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
+if cli_args.only == 'theme':
+    backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    backup.mkdir(parents=True, exist_ok=True)
+    installed_themes = install_themes(repo_root, home, backup_dir=backup)
+    status = json.loads(subprocess.check_output(['herdr-app', 'status'], text=True))
+    layout_name = status['layout']
+    layout_path = home / 'layouts' / (layout_name + '.json')
+    tree = json.loads(layout_path.read_text())
+    shutil.copy2(layout_path, backup / (layout_name + '.json'))
+    if apply_cupertino_layout(tree, home=home, force_theme=True):
+        if layout_name.endswith('-code-search') or '-code-search-' in layout_name:
+            preview = home / 'layouts' / (layout_name + '.svg')
+            preview.write_text(PREVIEW_SVG)
+            tree['preview'] = 'layouts/' + layout_name + '.svg'
+        subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    print('Installed themes: ' + ', '.join(p.name for p in installed_themes) + '; applied to layout ' + layout_name + '. Backup: ' + str(backup))
+    raise SystemExit(0)
+
 if cli_args.only in ('file-search', 'code-search'):
     # Stage and check both ends of the successful-open history contract before writing.
     names = ('file-search', 'code-search-files') + (('code-search',) if cli_args.only == 'code-search' else ())
@@ -440,7 +459,7 @@ if files_node.get('content', {}).get('mod') != 'code-search-files':
     tree = json.loads(layout_path.read_text())
     find(tree, 'files')['content']['mod'] = 'code-search-files'
     preview = home / 'layouts' / (candidate + '.svg')
-    preview.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" rx="12" fill="#16191f"/><rect x="12" y="12" width="125" height="376" rx="8" fill="#252a34"/><rect x="149" y="12" width="285" height="376" rx="8" fill="#20242c"/><rect x="446" y="12" width="182" height="376" rx="8" fill="#252a34"/><text x="165" y="48" fill="#b9c9ee" font-family="sans-serif" font-size="18">Code Search + Files</text></svg>')
+    preview.write_text(PREVIEW_SVG)
     tree['preview'] = 'layouts/' + candidate + '.svg'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
@@ -509,6 +528,13 @@ if work_body is not None:
         })
         work_body['floating'] = floating
         subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+install_themes(repo_root, home, backup_dir=backup)
+if apply_cupertino_layout(tree, home=home, force_theme=False):
+    preview = home / 'layouts' / (layout_path.stem + '.svg')
+    preview.write_text(PREVIEW_SVG)
+    tree['preview'] = 'layouts/' + layout_path.stem + '.svg'
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 subprocess.run(["herdr-app", "check", str(destination)], check=True)
 sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
