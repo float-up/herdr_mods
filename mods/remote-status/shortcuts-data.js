@@ -52,7 +52,7 @@ export function buildShortcutGroups(isMac = true) {
         {
           keys: key(mod, shift, '\\'),
           label: '悬浮临时终端',
-          desc: `在当前目录呼出轻量终端，${isMac ? '⌘W' : 'Ctrl+W'} 关闭销毁`,
+          desc: `在当前目录呼出轻量终端，${isMac ? '⌘W' : 'Ctrl+W'} 隐藏保留，点 ✕ 销毁`,
           action: { name: 'mod.open', args: { name: 'scratch-terminal' } },
         },
         {
