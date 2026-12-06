@@ -6,6 +6,7 @@ import {
   parseStatusZ, parseNameStatusZ, parseNumstatZ, buildChangeEntries, buildBranchEntries,
   filterAndGroup, filterAndGroupBranch, parseDiffRows, buildUntrackedDiffRows, parseCommitInfo,
 } from './model.js';
+import { openInEditor } from './editor-router.js';
 
 const RETURN_TABS = globalThis[Symbol.for('herdr.gitChanges.returnTab.v1')] ??= new Map();
 const PREFS = globalThis[Symbol.for('herdr.gitChanges.prefs.v1')] ??= { hideUntracked: false };
@@ -510,31 +511,27 @@ export default class GitChanges extends View {
 
   openInFiles(file, cx) {
     if (!file || !this.root || !this.target.space || file.status === 'D') return;
-    if (findLayoutNode(layout(), 'files')?.content?.mod !== 'code-search-files') {
-      this.notice = '请切换到搜索增强布局以使用 Files 联动';
-      cx.notify();
-      return;
-    }
     const active = focused();
     const space = active?.space ?? this.target.space;
     const tab = active?.tab ?? this.target.tab;
-    setShared('code-search.files-context', {
-      cwd: this.root,
-      on: this.target.on,
+    const opened = openInEditor({
+      id: token(),
+      action: 'open',
+      kind: 'file',
       space,
       tab,
-    });
-    setShared('code-search.open-file', {
-      id: token(),
-      space,
+      pane: active?.pane ?? null,
       on: this.target.on,
+      cwd: this.root,
       path: `${this.root}/${file.path}`,
       line: 1,
       column: 1,
-    });
-    run('layout.select', { stack: 'panel-body', child: 'files' });
-    run('layout.show', { id: 'panel' });
-    run('layout.resize', { id: 'panel', px: 780 });
+      focus: true,
+    }, { spaces, panes, focused, run, setShared });
+    if (!opened.ok) {
+      this.notice = '无法在当前工作区打开文件';
+      cx.notify();
+    }
   }
 
   filterButton(id, text, active, accentColor, fn) {

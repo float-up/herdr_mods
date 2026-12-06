@@ -5,6 +5,7 @@ import { filters, token, location, label, groupResults, literalParts } from "./m
 import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
 
 import { SEARCH_DEBOUNCE_MS, WORKER_TIMEOUT_MS, workerArgs, rpcArgs, parseRpc, launchSearch, pollSearch, cancelSearch } from './task.js';
+import { openInEditor } from './editor-router.js';
 
 export default class CodeSearch extends View {
   init(props, cx) {
@@ -154,26 +155,36 @@ export default class CodeSearch extends View {
   openFile(index, cx) {
     const row = this.rows[index];
     if (!row || !this.target.space) return;
-    const find = node => node?.id === 'files' ? node : node?.children?.map(find).find(Boolean);
-    if (find(layout())?.content?.mod !== 'code-search-files') {
-      this.message = '请切换到安装器创建的搜索增强布局，以使用 Files 联动';
-      cx.notify(); return;
-    }
     // Freeze origin: a later focus change must not reinterpret a remote path.
-    run('space.select', { id: this.target.space });
-    if (this.target.tab) run('tab.select', { id: this.target.tab });
     const baseRoot = this.resultRoot === '/' ? '' : this.resultRoot.replace(/\/+$/, '');
     const relPath = row.path.replace(/^\.\//, '').replace(/^\/+/, '');
-    setShared('code-search.files-context', { cwd: this.resultRoot === '/' ? '/' : baseRoot, on: this.target.on,
-      space: this.target.space, tab: this.target.tab });
-    setShared('code-search.open-file', { id: token(), space: this.target.space,
-      on: this.target.on, path: `${baseRoot}/${relPath}`,
-      line: row.line, column: row.column,
-      ...(this.fileMode ? { recentFile: { on: this.target.on ?? null, space: this.target.space,
-        root: this.resultRoot, path: relPath } } : {}) });
-    run('layout.select', { stack: 'panel-body', child: 'files' });
-    run('layout.show', { id: 'panel' });
-    run('layout.resize', { id: 'panel', px: 780 });
+    const opened = openInEditor({
+      id: token(),
+      action: 'open',
+      kind: 'file',
+      space: this.target.space,
+      tab: this.target.tab,
+      pane: this.target.pane,
+      on: this.target.on,
+      cwd: this.resultRoot === '/' ? '/' : baseRoot,
+      path: `${baseRoot}/${relPath}`,
+      line: row.line,
+      column: row.column,
+      focus: true,
+      ...(this.fileMode ? {
+        recentFile: {
+          on: this.target.on ?? null,
+          space: this.target.space,
+          root: this.resultRoot,
+          path: relPath,
+        },
+      } : {}),
+    }, { spaces, panes, focused, run, setShared });
+    if (!opened.ok) {
+      this.message = '无法定位来源工作区以打开文件';
+      cx.notify();
+      return;
+    }
     if (this.props.overlay) closeOverlay(this.props.overlay);
   }
 

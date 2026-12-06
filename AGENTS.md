@@ -9,7 +9,7 @@
 - 修改接口/UI 前，读取 `HERDR_APP_HOME`（默认 `~/.config/herdr-app`）下的 `AGENTS.md`、存在时的 `AGENTS.local.md`、相关 `herdr.d.ts` / `gpui-kit.d.ts` 以及涉及的官方模块源码。
 - 官方指南、类型、模块和布局可能在启动/升级时重写；**先克隆再扩展**。先改仓库源码，再由安装器同步，不只修安装目录。
 - 安装器会修改运行中的 App、合并快捷键并接入增强布局，**不是纯构建命令**。检查 `.herdr-code-search-owned`，拒绝覆盖第三方同名模块或定制 Files；补丁锚点不匹配应停止。备份在 `code-search-backups/<timestamp>/`，安装失败不保证事务回滚。
-- `upstream.js` 是安装时克隆的快照，不自动跟随 Herdr 升级；`code-search-files/upstream.js`、`file-search/search-base.js` 等不在源码目录是正常的。公共代码通过安装器打包，禁止运行时跨 mod 导入；更改共享逻辑后同步所有受影响 bundle。
+- `upstream.js` 是安装时克隆的快照，不自动跟随 Herdr 升级；`file-search/search-base.js` 等不在源码目录是正常的。`code-search-files` 为独立编辑器 Mod（不再克隆官方 `files`，不依赖 `upstream.js`）。公共代码（含 `editor-router.js`）通过安装器打包，禁止运行时跨 mod 导入；更改共享逻辑后同步所有受影响 bundle。
 - 键位合并在模块加载前执行；跳过无变化的 `keys.json` 写入（重载会清掉 `cx.bind_keys`）。只迁移安装器明确识别的官方/自有旧绑定，保留无关自定义绑定。当前 `cmd-p` 为 file-search，`cmd-alt-p` 为 smart-picker。
 - 保留其他任务的未提交改动。每完成一个能力，验证后单独创建本地 commit；提交不代表授权 push。不要提交本机配置、内网域名、密钥、备份、截图或搜索内容。
 
@@ -65,11 +65,12 @@ Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.j
 - socket 使用短路径 `/tmp/herdr-code-search-<uid>/<token>.sock`，目录 0700 并校验归属。空闲无搜索 worker；Files 自身 watch/poll 不属于搜索任务。`worker.py` 的 preview 仅保留内部操作/测试，当前搜索 UI 不调用。
 - 查询、结果和源码片段不持久化。关键词历史仅会话内存：全局搜索/文件内查找各 50 条、每条 ≤4096 UTF-16 单元；方向键仅绑定关键词输入焦点，向下越过最新记录恢复原输入。
 - ⌘P 最近文件按机器 + Space + root 隔离，LRU 总计 200 条、显示 50 条；`file-search.recent-files.v1` 仅持久化定位信息。仅 Files 成功加载或已有同文件编辑器后记录，失败或取消打开不入历史，重复打开置顶。
-- 布局必须保留 `files`、`panel-body`、`panel` ID。`code-search.open-file` 传请求 ID、space、on、绝对路径和行列，消费后清空；`code-search.files-context` 固定 cwd/on/space/tab，仅原 space/tab 生效，返回树时清除。Files **先 `super.render(cx)` 更新上下文再消费请求**。
-- Files 默认可编辑；rg UTF-8 字节列号转换为编辑器 UTF-16 偏移。保留原树/Git 装饰、未保存修改及同文件再次打开的定位。`⌘⇧E` 必须先选 Files 再显示；Files 内 `⌘W` 收起面板并回终端，不关闭 tab，脏文件先确认。
+- `code-search-files` 为独立 Mod Pane / Mod Tab 编辑器，不强依赖布局中的 `files`/`panel-body`/`panel` 节点；布局中的官方 `files` 保留原版 `{"mod": "files", "props": {"bare": true}}`，布局根注册 `link_handlers: ["code-search-files"]`。统一路由位于 `mods/code-search-files/editor-router.js`（由安装器打包到 `code-search`、`file-search`、`git-tabs`、`git-changes`、`files-panel` 和 `code-search-files`）：同 Tab 复用已有 `code-search-files` pane（经 `code-search.open-file` 带 `targetPane` 投递），无则 `pane.split` 右侧分屏，`focus: false` 保持终端焦点。
+- 编辑器默认可编辑、支持最多 16 个多文件缓冲标签与可折叠目录树（复用 `herdr.repoStatus.v2` 并支持 `drag_paths`）；rg UTF-8 字节列号转换为编辑器 UTF-16 偏移。`⌘⇧E` 在当前 Tab 打开带目录树的编辑器或切换目录树；编辑器内 `⌘W`（绑定 `mod:code-search-files` 与 `CodeSearchFiles` 上下文）多文件时关闭当前标签，单文件/无文件时关闭编辑器窗格并回终端，绝不误关含 Agent 的标签页，脏文件先确认；`close()` 250ms 窗口内把未保存修改写入 `appHome()/data/code-editor/drafts.json`（上限 16 份）兜底原生窗格 `×`。
+- 终端链接拦截由 `mods/code-search-files/link.js` + `link-model.js` 实现：本机仅处理宿主已校验的文本路径，SSH 远端经 3s `sh` 探测存在性与文件/目录类型，二进制/媒体后缀返回 `"pass"` 交回系统默认打开。
 - 本机保存用 `writeTextFile(path, text, expected)`；远端用同目录临时文件、SHA-256 CAS、权限/软链接保留与原子替换。冲突提供重新加载/强制覆盖；离开脏文件先确认。
 - 文件内查找基于已加载且含未保存修改的文本，最多 5,000 匹配，无新 worker。查找视图复用原编辑器与行偏移，仅为可见行生成搜索高亮；失焦编辑器选区不等于持久高亮。保留语法前景色，最多 60,000 span，文本变化才分词；处理 Tab/CRLF/零宽匹配，Esc 返回编辑器或原 Blame。防抖时清旧结果，Enter 先执行待查询。
-- Blame 全文件有界（3,000 行 / 512 KiB），失败降级当前行按需加载；打开整页扩宽面板，退出恢复宽度。Git 读取禁 optional locks/fsmonitor，diff 另禁 autoRefreshIndex；Changes 不引入常驻轮询，Files 保留上游 watch/poll。Changes 使用独立 Tab，保留来源 tab；分支 Diff 基于 merge-base，Untracked 单列，MM 在暂存/未暂存各自出现。
+- Blame 全文件有界（3,000 行 / 512 KiB），失败降级当前行按需加载；窄分屏打开整页 Blame 使用原生 `pane.zoom`，退出自动还原。Git 读取禁 optional locks/fsmonitor，diff 另禁 autoRefreshIndex；Changes 不引入常驻轮询。Changes 使用独立 Tab，保留来源 tab；分支 Diff 基于 merge-base，Untracked 单列，MM 在暂存/未暂存各自出现。
 
 ## 其他模块不可回退的行为
 

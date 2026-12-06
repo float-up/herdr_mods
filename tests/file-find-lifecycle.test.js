@@ -6,6 +6,9 @@ import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
 import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
 import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-info.js';
+import * as router from '../mods/code-search-files/editor-router.js';
+import * as explorer from '../mods/code-search-files/explorer.js';
+import * as drafts from '../mods/code-search-files/drafts.js';
 
 // Exercise the actual controller, with only native GPUI/Herdr calls replaced.
 const source = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
@@ -13,31 +16,58 @@ const source = readFileSync(new URL('../mods/code-search-files/main.js', import.
   .replace('export default class SearchFiles', 'class SearchFiles');
 const actions = [];
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
-  Files: class {}, ...find, buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
+  View: class {}, ...find, ...router, ...explorer, ...drafts,
+  buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
   run: (command, args) => actions.push({ command, args }),
-  focused: () => ({ tab: 't1', pane: null }),
-  panes: () => [{ tab: 't1', pane: 'p1' }],
+  focused: () => ({ tab: 't1', pane: 'p-ed' }),
+  panes: () => [{ tab: 't1', pane: 'p1', terminal: 'term1' }, { tab: 't1', pane: 'p-ed', mod: 'code-search-files' }],
+  spaces: () => [{ id: 's1', active: true, tabs: [{ id: 't1', active: true }] }],
 });
 
-test('Files close command hides panel without closing tabs, including directory tree', () => {
+test('Editor close command closes split pane and focuses sibling terminal without closing tabs', () => {
   for (const file of [null, 'test.txt']) {
     actions.length = 0;
     const view = new SearchFiles();
-    Object.assign(view, { file, dirty: false, restorePanelAfterBlame() {} });
+    Object.assign(view, {
+      paneId: 'p-ed', targetTab: 't1', targetSpace: 's1',
+      buffers: [], activeBufferId: null, file, dirty: false,
+      restoreZoomAfterBlame() {},
+    });
     assert.equal(view.handleCommand('close-panel', {}), true);
-    assert.deepEqual(actions.map(x => x.command), ['layout.hide', 'pane.focus']);
-    assert.equal(actions[0].args.id, 'panel');
+    assert.deepEqual(actions.map(x => x.command), ['pane.close', 'pane.focus']);
+    assert.equal(actions[0].args.pane, 'p-ed');
     assert.equal(actions[1].args.pane, 'p1');
   }
 });
 
-test('Files close command preserves dirty buffer until the user decides', () => {
+test('Editor close command preserves dirty buffer until the user decides', () => {
   actions.length = 0;
   const view = new SearchFiles();
-  Object.assign(view, { file: 'test.txt', dirty: true });
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1',
+    buffers: [], activeBufferId: null, file: 'test.txt', dirty: true,
+  });
   view.handleCommand('close-panel', { notify() {} });
   assert.equal(view.pendingAction.type, 'close-panel');
   assert.equal(view.dirty, true);
+  assert.equal(actions.length, 0);
+});
+
+test('Editor close command closes only the active buffer when multiple files are open', () => {
+  actions.length = 0;
+  let released = 0;
+  const view = new SearchFiles();
+  const b1 = { id: 'b1', path: '/a.js', name: 'a.js', on: null, dirty: false, editor: { focus() {}, release() { released++; } } };
+  const b2 = { id: 'b2', path: '/b.js', name: 'b.js', on: null, dirty: false, editor: { focus() {}, release() { released++; } } };
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1',
+    buffers: [b1, b2], activeBufferId: 'b2', drafts: {}, treeOpen: false,
+    syncPaneTitle() {}, restoreZoomAfterBlame() {},
+  });
+  assert.equal(view.handleCommand('close-panel', { notify() {}, spawn() {} }), true);
+  assert.equal(view.buffers.length, 1);
+  assert.equal(view.activeBufferId, 'b1');
+  assert.equal(released, 1);
   assert.equal(actions.length, 0);
 });
 
@@ -46,6 +76,7 @@ function fixture(text = 'alpha beta alpha') {
   const timers = [];
   let query = 'alpha', range = { start: 0, end: 0 }, reads = 0, inputFocus = 0;
   Object.assign(view, {
+    buffers: [], activeBufferId: null,
     file: 'test.txt', fileText: text, lineOffsets: buildLineOffsets(text), cursorLine: 1,
     openSerial: 1, findOpen: true, findQuery: query, findViewRevision: 0,
     findScroll: { scroll_to_item() {} }, findInput: {

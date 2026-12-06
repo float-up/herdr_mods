@@ -1,6 +1,6 @@
 // Listens for `herdr.open-file` and `herdr.download-file` terminal labels
 // written by the `hopen` / `hget` CLIs (local or SSH remote via herdr-core).
-import { spaces, panes, terminals, layout, run, setShared, openOverlay, hc, notify, window, checking } from 'herdr';
+import { spaces, panes, terminals, focused, layout, run, setShared, openOverlay, hc, notify, window, checking } from 'herdr';
 import {
   OPEN_FILE_LABEL,
   DOWNLOAD_FILE_LABEL,
@@ -11,6 +11,7 @@ import {
   resolveTerminalTarget,
   computeContextCwd,
 } from './open-file-model.js';
+import { openInEditor, closeEditorInTab } from './editor-router.js';
 
 const SEEN_STORAGE_KEY = 'herdr.openFile.seenIds.v1';
 const SEEN_LIMIT = 48;
@@ -100,30 +101,20 @@ async function applyDownloadRequest(term, request) {
   await clearLabelIfSame(term.address, request.id, DOWNLOAD_FILE_LABEL);
 }
 
-async function applyRequest(term, request, cx) {
-  const tree = layout();
-  const panel = findNode(tree, 'panel');
-  const body = findNode(tree, 'panel-body');
-  const files = findNode(tree, 'files');
-
-  if (request.action === 'close') {
-    if (panel && !panel.hidden) run('layout.hide', { id: 'panel' });
-    await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
-    return;
-  }
-
-  if (!panel || !body || files?.content?.mod !== 'code-search-files') {
-    notify({
-      title: '无法在 Files 打开文件',
-      body: '当前布局未启用搜索增强 Files 面板，请切换到 *-code-search 布局或重新运行 scripts/install.py。',
-      level: 'warning',
-    });
-    await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
-    return;
-  }
-
+async function applyRequest(term, request) {
   const allSpaces = spaces();
   const target = resolveTerminalTarget(term, terminals(), panes(), allSpaces);
+
+  if (request.action === 'close') {
+    closeEditorInTab({
+      id: request.id,
+      space: target?.space,
+      tab: target?.tab,
+    }, { spaces, panes, focused, layout, run, setShared });
+    await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
+    return;
+  }
+
   if (!target) {
     notify({
       title: '无法定位来源工作区',
@@ -134,56 +125,23 @@ async function applyRequest(term, request, cx) {
     return;
   }
 
-  const activeSpace = allSpaces.find(s => s.active);
-  const switchingSpace = Boolean(activeSpace && activeSpace.id !== target.space);
-  if (switchingSpace) {
-    run('space.select', { id: target.space });
-    // Let Tabs.syncPanel settle the target space's stored panel visibility first.
-    await cx.sleep(60);
-  }
-  if (target.tab) {
-    const currentSpace = spaces().find(s => s.id === target.space);
-    const activeTab = currentSpace?.tabs?.find(t => t.active);
-    if (!activeTab || activeTab.id !== target.tab) {
-      run('tab.select', { id: target.tab });
-    }
-  }
-
   const contextCwd = computeContextCwd(request, target);
-  setShared('code-search.files-context', {
-    cwd: contextCwd,
-    on: target.on,
+  openInEditor({
+    id: request.id,
+    action: 'open',
+    kind: request.kind,
     space: target.space,
     tab: target.tab,
-  });
-  setShared('code-search.open-file', {
-    id: request.id,
-    space: target.space,
+    pane: target.pane,
     on: target.on,
+    cwd: contextCwd,
     path: request.path,
-    kind: request.kind,
     line: request.line,
     column: request.col,
     blame: request.blame,
     focus: request.focus,
-  });
-
-  run('layout.select', { stack: 'panel-body', child: 'files' });
-  run('layout.show', { id: 'panel' });
-
-  if (request.kind === 'file' && !request.blame) {
-    const freshPanel = findNode(layout(), 'panel');
-    const currentPx = freshPanel?.size?.px ?? 0;
-    if (freshPanel?.hidden || currentPx < 720) {
-      run('layout.resize', { id: 'panel', px: 780 });
-    }
-  }
-
-  // Trigger a redraw right after Tabs.syncPanel's 1000ms pending window so the
-  // target space persists "files" in localStorage.
-  if (switchingSpace) {
-    cx.timer.after(1050, cx => cx.notify());
-  }
+    showTree: request.kind === 'dir',
+  }, { spaces, panes, focused, run, setShared });
 
   await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
 }

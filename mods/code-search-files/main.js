@@ -1,12 +1,22 @@
-// The installer clones the installed Files mod into upstream.js. Keep its tree,
-// watches, Git decorations and navigation; add bounded file-open requests,
-// real-time per-line Git Blame, toggleable full-file Blame view, and clickable
-// GitLab MR / GitHub PR links.
-import Files from './upstream.js';
+// Standalone Herdr Mod Pane / Mod Tab Code Editor & Explorer.
+// Zero dependency on cloning or patching the shipped `files` panel.
+// Supports multi-file buffer tabs, collapsible Explorer with drag_paths,
+// online editing with local/SSH atomic CAS save + local draft recovery,
+// in-file syntax-highlighted find, real-time & full-page Git Blame with
+// native pane.zoom expansion, and clickable GitLab MR / GitHub PR links.
+
+import { View, div, svg } from 'gpui-kit';
+import {
+  Editor, EditorState, Input, InputState, v_flex, h_flex,
+  v_virtual_list, Scrollbar, VirtualListScrollHandle,
+} from 'gpui-base';
+import {
+  appHome, run, shared, setShared, spaces, panes, focused,
+  readTextFile, writeTextFile, watchFolder, exec, theme, settings,
+  window, checking, nextCommand, props as modProps,
+} from 'herdr';
+import * as fs from 'fs/promises';
 import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
-import { Editor, EditorState, Input, InputState, v_flex, h_flex, v_virtual_list, Scrollbar, VirtualListScrollHandle } from 'gpui-base';
-import { appHome, layout, run, shared, setShared, spaces, panes, focused, readTextFile, writeTextFile, exec, theme, settings, window, checking, nextCommand } from 'herdr';
-import { div, svg } from 'gpui-kit';
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
 import { buildFindDocument, findDocumentLine, findLineParts } from './find-view.js';
@@ -16,22 +26,36 @@ import {
 } from './find.js';
 import {
   GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES, ZERO_SHA,
-  parseDotEnv, applyMrBaseUrl, computeBlamePanelWidth,
-  splitFilePath, parseCommitInfo, formatCommitSummary,
+  parseDotEnv, applyMrBaseUrl, splitFilePath, parseCommitInfo,
   buildLineOffsets, offsetToLine, lineToRange,
   formatRelativeTime, formatIsoDate, parseBlamePorcelain,
   parseRemoteInfo, buildCommitUrl, extractReviewRef, extractReviewRefFromHistory,
   buildBlameRows,
 } from './git-info.js';
-
 import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
+import {
+  EDITOR_MOD, OPEN_REQUEST_KEY, editorToken, normalizeAbsPath, parentDirOf, baseNameOf,
+} from './editor-router.js';
+import {
+  PER_FOLDER_LIMIT, TOTAL_ENTRIES_LIMIT, under, relativeToRoot, sharedRepoStatus, listDirectory,
+} from './explorer.js';
+import {
+  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft,
+} from './drafts.js';
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
+const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v1')] ??= new Set();
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
+const MAX_BUFFERS = 16;
+const EDITOR_LANG = {
+  ts: 'js', tsx: 'js', mts: 'js', cts: 'js', jsx: 'js', mjs: 'js', cjs: 'js',
+  h: 'cpp', hh: 'cpp', hpp: 'cpp', hxx: 'cpp', cc: 'cpp', cxx: 'cpp',
+  toml: 'yaml', jsonc: 'json', svelte: 'html', vue: 'html', mdx: 'markdown',
+};
+
 // EditorState and InputState add a deeper `Input` key context. Bind at that
-// depth too: otherwise native input::Search / input::Escape wins before our
-// outer action or on_key_down handler can receive Cmd+F / Esc.
+// depth too so native input::Search / input::Escape does not steal Cmd+F / Esc / Cmd+W.
 const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input) || (CodeSearchFiles > SearchKeywordHistory > Input)';
 const FILES_SHORTCUTS = [
   ['cmd-f', 'find'], ['ctrl-f', 'find'],
@@ -41,15 +65,6 @@ const FILES_SHORTCUTS = [
   ['alt-c', 'toggle-case'], ['alt-w', 'toggle-word'], ['alt-r', 'toggle-regex'],
 ];
 const FILES_COMMANDS = [...new Set(FILES_SHORTCUTS.map(([, command]) => command))];
-
-function findLayoutNode(node, id) {
-  if (node?.id === id) return node;
-  for (const child of node?.children ?? []) {
-    const found = findLayoutNode(child, id);
-    if (found) return found;
-  }
-  return null;
-}
 
 function putBounded(map, key, value, limit) {
   if (map.size >= limit && !map.has(key)) {
@@ -80,13 +95,7 @@ function palette(t) {
   const purple = (dark ? t.ansi13 : null) ?? t.ansi5;
   const cyan = (dark ? t.ansi14 : null) ?? t.ansi6;
   return {
-    dark,
-    blue,
-    green,
-    amber,
-    red,
-    purple,
-    cyan,
+    dark, blue, green, amber, red, purple, cyan,
     blueFill: t.ansi4,
     greenFill: t.ansi2,
     amberFill: t.ansi3 ?? t.blocked,
@@ -106,42 +115,131 @@ function heatColor(heat, p, t) {
   return alpha(t.border, 'aa');
 }
 
-export default class SearchFiles extends Files {
-  init(props, cx) {
+function bufferKey(on, absolutePath) {
+  return `${on ?? ''}\0${normalizeAbsPath(absolutePath)}`;
+}
+
+function editorLanguageFor(path) {
+  const name = String(path ?? '').split('/').pop() ?? '';
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return 'txt';
+  const ext = name.slice(dot + 1).toLowerCase();
+  return EDITOR_LANG[ext] ?? ext;
+}
+
+function createBuffer(req, root) {
+  const absolute = normalizeAbsPath(req.path);
+  return {
+    id: editorToken(),
+    key: bufferKey(req.on ?? null, absolute),
+    path: absolute,
+    relPath: relativeToRoot(root, absolute),
+    name: baseNameOf(absolute) || absolute,
+    on: req.on ?? null,
+    target: splitFilePath(absolute),
+    serial: 1,
+    loading: true,
+    error: null,
+    editor: null,
+    text: null,
+    savedText: null,
+    dirty: false,
+    saving: false,
+    saveError: null,
+    saveConflict: false,
+    saveNotice: null,
+    saveNoticeTimer: null,
+    changeDebounceTimer: null,
+    recoverableDraft: null,
+    lineOffsets: [0],
+    cursorLine: Math.max(1, Number(req.line) || 1),
+    softWrap: false,
+    tabSize: 2,
+    gitCommit: null,
+    gitCommitLoading: true,
+    inGitRepo: false,
+    remoteInfo: null,
+    blameData: null,
+    blameRows: EMPTY_BLAME_ROWS,
+    blameRevision: 0,
+    blameLoading: false,
+    blameFallbackSingle: false,
+    blameError: null,
+    activeReview: null,
+    activeReviewSha: null,
+    reviewLoading: false,
+    singleBlameTimer: null,
+    reviewTimer: null,
+  };
+}
+
+export default class SearchFiles extends View {
+  init(initialProps, cx) {
+    const p = modProps() ?? initialProps ?? {};
+    this.props = p;
     this.width = 760;
     this.height = 720;
-    this.fileAbsolute = null;
-    this.fileText = null;
-    this.savedText = null;
-    this.dirty = false;
-    this.saving = false;
-    this.saveError = null;
-    this.saveConflict = false;
-    this.saveNotice = null;
-    this.saveNoticeTimer = null;
-    this.changeDebounceTimer = null;
+    this.paneId = p.pane ?? null;
+    this.lastPaneTitle = null;
+    this.lastRequest = null;
+
+    // Resolve space/tab/root context
+    const initReq = p.initialRequest ?? null;
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const active = focused();
+    const activeSpace = (initReq?.space ? allSpaces.find(s => s.id === initReq.space) : null)
+      ?? (active?.space ? allSpaces.find(s => s.id === active.space) : null)
+      ?? allSpaces.find(s => s.active)
+      ?? allSpaces[0]
+      ?? null;
+    const activeTabId = initReq?.tab
+      ?? active?.tab
+      ?? activeSpace?.tabs?.find(t => t.active)?.id
+      ?? activeSpace?.tabs?.[0]?.id
+      ?? null;
+    const refPane = allPanes.find(x => x.tab === activeTabId && x.cwd) ?? null;
+
+    this.targetSpace = initReq?.space ?? activeSpace?.id ?? null;
+    this.targetTab = activeTabId;
+    this.on = initReq ? (initReq.on ?? null) : (activeSpace?.machine ?? null);
+    this.root = normalizeAbsPath(
+      initReq?.cwd
+      || (initReq?.kind === 'dir' ? initReq.path : null)
+      || (initReq?.path ? parentDirOf(initReq.path) : null)
+      || refPane?.cwd
+      || active?.cwd
+      || activeSpace?.folder
+      || '/',
+    );
+
+    // Explorer tree state
+    this.treeOpen = Boolean(p.showTree || initReq?.showTree || initReq?.kind === 'dir' || !initReq?.path);
+    this.treeEntries = new Map();
+    this.treeFolders = new Set();
+    this.treePending = new Set();
+    this.treeMarks = {};
+    this.treeError = null;
+    this.treeLoading = false;
+    this.treeLimited = false;
+    this.treeContext = null;
+    this.windowActive = true;
+
+    // Multi-file buffers
+    this.buffers = [];
+    this.activeBufferId = null;
     this.pendingAction = null;
-    this.lineOffsets = [0];
-    this.cursorLine = 1;
+    this.drafts = {};
+    this.draftsLoaded = false;
+
+    // Blame view state
     this.blameMode = false;
-    this.preBlamePanelPx = null;
-    this.blameData = null;
-    this.blameRows = EMPTY_BLAME_ROWS;
-    this.blameRevision = 0;
-    this.blameLoading = false;
-    this.blameFallbackSingle = false;
-    this.blameError = null;
-    this.inGitRepo = false;
-    this.remoteInfo = null;
-    this.activeReview = null;
-    this.activeReviewSha = null;
-    this.reviewLoading = false;
-    this.blameTarget = null;
-    this.blameOn = null;
+    this.zoomedByBlame = false;
     this.blameScroll = VirtualListScrollHandle.new();
     this.blameHandle = cx.focus_handle();
     this.rootHandle = cx.focus_handle();
-    this.restoringFromRefresh = false;
+
+    // Find state (shared across active buffer)
     this.findOpen = false;
     this.findQuery = '';
     this.findCase = false;
@@ -149,31 +247,200 @@ export default class SearchFiles extends Files {
     this.findRegex = false;
     this.resetFindResults();
     this.findDebounceTimer = null;
+    this.findHistoryTimer = null;
     this.findInput = null;
     this.findDocument = null;
     this.findViewRevision = 0;
     this.findScroll = VirtualListScrollHandle.new();
-    if (!checking()) {
-      super.init(props, cx);
-      this.findInput = InputState.new({ placeholder: '在当前文件中查找…' });
-      this.findHistory = sessionHistory('file');
-      this.findInput.on('blur', () => this.findHistory.remember(this.findInput.value()));
-      cx.bind_keys(HISTORY_KEYS.map(([keystroke, command]) => ({
-        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
-      })));
-      this.findInput.on('change', (_ev, cx) => this.handleFindInputChange(cx));
-      this.findInput.on('submit', (ev, cx) => this.stepFind(ev?.shift ? -1 : 1, cx));
-      cx.timer.every(160, cx => this.syncCursorLine(cx));
-      cx.bind_keys(FILES_SHORTCUTS.map(([keystroke, command]) => ({
-        keystroke, action: `code-search-files.${command}`, context: FILES_KEY_CONTEXT,
-      })));
-      cx.spawn(async cx => {
-        for (;;) this.handleCommand(await nextCommand(), cx);
-      });
+
+    if (checking()) return;
+
+    this.claimPaneId();
+    this.findInput = InputState.new({ placeholder: '在当前文件中查找…' });
+    this.findHistory = sessionHistory('file');
+    this.findInput.on('blur', () => this.findHistory.remember(this.findInput.value()));
+    cx.bind_keys(HISTORY_KEYS.map(([keystroke, command]) => ({
+      keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+    })));
+    this.findInput.on('change', (_ev, cx) => this.handleFindInputChange(cx));
+    this.findInput.on('submit', (ev, cx) => this.stepFind(ev?.shift ? -1 : 1, cx));
+
+    cx.bind_keys(FILES_SHORTCUTS.map(([keystroke, command]) => ({
+      keystroke, action: `code-search-files.${command}`, context: FILES_KEY_CONTEXT,
+    })));
+    cx.spawn(async cx => {
+      for (;;) this.handleCommand(await nextCommand(), cx);
+    });
+
+    cx.timer.every(160, cx => this.syncCursorLine(cx));
+    cx.timer.every(500, cx => this.refreshTreeIfDue(cx));
+
+    this.loadDraftStore(cx);
+
+    if (initReq) {
+      this.lastRequest = initReq.id ?? null;
+      if (initReq.kind === 'dir') {
+        this.root = normalizeAbsPath(initReq.path || this.root);
+        this.treeOpen = true;
+      } else if (initReq.path) {
+        this.openBuffer(initReq, cx);
+      }
     }
+    if (this.treeOpen) {
+      this.refreshTree(cx, true);
+    }
+    this.syncPaneTitle();
   }
 
-  // Native shortcuts and nextCommand use the same behavior and guards.
+  claimPaneId() {
+    const all = panes();
+    if (this.paneId && all.some(p => p.pane === this.paneId && p.mod === EDITOR_MOD)) {
+      CLAIMED_PANES.add(this.paneId);
+      const live = all.find(p => p.pane === this.paneId);
+      if (live?.tab) this.targetTab = live.tab;
+      return this.paneId;
+    }
+    const candidates = all.filter(p => p.mod === EDITOR_MOD && !CLAIMED_PANES.has(p.pane));
+    const match = candidates.find(p => this.targetTab && p.tab === this.targetTab && p.focused)
+      ?? candidates.find(p => this.targetTab && p.tab === this.targetTab)
+      ?? candidates.find(p => p.focused)
+      ?? candidates[0]
+      ?? null;
+    if (match) {
+      this.paneId = match.pane;
+      this.targetTab = match.tab;
+      CLAIMED_PANES.add(match.pane);
+    }
+    return this.paneId;
+  }
+
+  livePane() {
+    const id = this.paneId ?? this.claimPaneId();
+    if (!id) return null;
+    return panes().find(p => p.pane === id) ?? null;
+  }
+
+  isPaneFocused() {
+    const p = this.livePane();
+    return Boolean(p?.focused);
+  }
+
+  activeBuffer() {
+    if (!this.activeBufferId) return null;
+    return this.buffers.find(b => b.id === this.activeBufferId) ?? null;
+  }
+
+  // Compatibility accessors used by unit tests and find helpers.
+  get file() { return this.activeBuffer()?.relPath ?? this._testFile ?? null; }
+  set file(v) { this._testFile = v; }
+  get fileText() { return this.activeBuffer()?.text ?? this._testFileText ?? null; }
+  set fileText(v) {
+    const b = this.activeBuffer();
+    if (b) b.text = v;
+    else this._testFileText = v;
+  }
+  get lineOffsets() { return this.activeBuffer()?.lineOffsets ?? this._testLineOffsets ?? [0]; }
+  set lineOffsets(v) {
+    const b = this.activeBuffer();
+    if (b) b.lineOffsets = v;
+    else this._testLineOffsets = v;
+  }
+  get cursorLine() { return this.activeBuffer()?.cursorLine ?? this._testCursorLine ?? 1; }
+  set cursorLine(v) {
+    const b = this.activeBuffer();
+    if (b) b.cursorLine = v;
+    else this._testCursorLine = v;
+  }
+  get code() { return this.activeBuffer()?.editor ?? this._testCode ?? null; }
+  set code(v) {
+    const b = this.activeBuffer();
+    if (b) b.editor = v;
+    else this._testCode = v;
+  }
+  get dirty() {
+    const b = this.activeBuffer();
+    return b ? b.dirty : Boolean(this._testDirty);
+  }
+  set dirty(v) {
+    const b = this.activeBuffer();
+    if (b) b.dirty = Boolean(v);
+    else this._testDirty = Boolean(v);
+  }
+  get openSerial() { return this.activeBuffer()?.serial ?? this._testOpenSerial ?? 0; }
+  set openSerial(v) {
+    const b = this.activeBuffer();
+    if (b) b.serial = v;
+    else this._testOpenSerial = v;
+  }
+
+  anyDirtyBuffer() {
+    return this.buffers.find(b => b.dirty) ?? null;
+  }
+
+  draftFilePath() {
+    return `${appHome()}/data/code-editor/drafts.json`;
+  }
+
+  loadDraftStore(cx) {
+    cx.spawn(async cx => {
+      try {
+        const raw = await fs.readFile(this.draftFilePath(), 'utf8');
+        this.drafts = normalizeDraftStore(JSON.parse(raw));
+      } catch {
+        this.drafts = {};
+      } finally {
+        this.draftsLoaded = true;
+        // Attach recoverable draft to any buffer that finished loading before drafts.json did.
+        let changed = false;
+        for (const buf of this.buffers) {
+          if (!buf.dirty && buf.savedText !== null && !buf.recoverableDraft) {
+            const draft = lookupRecoverableDraft(this.drafts, buf.on, buf.path, buf.savedText);
+            if (draft) {
+              buf.recoverableDraft = draft;
+              changed = true;
+            }
+          }
+        }
+        if (changed) cx.notify();
+      }
+    });
+  }
+
+  async persistDraftStore() {
+    try {
+      const dir = `${appHome()}/data/code-editor`;
+      await fs.mkdir(dir, { recursive: true });
+      const data = JSON.stringify(normalizeDraftStore(this.drafts));
+      await fs.writeFile(this.draftFilePath(), data, 'utf8');
+    } catch { /* Best-effort local recovery draft. */ }
+  }
+
+  updateDraftFor(buf, cx) {
+    if (!buf || buf.savedText === null) return;
+    let text = buf.text;
+    if (buf.editor) {
+      try { text = buf.editor.value(); } catch { /* ignore */ }
+    }
+    this.drafts = buf.dirty && text !== null && text !== buf.savedText
+      ? upsertDraft(this.drafts, buf.on, buf.path, buf.savedText, text)
+      : removeDraft(this.drafts, buf.on, buf.path);
+    cx?.spawn(async () => this.persistDraftStore());
+  }
+
+  syncPaneTitle() {
+    const pane = this.paneId;
+    if (!pane) return;
+    const buf = this.activeBuffer();
+    const title = buf ? buf.name : (baseNameOf(this.root) || 'Files');
+    if (title === this.lastPaneTitle) return;
+    this.lastPaneTitle = title;
+    try {
+      run('pane.rename', { pane, name: title });
+    } catch { /* ignore */ }
+  }
+
+  // ---- Commands & Focus ----
+
   handleCommand(command, cx) {
     command = command.replace(/^code-search-files\./, '');
     if (command === 'focus') {
@@ -184,7 +451,7 @@ export default class SearchFiles extends Files {
       return true;
     }
     if (command === 'close-panel') {
-      this.requestAction({ type: 'close-panel' }, cx);
+      this.handleCloseShortcut(cx);
       return true;
     }
     if (!this.file) return false;
@@ -210,58 +477,599 @@ export default class SearchFiles extends Files {
     }
   }
 
-  refresh(cx) {
-    // Never wipe an open file with unsaved edits when terminal cwd/tab/space changes.
-    if (this.file && this.dirty) return;
-    this.restoringFromRefresh = true;
-    try {
-      super.refresh(cx);
-    } finally {
-      this.restoringFromRefresh = false;
+  handleCloseShortcut(cx) {
+    const active = this.activeBuffer();
+    if (active && this.buffers.length > 1) {
+      this.requestCloseBuffer(active.id, cx);
+      return;
     }
+    if (active) {
+      if (active.dirty) {
+        this.pendingAction = { type: 'close-panel', bufferId: active.id };
+        cx?.notify?.();
+        return;
+      }
+      this.closeSelfPane(cx);
+      return;
+    }
+    if (this.dirty) {
+      this.pendingAction = { type: 'close-panel' };
+      cx?.notify?.();
+      return;
+    }
+    this.closeSelfPane(cx);
   }
 
-  close() {
+  closeSelfPane(cx) {
+    if (this.findOpen) this.closeFind(cx);
+    this.restoreZoomAfterBlame();
+    try { this.activeBuffer()?.editor?.blur(); } catch { /* ignore */ }
+
+    const allPanes = panes();
+    const pane = this.paneId ?? this.claimPaneId();
+    const tabId = this.targetTab ?? focused()?.tab ?? null;
+    const tabPanes = tabId ? allPanes.filter(p => p.tab === tabId) : [];
+    const siblings = tabPanes.filter(p => p.pane !== pane);
+
+    if (pane && siblings.length > 0) {
+      run('pane.close', { pane });
+      run('pane.focus', { pane: siblings[0].pane });
+      return;
+    }
+    if (tabId) {
+      const space = spaces().find(s => (s.tabs ?? []).some(t => t.id === tabId));
+      const otherTabs = (space?.tabs ?? []).filter(t => t.id !== tabId);
+      if (otherTabs.length > 0) {
+        run('tab.close', { id: tabId });
+        return;
+      }
+    }
+    // Fallback for lone pane in lone tab: clear buffers & show explorer
+    for (const buf of [...this.buffers]) this.releaseBuffer(buf);
+    this.buffers = [];
+    this.activeBufferId = null;
+    this.treeOpen = true;
+    cx?.notify?.();
+  }
+
+  async close() {
+    if (this.paneId) CLAIMED_PANES.delete(this.paneId);
     this.findHistory?.remember(this.findQuery);
     this.findHistoryTimer?.cancel();
-    this.clearBlameTimers();
-    this.changeDebounceTimer?.cancel();
-    this.changeDebounceTimer = null;
-    this.saveNoticeTimer?.cancel();
-    this.saveNoticeTimer = null;
     this.cancelFindSearch();
+    this.treeContext?.watch?.pending?.cancel();
+
+    // Flush dirty buffers to local drafts within the 250ms cleanup budget.
+    let hasDirty = false;
+    for (const buf of this.buffers) {
+      if (buf.dirty && buf.savedText !== null) {
+        let text = buf.text;
+        try { if (buf.editor) text = buf.editor.value(); } catch { /* ignore */ }
+        if (text !== null && text !== buf.savedText) {
+          this.drafts = upsertDraft(this.drafts, buf.on, buf.path, buf.savedText, text);
+          hasDirty = true;
+        }
+      }
+      this.releaseBuffer(buf);
+    }
+    this.buffers = [];
+    this.activeBufferId = null;
     this.findInput?.release();
     this.findInput = null;
     this.findDocument = null;
     this.findScroll.release();
-    this.code?.release();
-    this.code = null;
-  }
+    this.blameScroll.release();
 
-  clearBlameTimers() {
-    this.singleBlameTimer?.cancel();
-    this.singleBlameTimer = null;
-    this.reviewTimer?.cancel();
-    this.reviewTimer = null;
-  }
-
-  expandPanelForBlame() {
-    const panel = findLayoutNode(layout(), 'panel');
-    const currentPx = (this.width > 0 ? this.width : null) ?? panel?.size?.px ?? 368;
-    const targetPx = computeBlamePanelWidth(currentPx, panel?.max ?? 900);
-    if (targetPx) {
-      if (this.preBlamePanelPx == null) this.preBlamePanelPx = currentPx;
-      run('layout.resize', { id: 'panel', px: targetPx });
+    if (hasDirty) {
+      await this.persistDraftStore();
     }
   }
 
-  restorePanelAfterBlame() {
-    if (this.preBlamePanelPx != null) {
-      const prevPx = this.preBlamePanelPx;
-      this.preBlamePanelPx = null;
-      run('layout.resize', { id: 'panel', px: prevPx });
+  releaseBuffer(buf) {
+    if (!buf) return;
+    buf.singleBlameTimer?.cancel();
+    buf.reviewTimer?.cancel();
+    buf.changeDebounceTimer?.cancel();
+    buf.saveNoticeTimer?.cancel();
+    try { buf.editor?.release(); } catch { /* ignore */ }
+    buf.editor = null;
+  }
+
+  // ---- Native Zoom & Pop-Out ----
+
+  expandZoomForBlame() {
+    const p = this.livePane();
+    if (!p || p.zoomed) return;
+    const siblingCount = panes().filter(x => x.tab === p.tab).length;
+    if (siblingCount > 1 && (this.width ?? 760) < 780) {
+      this.zoomedByBlame = true;
+      run('pane.zoom', { pane: p.pane });
     }
   }
+
+  restoreZoomAfterBlame() {
+    if (!this.zoomedByBlame) return;
+    this.zoomedByBlame = false;
+    const p = this.livePane();
+    if (p?.zoomed) run('pane.zoom', { pane: p.pane });
+  }
+
+  toggleZoom() {
+    const p = this.livePane();
+    if (!p) return;
+    this.zoomedByBlame = false;
+    run('pane.zoom', { pane: p.pane });
+  }
+
+  popOutToTab(cx) {
+    const dirty = this.anyDirtyBuffer();
+    if (dirty) {
+      this.activeBufferId = dirty.id;
+      this.pendingAction = { type: 'pop-out', bufferId: dirty.id };
+      cx.notify();
+      return;
+    }
+    this.runPopOut(cx);
+  }
+
+  runPopOut(cx) {
+    const buf = this.activeBuffer();
+    const tabName = buf?.name || baseNameOf(this.root) || 'Editor';
+    const req = buf
+      ? {
+          id: editorToken(),
+          action: 'open',
+          kind: 'file',
+          path: buf.path,
+          cwd: this.root,
+          on: buf.on,
+          space: this.targetSpace,
+          line: buf.cursorLine,
+          column: 1,
+          blame: this.blameMode,
+          focus: true,
+          showTree: true,
+        }
+      : {
+          id: editorToken(),
+          action: 'open',
+          kind: 'dir',
+          path: this.root,
+          cwd: this.root,
+          on: this.on,
+          space: this.targetSpace,
+          focus: true,
+          showTree: true,
+        };
+    const p = this.livePane();
+    const siblingCount = p ? panes().filter(x => x.tab === p.tab).length : 0;
+    run('tab.new', {
+      name: tabName,
+      space: this.targetSpace,
+      mod: EDITOR_MOD,
+      props: { initialRequest: req, showTree: true },
+    });
+    if (p && siblingCount > 1) {
+      run('pane.close', { pane: p.pane });
+    }
+    cx.notify();
+  }
+
+  // ---- Explorer Tree ----
+
+  treeKey() {
+    return JSON.stringify({ root: this.root, on: this.on });
+  }
+
+  isTreeContextCurrent(ctx) {
+    return this.treeContext === ctx && this.treeKey() === ctx.key;
+  }
+
+  refreshTreeIfDue(cx) {
+    if (!this.treeOpen) return;
+    const visible = window()?.visible !== false;
+    const active = window()?.active !== false;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    const ctx = this.treeContext;
+    if (!ctx || !visible) return;
+    if (refocused && (ctx.dirtyAt || !ctx.watch)) ctx.catchUp = true;
+    if (!active || this.treeLoading) return;
+    const now = Date.now();
+    if (ctx.catchUp || (ctx.dirtyAt && now >= ctx.watchAt) || now >= ctx.pollAt) {
+      this.refreshTree(cx, false);
+    }
+  }
+
+  watchTreeRoot(root, ctx, cx) {
+    if (ctx.on || ctx.watch?.root === root) return;
+    ctx.watch?.pending?.cancel();
+    const watch = { root };
+    ctx.watch = watch;
+    cx.spawn(async cx => {
+      try {
+        while (this.treeContext === ctx && ctx.watch === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          if (paths.length && ctx.watch === watch && this.isTreeContextCurrent(ctx)) {
+            ctx.dirtyAt = Date.now() + 1;
+            this.refreshTreeIfDue(cx);
+          }
+        }
+      } catch {
+        if (ctx.watch === watch) ctx.watch = null;
+      }
+    });
+  }
+
+  async loadTreeFolder(path, ctx) {
+    const entries = await listDirectory(path ? under(ctx.root, path) : ctx.root, ctx.on, { exec, window, settings });
+    if (!this.isTreeContextCurrent(ctx) || (path && !this.treeFolders.has(path))) return;
+    const used = [...this.treeEntries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
+    const bounded = entries
+      .slice(0, Math.max(0, Math.min(PER_FOLDER_LIMIT, TOTAL_ENTRIES_LIMIT - used)))
+      .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    this.treeEntries.set(path, bounded);
+    if (entries.length > PER_FOLDER_LIMIT || used + entries.length > TOTAL_ENTRIES_LIMIT) {
+      this.treeLimited = true;
+    }
+  }
+
+  refreshTree(cx, forceReset = false) {
+    const nextKey = this.treeKey();
+    const visiting = forceReset || nextKey !== this.treeContext?.key;
+    if (visiting) {
+      this.treeContext?.watch?.pending?.cancel();
+      this.treeContext = { key: nextKey, root: this.root, on: this.on, dirtyAt: 0 };
+      this.treeEntries = new Map();
+      this.treeFolders = new Set();
+      this.treePending = new Set();
+      this.treeMarks = {};
+      this.treeError = null;
+      this.treeLimited = false;
+      this.treeLoading = false;
+    }
+    const ctx = this.treeContext;
+    const now = Date.now();
+    if (!ctx?.root) {
+      if (ctx) { ctx.catchUp = false; ctx.dirtyAt = 0; ctx.pollAt = now + 10000; }
+      return;
+    }
+    if (this.treeLoading) return;
+    if (ctx.catchUp && !ctx.dirtyAt) ctx.dirtyAt = now + 1;
+    const request = {
+      after: visiting ? now + 1 : ctx.dirtyAt || (ctx.lastStatus ?? -1) + 1,
+      visiting,
+      urgent: visiting || ctx.catchUp,
+      allowInactive: visiting,
+    };
+    ctx.catchUp = false;
+    ctx.pollAt = ctx.watchAt = now + 10000;
+    this.treeLoading = true;
+    this.treeLimited = false;
+
+    cx.spawn(async cx => {
+      try {
+        this.watchTreeRoot(ctx.root, ctx, cx);
+        const dirtyAtListing = ctx.dirtyAt;
+        for (const path of ['', ...this.treeFolders]) {
+          if (!this.isTreeContextCurrent(ctx)) return;
+          await this.loadTreeFolder(path, ctx);
+        }
+        const top = await exec('git', [...GIT_READ_FLAGS, 'rev-parse', '--show-toplevel'], { cwd: ctx.root, on: ctx.on }).catch(() => null);
+        if (!this.isTreeContextCurrent(ctx)) return;
+        const marks = {};
+        let covered = dirtyAtListing;
+        if (top?.code === 0) {
+          const gitRoot = top.stdout.trim();
+          const scan = await sharedRepoStatus(gitRoot, ctx.on, request, cx, () => this.treeContext === ctx, { exec, window });
+          if (!scan || !this.isTreeContextCurrent(ctx)) return;
+          const { status, started, pollAt, watchAt } = scan;
+          ctx.lastStatus = started;
+          ctx.pollAt = pollAt;
+          ctx.watchAt = watchAt;
+          covered = Math.min(dirtyAtListing, started);
+          if (request.urgent && request.after > started) ctx.catchUp = true;
+          if (status?.code === 0) {
+            for (const entry of status.stdout.split('\0').filter(Boolean).slice(0, TOTAL_ENTRIES_LIMIT)) {
+              const xy = entry.slice(0, 2);
+              marks[under(gitRoot, entry.slice(3))] = xy === '??' || xy.includes('A') ? 'A' : xy.includes('U') ? 'U' : xy.includes('D') ? 'D' : 'M';
+            }
+          }
+        } else {
+          ctx.watchAt = Date.now();
+        }
+        if (!this.isTreeContextCurrent(ctx)) return;
+        if (ctx.dirtyAt <= covered) ctx.dirtyAt = 0;
+        this.treeMarks = marks;
+        this.treeError = null;
+      } catch (e) {
+        if (this.isTreeContextCurrent(ctx)) this.treeError = String(e);
+      } finally {
+        if (this.treeContext === ctx) this.treeLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toggleTreeFolder(path, cx) {
+    if (this.treeFolders.has(path)) {
+      for (const folder of [...this.treeFolders]) {
+        if (folder === path || folder.startsWith(`${path}/`)) {
+          this.treeFolders.delete(folder);
+          this.treeEntries.delete(folder);
+        }
+      }
+      cx.notify();
+      return;
+    }
+    this.treeFolders.add(path);
+    if (!this.treeEntries.has(path) && !this.treePending.has(path)) {
+      const ctx = this.treeContext;
+      this.treePending.add(path);
+      cx.spawn(async cx => {
+        try { await this.loadTreeFolder(path, ctx); }
+        catch (e) { if (this.isTreeContextCurrent(ctx)) this.treeError = String(e); }
+        finally {
+          if (this.treeContext === ctx) this.treePending.delete(path);
+          cx.notify();
+        }
+      });
+    }
+    cx.notify();
+  }
+
+  toggleExplorer(cx) {
+    this.treeOpen = !this.treeOpen;
+    if (this.treeOpen && (!this.treeContext || !this.treeEntries.size)) {
+      this.refreshTree(cx, false);
+    }
+    cx.notify();
+  }
+
+  // ---- Multi-File Buffer Open / Switch / Close ----
+
+  rememberQuickOpen(request, path, on) {
+    const entry = openedRecentFile(request, path, on);
+    if (entry) setShared(RECENT_FILES_KEY, rememberRecentFile(shared(RECENT_FILES_KEY), entry));
+  }
+
+  openBuffer(req, cx) {
+    if (!req?.path) return;
+    const absolute = normalizeAbsPath(req.path);
+    const on = req.on !== undefined ? (req.on ?? null) : this.on;
+    if (req.cwd && !this.buffers.length) {
+      this.root = normalizeAbsPath(req.cwd);
+      this.on = on;
+    }
+    if (req.showTree) {
+      this.treeOpen = true;
+      this.refreshTree(cx, false);
+    }
+
+    const key = bufferKey(on, absolute);
+    const existing = this.buffers.find(b => b.key === key);
+    if (existing) {
+      this.activeBufferId = existing.id;
+      this.pendingAction = null;
+      this.rememberQuickOpen(req, existing.path, existing.on);
+      if (req.line != null && Number(req.line) >= 1 && existing.editor) {
+        const text = existing.text ?? '';
+        existing.cursorLine = Math.max(1, Math.min(existing.lineOffsets.length, Number(req.line)));
+        existing.editor.set_selected_range(matchRange(text, Number(req.line), Number(req.column ?? req.col) || 1));
+        this.onCursorLineChanged(existing, cx);
+      }
+      if (req.blame && !this.blameMode) {
+        this.enterBlameMode(cx);
+      } else if (req.focus !== false) {
+        if (this.findOpen) this.findInput?.focus();
+        else if (this.blameMode) this.blameHandle.focus();
+        else existing.editor?.focus();
+      }
+      if (this.findOpen) {
+        this.recomputeFind(cx, { text: existing.text ?? '', jump: false, skipNotify: true });
+        this.findScroll.scroll_to_item(Math.max(0, existing.cursorLine - 1), 'center');
+      }
+      this.syncPaneTitle();
+      cx.notify();
+      return;
+    }
+
+    // Evict oldest clean non-active buffer if at cap.
+    if (this.buffers.length >= MAX_BUFFERS) {
+      const victimIdx = this.buffers.findIndex(b => !b.dirty && b.id !== this.activeBufferId);
+      if (victimIdx >= 0) {
+        const [victim] = this.buffers.splice(victimIdx, 1);
+        this.releaseBuffer(victim);
+      }
+    }
+
+    const buf = createBuffer({ ...req, path: absolute, on }, this.root);
+    this.buffers.push(buf);
+    this.activeBufferId = buf.id;
+    this.pendingAction = null;
+    if (req.blame) {
+      this.blameMode = true;
+      this.expandZoomForBlame();
+    } else if (this.blameMode) {
+      this.blameMode = false;
+      this.restoreZoomAfterBlame();
+    }
+    this.syncPaneTitle();
+    this.loadBufferContent(buf, req, cx);
+    cx.notify();
+  }
+
+  loadBufferContent(buf, req, cx) {
+    const serial = ++buf.serial;
+    buf.loading = true;
+    buf.error = null;
+    buf.gitCommitLoading = Boolean(buf.target);
+    const shouldFocus = req ? req.focus !== false : true;
+
+    cx.spawn(async cx => {
+      try {
+        const text = await readTextFile(buf.path, { on: buf.on });
+        if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+        if (text === null) throw new Error('文件已不存在');
+        if (text.includes('\0')) throw new Error('二进制文件不支持预览');
+
+        buf.text = text;
+        buf.savedText = text;
+        buf.dirty = false;
+        buf.loading = false;
+        buf.error = null;
+        buf.lineOffsets = buildLineOffsets(text);
+        buf.cursorLine = Math.max(1, Math.min(buf.lineOffsets.length, buf.cursorLine));
+        buf.recoverableDraft = lookupRecoverableDraft(this.drafts, buf.on, buf.path, text);
+
+        const t = theme();
+        buf.editor?.release();
+        buf.editor = EditorState.new({
+          language: editorLanguageFor(buf.path),
+          readonly: false,
+          value: text,
+          font_family: settings().font_family,
+          soft_wrap: buf.softWrap,
+          tab_size: buf.tabSize,
+          syntax: editorSyntax(t),
+        });
+        buf.editor.on('change', (_ev, cx) => this.handleBufferEditorChange(buf, cx));
+        this.rememberQuickOpen(req, buf.path, buf.on);
+
+        if (req?.line != null && Number(req.line) >= 1) {
+          buf.editor.set_selected_range(matchRange(text, Number(req.line), Number(req.column ?? req.col) || 1));
+        } else {
+          buf.editor.set_selected_range({ start: 0, end: 0 });
+        }
+
+        if (this.activeBufferId === buf.id) {
+          if (shouldFocus && this.findOpen) this.findInput?.focus();
+          else if (shouldFocus && !this.blameMode) buf.editor.focus();
+          if (this.findOpen) {
+            this.recomputeFind(cx, { text, skipNotify: true });
+          }
+        }
+
+        if (buf.target) {
+          if (this.blameMode || (buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES)) {
+            this.loadFullBlame(buf, serial, cx, this.blameMode);
+          } else {
+            buf.blameFallbackSingle = true;
+            this.loadSingleLineBlame(buf, buf.cursorLine, serial, cx);
+          }
+        }
+      } catch (error) {
+        if (serial === buf.serial && this.buffers.includes(buf)) {
+          buf.loading = false;
+          buf.error = `无法预览（上限 1 MiB）：${error}`;
+        }
+      } finally {
+        cx.notify();
+      }
+    });
+
+    if (buf.target) {
+      cx.spawn(async cx => {
+        try {
+          const result = await exec('git', [
+            ...GIT_READ_FLAGS, 'log', '-n', '1', '--format=%H%x1f%an%x1f%ar%x1f%s', '--', buf.target.name,
+          ], { cwd: buf.target.dir, on: buf.on, timeout: 5000 });
+          if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+          if (result.code === 0) {
+            buf.inGitRepo = true;
+            buf.gitCommit = parseCommitInfo(result.stdout);
+            if (buf.gitCommit?.committed) this.scheduleReviewLookup(buf, cx, 50);
+          } else {
+            buf.gitCommit = null;
+          }
+        } catch {
+          if (serial === buf.serial) buf.gitCommit = null;
+        } finally {
+          if (serial === buf.serial) {
+            buf.gitCommitLoading = false;
+            cx.notify();
+          }
+        }
+      });
+      this.loadRemoteInfo(buf, serial, cx);
+    } else {
+      buf.gitCommitLoading = false;
+    }
+  }
+
+  selectBuffer(bufId, cx) {
+    if (this.activeBufferId === bufId) return;
+    const buf = this.buffers.find(b => b.id === bufId);
+    if (!buf) return;
+    this.activeBufferId = buf.id;
+    this.pendingAction = null;
+    this.findDocument = null;
+    if (this.findOpen) {
+      this.recomputeFind(cx, { text: buf.text ?? '', jump: false, skipNotify: true });
+    }
+    if (this.blameMode) {
+      if (buf.text !== null && buf.blameData && !buf.blameRows.rows.length) {
+        buf.blameRows = buildBlameRows(buf.text, buf.blameData);
+        buf.blameRevision++;
+      } else if (buf.target && (!buf.blameData || buf.blameFallbackSingle)) {
+        this.loadFullBlame(buf, buf.serial, cx, true);
+      }
+      this.blameHandle.focus();
+      cx.timer.after(20, () => this.blameScroll.scroll_to_item(Math.max(0, buf.cursorLine - 1)));
+    } else if (this.findOpen) {
+      this.findInput?.focus();
+    } else {
+      buf.editor?.focus();
+    }
+    this.syncPaneTitle();
+    cx.notify();
+  }
+
+  requestCloseBuffer(bufId, cx) {
+    const buf = this.buffers.find(b => b.id === bufId);
+    if (!buf) return;
+    if (buf.dirty) {
+      this.activeBufferId = buf.id;
+      this.pendingAction = { type: 'close-buffer', bufferId: buf.id };
+      cx.notify();
+      return;
+    }
+    this.closeBufferNow(buf.id, cx);
+  }
+
+  closeBufferNow(bufId, cx) {
+    const idx = this.buffers.findIndex(b => b.id === bufId);
+    if (idx < 0) return;
+    const [removed] = this.buffers.splice(idx, 1);
+    this.drafts = removeDraft(this.drafts, removed.on, removed.path);
+    cx?.spawn?.(async () => this.persistDraftStore());
+    this.releaseBuffer(removed);
+
+    if (this.activeBufferId === bufId) {
+      const next = this.buffers[idx] ?? this.buffers[idx - 1] ?? null;
+      this.activeBufferId = next?.id ?? null;
+      this.findDocument = null;
+      if (!next) {
+        this.findOpen = false;
+        this.blameMode = false;
+        this.restoreZoomAfterBlame();
+        if (!this.treeOpen) {
+          this.closeSelfPane(cx);
+          return;
+        }
+        this.rootHandle.focus();
+      } else if (this.blameMode) {
+        this.blameHandle.focus();
+      } else {
+        next.editor?.focus();
+      }
+    }
+    this.syncPaneTitle();
+    cx?.notify?.();
+  }
+
+  // ---- Git Remote, Blame & MR/PR Lookup ----
 
   async readMrBaseUrl() {
     const home = appHome();
@@ -274,292 +1082,164 @@ export default class SearchFiles extends Files {
     return '';
   }
 
-  show(path, cx, request = null) {
-    this.clearBlameTimers();
-    this.changeDebounceTimer?.cancel();
-    this.changeDebounceTimer = null;
-    this.saveNoticeTimer?.cancel();
-    this.saveNoticeTimer = null;
-    this.cancelFindSearch();
-    if (!path) {
-      this.findOpen = false;
-    }
-    this.resetFindResults();
-    this.findDocument = null;
-    this.findViewRevision++;
-    if (!path || !request?.blame) this.restorePanelAfterBlame();
-    this.code?.release(); this.code = null; this.file = path; this.fileError = null;
-    this.fileAbsolute = null;
-    this.fileText = null;
-    this.savedText = null;
-    this.dirty = false;
-    this.saving = false;
-    this.saveError = null;
-    this.saveConflict = false;
-    this.saveNotice = null;
-    this.pendingAction = null;
-    this.lineOffsets = [0];
-    this.cursorLine = Math.max(1, Number(request?.line) || 1);
-    this.blameMode = Boolean(request?.blame);
-    if (this.blameMode) this.expandPanelForBlame();
-    this.gitCommit = null; this.gitCommitLoading = Boolean(path);
-    this.blameData = null;
-    this.blameRows = EMPTY_BLAME_ROWS;
-    this.blameRevision++;
-    this.blameLoading = false;
-    this.blameFallbackSingle = false;
-    this.blameError = null;
-    this.inGitRepo = false;
-    this.remoteInfo = null;
-    this.activeReview = null;
-    this.activeReviewSha = null;
-    this.reviewLoading = false;
-    this.blameTarget = null;
-    this.blameOn = null;
-    const serial = this.openSerial = (this.openSerial ?? 0) + 1;
-    const shouldFocus = request ? request.focus !== false : !this.restoringFromRefresh;
-    if (!path || !cx) return;
-    const context = this.context, on = request ? request.on : this.on;
-    const absolute = path.startsWith('/') ? path : `${this.root}/${path}`;
-    const target = splitFilePath(absolute);
-    this.fileAbsolute = absolute;
-    this.blameTarget = target;
-    this.blameOn = on;
-
-    cx.spawn(async cx => {
-      try {
-        const text = await readTextFile(absolute, { on });
-        if (serial !== this.openSerial || !this.current(context)) return;
-        if (text === null) throw new Error('文件已不存在');
-        if (text.includes('\0')) throw new Error('二进制文件不支持预览');
-        this.fileText = text;
-        this.savedText = text;
-        this.dirty = false;
-        this.lineOffsets = buildLineOffsets(text);
-        this.cursorLine = Math.max(1, Math.min(this.lineOffsets.length, this.cursorLine));
-        const t = theme(), ext = path.split('.').pop();
-        const lang = { ts: 'js', tsx: 'js', jsx: 'js', h: 'cpp', cc: 'cpp', cxx: 'cpp' };
-        this.code = EditorState.new({ language: lang[ext] ?? ext, readonly: false,
-          value: text, font_family: settings().font_family,
-          syntax: editorSyntax(t) });
-        this.code.on('change', (_ev, cx) => this.handleEditorChange(cx));
-        this.rememberQuickOpen(request, absolute, on);
-        if (request) {
-          if (request.line != null && Number(request.line) >= 1) {
-            this.code.set_selected_range(matchRange(text, Number(request.line), Number(request.column) || 1));
-          } else {
-            this.code.set_selected_range({ start: 0, end: 0 });
-          }
-        }
-        if (shouldFocus && this.findOpen) this.findInput.focus();
-        else if (shouldFocus && !this.blameMode) this.code.focus();
-        if (this.findOpen) {
-          this.recomputeFind(cx, { text, skipNotify: true });
-        }
-        if (target) {
-          if (this.blameMode || (this.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES)) {
-            this.loadFullBlame(serial, context, target, on, cx, this.blameMode);
-          } else {
-            this.blameFallbackSingle = true;
-            this.loadSingleLineBlame(this.cursorLine, serial, context, cx);
-          }
-        }
-      } catch (error) {
-        if (serial === this.openSerial) this.fileError = `无法预览（Files 上限 1 MiB）：${error}`;
-      } finally { cx.notify(); }
-    });
-
-    if (target) {
-      cx.spawn(async cx => {
-        try {
-          const result = await exec('git', [...GIT_READ_FLAGS, 'log', '-n', '1',
-            '--format=%H%x1f%an%x1f%ar%x1f%s', '--', target.name],
-            { cwd: target.dir, on, timeout: 5000 });
-          if (serial !== this.openSerial || !this.current(context)) return;
-          if (result.code === 0) {
-            this.inGitRepo = true;
-            this.gitCommit = parseCommitInfo(result.stdout);
-            if (this.gitCommit?.committed) this.scheduleReviewLookup(cx, 50);
-          } else {
-            this.gitCommit = null;
-          }
-        } catch {
-          if (serial === this.openSerial) this.gitCommit = null;
-        } finally {
-          if (serial === this.openSerial) {
-            this.gitCommitLoading = false;
-            cx.notify();
-          }
-        }
-      });
-      this.loadRemoteInfo(serial, context, target, on, cx);
-    } else {
-      this.gitCommitLoading = false;
-    }
-  }
-
-  loadRemoteInfo(serial, context, target, on, cx) {
-    const cacheKey = `${on ?? ''}\0${target.dir}`;
+  loadRemoteInfo(buf, serial, cx) {
+    const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}`;
     cx.spawn(async cx => {
       try {
         const mrBaseUrl = await this.readMrBaseUrl();
-        if (serial !== this.openSerial || !this.current(context)) return;
+        if (serial !== buf.serial || !this.buffers.includes(buf)) return;
         let rawInfo = REMOTE_CACHE.has(cacheKey) ? REMOTE_CACHE.get(cacheKey) : undefined;
         if (rawInfo === undefined) {
           let res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', 'origin'],
-            { cwd: target.dir, on, timeout: 4000 }).catch(() => null);
-          if (serial !== this.openSerial || !this.current(context)) return;
+            { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
+          if (serial !== buf.serial || !this.buffers.includes(buf)) return;
           if (!res || res.code !== 0 || !res.stdout.trim()) {
             const list = await exec('git', [...GIT_READ_FLAGS, 'remote'],
-              { cwd: target.dir, on, timeout: 4000 }).catch(() => null);
+              { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
             const first = list?.code === 0 ? list.stdout.trim().split('\n')[0]?.trim() : '';
             if (first) {
               res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', first],
-                { cwd: target.dir, on, timeout: 4000 }).catch(() => null);
+                { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
             }
           }
-          if (serial !== this.openSerial || !this.current(context)) return;
+          if (serial !== buf.serial || !this.buffers.includes(buf)) return;
           rawInfo = res?.code === 0 ? parseRemoteInfo(res.stdout) : null;
           putBounded(REMOTE_CACHE, cacheKey, rawInfo, 64);
         }
         const info = applyMrBaseUrl(rawInfo, mrBaseUrl);
-        this.remoteInfo = info;
-        if (info) this.scheduleReviewLookup(cx, 20);
+        buf.remoteInfo = info;
+        if (info) this.scheduleReviewLookup(buf, cx, 20);
         cx.notify();
-      } catch { /* Non-fatal: commit info still works without remote URL. */ }
+      } catch { /* Non-fatal */ }
     });
   }
 
-  loadFullBlame(serial, context, target, on, cx, force = false) {
-    if (!target || (this.blameLoading && !force)) return;
-    this.blameLoading = true;
-    this.blameError = null;
+  loadFullBlame(buf, serial, cx, force = false) {
+    if (!buf?.target || (buf.blameLoading && !force)) return;
+    buf.blameLoading = true;
+    buf.blameError = null;
     cx.spawn(async cx => {
       try {
-        const res = await exec('git', [...GIT_READ_FLAGS, 'blame', '--porcelain', '--', target.name],
-          { cwd: target.dir, on, timeout: force ? 12000 : 6000 });
-        if (serial !== this.openSerial || !this.current(context)) return;
+        const res = await exec('git', [...GIT_READ_FLAGS, 'blame', '--porcelain', '--', buf.target.name],
+          { cwd: buf.target.dir, on: buf.on, timeout: force ? 12000 : 6000 });
+        if (serial !== buf.serial || !this.buffers.includes(buf)) return;
         if (res.code !== 0) {
-          this.blameError = '当前文件尚无 Git Blame 记录';
+          buf.blameError = '当前文件尚无 Git Blame 记录';
           return;
         }
-        this.inGitRepo = true;
-        this.blameData = parseBlamePorcelain(res.stdout);
-        this.blameFallbackSingle = false;
-        if (this.fileText !== null) {
-          this.blameRows = buildBlameRows(this.fileText, this.blameData);
-          this.blameRevision++;
-          if (this.blameMode) {
-            const idx = Math.max(0, this.cursorLine - 1);
+        buf.inGitRepo = true;
+        buf.blameData = parseBlamePorcelain(res.stdout);
+        buf.blameFallbackSingle = false;
+        if (buf.text !== null) {
+          buf.blameRows = buildBlameRows(buf.text, buf.blameData);
+          buf.blameRevision++;
+          if (this.blameMode && this.activeBufferId === buf.id) {
+            const idx = Math.max(0, buf.cursorLine - 1);
             cx.timer.after(20, () => this.blameScroll.scroll_to_item(idx));
           }
         }
-        this.scheduleReviewLookup(cx, 20);
+        this.scheduleReviewLookup(buf, cx, 20);
       } catch {
-        if (serial === this.openSerial && this.current(context)) {
-          this.blameFallbackSingle = true;
-          this.blameError = '全文件 Blame 超时，已切换为当前行按需查询';
-          this.loadSingleLineBlame(this.cursorLine, serial, context, cx);
+        if (serial === buf.serial && this.buffers.includes(buf)) {
+          buf.blameFallbackSingle = true;
+          buf.blameError = '全文件 Blame 超时，已切换为当前行按需查询';
+          this.loadSingleLineBlame(buf, buf.cursorLine, serial, cx);
         }
       } finally {
-        if (serial === this.openSerial && this.current(context)) {
-          this.blameLoading = false;
+        if (serial === buf.serial && this.buffers.includes(buf)) {
+          buf.blameLoading = false;
           cx.notify();
         }
       }
     });
   }
 
-  loadSingleLineBlame(line, serial, context, cx) {
-    const target = this.blameTarget;
-    if (!target || !line) return;
-    const on = this.blameOn;
+  loadSingleLineBlame(buf, line, serial, cx) {
+    if (!buf?.target || !line) return;
     cx.spawn(async cx => {
       try {
-        const res = await exec('git', [...GIT_READ_FLAGS, 'blame', '--porcelain', '-L', `${line},${line}`, '--', target.name],
-          { cwd: target.dir, on, timeout: 4000 });
-        if (serial !== this.openSerial || !this.current(context)) return;
+        const res = await exec('git', [...GIT_READ_FLAGS, 'blame', '--porcelain', '-L', `${line},${line}`, '--', buf.target.name],
+          { cwd: buf.target.dir, on: buf.on, timeout: 4000 });
+        if (serial !== buf.serial || !this.buffers.includes(buf)) return;
         if (res.code !== 0) return;
         const parsed = parseBlamePorcelain(res.stdout);
-        if (!this.blameData) this.blameData = { commits: new Map(), lines: {} };
-        for (const [sha, c] of parsed.commits) this.blameData.commits.set(sha, c);
-        Object.assign(this.blameData.lines, parsed.lines);
-        this.inGitRepo = true;
-        if (line === this.cursorLine) this.scheduleReviewLookup(cx, 20);
+        if (!buf.blameData) buf.blameData = { commits: new Map(), lines: {} };
+        for (const [sha, c] of parsed.commits) buf.blameData.commits.set(sha, c);
+        Object.assign(buf.blameData.lines, parsed.lines);
+        buf.inGitRepo = true;
+        if (line === buf.cursorLine) this.scheduleReviewLookup(buf, cx, 20);
         cx.notify();
-      } catch { /* Silent fallback to file-level commit info. */ }
+      } catch { /* Silent fallback */ }
     });
   }
 
-  activeLineCommit() {
-    if (this.dirty) {
-      return { committed: false, uncommitted: true, line: this.cursorLine, fromLine: true, edited: true };
+  activeLineCommit(buf) {
+    if (!buf) return null;
+    if (buf.dirty) {
+      return { committed: false, uncommitted: true, line: buf.cursorLine, fromLine: true, edited: true };
     }
-    const lineCommit = this.blameData?.lines?.[this.cursorLine] ?? null;
-    if (lineCommit) return { ...lineCommit, line: this.cursorLine, fromLine: true };
-    if (this.gitCommit) return { ...this.gitCommit, line: this.cursorLine, fromLine: false };
+    const lineCommit = buf.blameData?.lines?.[buf.cursorLine] ?? null;
+    if (lineCommit) return { ...lineCommit, line: buf.cursorLine, fromLine: true };
+    if (buf.gitCommit) return { ...buf.gitCommit, line: buf.cursorLine, fromLine: false };
     return null;
   }
 
-  scheduleReviewLookup(cx, delay = 180) {
-    this.reviewTimer?.cancel();
-    const commit = this.activeLineCommit();
+  scheduleReviewLookup(buf, cx, delay = 180) {
+    buf.reviewTimer?.cancel();
+    const commit = this.activeLineCommit(buf);
     const sha = commit?.committed ? commit.sha : null;
-    if (!sha || sha === ZERO_SHA || !this.blameTarget) {
-      this.activeReview = null;
-      this.activeReviewSha = null;
-      this.reviewLoading = false;
+    if (!sha || sha === ZERO_SHA || !buf.target) {
+      buf.activeReview = null;
+      buf.activeReviewSha = null;
+      buf.reviewLoading = false;
       return;
     }
     const summaryText = commit.summary ?? commit.subject ?? '';
-    const quick = extractReviewRef(summaryText, this.remoteInfo);
+    const quick = extractReviewRef(summaryText, buf.remoteInfo);
     if (quick) {
-      this.activeReview = quick;
-      this.activeReviewSha = sha;
-      this.reviewLoading = false;
+      buf.activeReview = quick;
+      buf.activeReviewSha = sha;
+      buf.reviewLoading = false;
       return;
     }
-    const cacheKey = `${this.blameOn ?? ''}\0${this.blameTarget.dir}\0${sha}\0${this.remoteInfo?.webBase ?? ''}`;
+    const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}\0${sha}\0${buf.remoteInfo?.webBase ?? ''}`;
     if (REVIEW_CACHE.has(cacheKey)) {
-      this.activeReview = REVIEW_CACHE.get(cacheKey);
-      this.activeReviewSha = sha;
-      this.reviewLoading = false;
+      buf.activeReview = REVIEW_CACHE.get(cacheKey);
+      buf.activeReviewSha = sha;
+      buf.reviewLoading = false;
       return;
     }
-    const serial = this.openSerial;
-    const context = this.context;
-    const target = this.blameTarget;
-    const on = this.blameOn;
-    const remote = this.remoteInfo;
-    this.activeReview = null;
-    this.activeReviewSha = sha;
-    this.reviewLoading = true;
-    this.reviewTimer = cx.timer.after(delay, cx => {
-      if (serial !== this.openSerial || !this.current(context)) return;
+    const serial = buf.serial;
+    const remote = buf.remoteInfo;
+    buf.activeReview = null;
+    buf.activeReviewSha = sha;
+    buf.reviewLoading = true;
+    buf.reviewTimer = cx.timer.after(delay, cx => {
+      if (serial !== buf.serial || !this.buffers.includes(buf)) return;
       cx.spawn(async cx => {
         try {
           const [showRes, mergeRes] = await Promise.all([
             exec('git', [...GIT_READ_FLAGS, 'show', '-s', '--format=%B', sha],
-              { cwd: target.dir, on, timeout: 4000 }).catch(() => null),
+              { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null),
             exec('git', [...GIT_READ_FLAGS, 'log', '--ancestry-path', '--merges', '--reverse',
               '-n', '5', '--format=%B%x1e', `${sha}..HEAD`],
-              { cwd: target.dir, on, timeout: 4000 }).catch(() => null),
+              { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null),
           ]);
-          if (serial !== this.openSerial || !this.current(context)) return;
+          if (serial !== buf.serial || !this.buffers.includes(buf)) return;
           const review = extractReviewRefFromHistory(
             showRes?.code === 0 ? showRes.stdout : summaryText,
             mergeRes?.code === 0 ? mergeRes.stdout : '',
             remote,
           );
           putBounded(REVIEW_CACHE, cacheKey, review, 400);
-          if (this.activeReviewSha === sha) {
-            this.activeReview = review;
-            this.reviewLoading = false;
+          if (buf.activeReviewSha === sha) {
+            buf.activeReview = review;
+            buf.reviewLoading = false;
             cx.notify();
           }
         } catch {
-          if (serial === this.openSerial && this.activeReviewSha === sha) {
-            this.reviewLoading = false;
+          if (serial === buf.serial && buf.activeReviewSha === sha) {
+            buf.reviewLoading = false;
             cx.notify();
           }
         }
@@ -568,208 +1248,152 @@ export default class SearchFiles extends Files {
   }
 
   syncCursorLine(cx) {
-    if (!this.file || !this.code || this.blameMode || this.findOpen) return;
     if (window()?.visible === false) return;
-    const panel = findLayoutNode(layout(), 'panel');
-    if (panel?.hidden) return;
+    if (!this.isPaneFocused()) return;
+    const buf = this.activeBuffer();
+    if (!buf || !buf.editor || this.blameMode || this.findOpen) return;
     let range;
-    try { range = this.code.selected_range(); } catch { return; }
-    const line = offsetToLine(this.lineOffsets, range?.start ?? 0);
-    if (line === this.cursorLine) return;
-    this.cursorLine = line;
-    this.onCursorLineChanged(cx);
+    try { range = buf.editor.selected_range(); } catch { return; }
+    const line = offsetToLine(buf.lineOffsets, range?.start ?? 0);
+    if (line === buf.cursorLine) return;
+    buf.cursorLine = line;
+    this.onCursorLineChanged(buf, cx);
     cx.notify();
   }
 
-  onCursorLineChanged(cx) {
-    if (this.dirty) return;
-    const line = this.cursorLine;
-    if (this.blameData?.lines?.[line]) {
-      this.scheduleReviewLookup(cx, 160);
+  onCursorLineChanged(buf, cx) {
+    // Allow 1-arg test calls: onCursorLineChanged(cx)
+    if (buf && !('cursorLine' in buf)) {
+      cx = buf;
+      buf = this.activeBuffer();
+    }
+    if (!buf || buf.dirty) return;
+    const line = buf.cursorLine;
+    if (buf.blameData?.lines?.[line]) {
+      this.scheduleReviewLookup(buf, cx, 160);
       return;
     }
-    if (this.blameFallbackSingle) {
-      this.singleBlameTimer?.cancel();
-      const serial = this.openSerial;
-      const context = this.context;
-      this.singleBlameTimer = cx.timer.after(200, cx => {
-        if (serial === this.openSerial && this.current(context)) {
-          this.loadSingleLineBlame(line, serial, context, cx);
+    if (buf.blameFallbackSingle) {
+      buf.singleBlameTimer?.cancel();
+      const serial = buf.serial;
+      buf.singleBlameTimer = cx.timer.after(200, cx => {
+        if (serial === buf.serial && this.buffers.includes(buf)) {
+          this.loadSingleLineBlame(buf, line, serial, cx);
         }
       });
     }
   }
 
-  toggleBlameMode(cx) {
-    if (!this.file) return;
+  enterBlameMode(cx) {
+    const buf = this.activeBuffer();
+    if (!buf) return;
     if (this.findOpen) this.closeFind(cx);
-    this.blameMode = !this.blameMode;
-    if (this.blameMode) {
-      this.expandPanelForBlame();
-      if (this.fileText !== null && this.blameData && !this.blameRows.rows.length) {
-        this.blameRows = buildBlameRows(this.fileText, this.blameData);
-        this.blameRevision++;
-      } else if (!this.blameData || this.blameFallbackSingle) {
-        this.loadFullBlame(this.openSerial, this.context, this.blameTarget, this.blameOn, cx, true);
-      }
-      this.blameHandle.focus();
-      const targetIdx = Math.max(0, this.cursorLine - 1);
-      cx.timer.after(20, () => this.blameScroll.scroll_to_item(targetIdx));
-    } else {
-      this.restorePanelAfterBlame();
-      if (this.code) {
-        this.code.set_selected_range(lineToRange(this.lineOffsets, this.cursorLine));
-        this.code.focus();
-      }
+    this.blameMode = true;
+    this.expandZoomForBlame();
+    if (buf.text !== null && buf.blameData && !buf.blameRows.rows.length) {
+      buf.blameRows = buildBlameRows(buf.text, buf.blameData);
+      buf.blameRevision++;
+    } else if (!buf.blameData || buf.blameFallbackSingle) {
+      this.loadFullBlame(buf, buf.serial, cx, true);
+    }
+    this.blameHandle.focus();
+    const targetIdx = Math.max(0, buf.cursorLine - 1);
+    cx.timer.after(20, () => this.blameScroll.scroll_to_item(targetIdx));
+    cx.notify();
+  }
+
+  toggleBlameMode(cx) {
+    const buf = this.activeBuffer();
+    if (!buf) return;
+    if (!this.blameMode) {
+      this.enterBlameMode(cx);
+      return;
+    }
+    this.blameMode = false;
+    this.restoreZoomAfterBlame();
+    if (buf.editor) {
+      buf.editor.set_selected_range(lineToRange(buf.lineOffsets, buf.cursorLine));
+      buf.editor.focus();
     }
     cx.notify();
   }
 
   stepBlameLine(delta, cx) {
-    const total = this.blameRows.rows.length;
+    const buf = this.activeBuffer();
+    if (!buf) return;
+    const total = buf.blameRows.rows.length;
     if (!total) return;
-    const next = Math.max(1, Math.min(total, this.cursorLine + delta));
-    if (next === this.cursorLine) return;
-    this.cursorLine = next;
+    const next = Math.max(1, Math.min(total, buf.cursorLine + delta));
+    if (next === buf.cursorLine) return;
+    buf.cursorLine = next;
     this.blameScroll.scroll_to_item(next - 1);
-    this.onCursorLineChanged(cx);
+    this.onCursorLineChanged(buf, cx);
     cx.notify();
   }
 
-  blameRow(row, t, p, fontSize, gutterW, blameColW, rowH) {
-    const selected = row.line === this.cursorLine;
-    const c = row.commit;
-    const showMeta = !row.sameAsPrev || selected;
-    const barColor = heatColor(row.heat, p, t);
-    const rowBg = selected ? p.selectedBg : t.background;
-    const gutterBg = selected ? alpha(p.blueFill, p.dark ? '34' : '22') : t.chrome;
+  // ---- Editing, Save, Revert, Reload, Draft Recovery ----
 
-    return h_flex().w_full().h(rowH).flex_none().items_center().bg(rowBg).cursor_pointer()
-      .when(!row.sameAsPrev && row.line > 1, el => el.border_t(1).border_color(alpha(t.border, '77')))
-      .hover(s => s.when(!selected, h => h.bg(t.hover)))
-      .child(h_flex().w(blameColW).h_full().flex_none().items_center().gap(6).pr(8).bg(gutterBg)
-        .border_r(1).border_color(selected ? alpha(p.blueFill, '66') : t.border)
-        .child(div().w(3).h_full().flex_none().bg(barColor))
-        .when(Boolean(c && showMeta), el => el
-          .child(div().w(52).flex_none().truncate().text_size(10).font_semibold()
-            .text_color(c.uncommitted ? p.green : p.blue).child(c.hash))
-          .child(div().flex_1().min_w(0).truncate().text_size(11)
-            .text_color(selected ? t.foreground : t.muted).child(c.author || '—'))
-          .when(Boolean(row.shortTime), e => e.child(div().flex_none().text_size(10)
-            .text_color(selected ? t.foreground : t.dim).child(row.shortTime))))
-        .when(!c, el => el
-          .child(div().text_size(10).text_color(t.dim).child('—'))))
-      .child(div().w(gutterW).h_full().flex_none().pr(8).flex().items_center().justify_end()
-        .bg(selected ? alpha(p.blueFill, p.dark ? '22' : '14') : t.background)
-        .border_r(1).border_color(t.border).text_size(Math.max(10, fontSize - 1))
-        .text_color(selected ? p.blue : t.muted).when(selected, el => el.font_semibold())
-        .child(String(row.line)))
-      .child(div().flex_1().min_w(0).pl(10).whitespace_nowrap()
-        .text_color(t.foreground).child(row.text));
+  toggleSoftWrap(cx) {
+    const buf = this.activeBuffer();
+    if (!buf?.editor) return;
+    buf.softWrap = !buf.softWrap;
+    try { buf.editor.set_soft_wrap(buf.softWrap); } catch { /* ignore */ }
+    buf.editor.focus();
+    cx.notify();
   }
 
-  commitBar(t, p) {
-    const info = this.activeLineCommit();
-    const font = settings().font_family ?? 'JetBrains Mono';
-    if ((this.gitCommitLoading || (this.blameLoading && !info)) && !info) {
-      return h_flex().h(34).flex_none().px(12).gap(8).items_center().bg(t.surface)
-        .border_t(1).border_color(t.border).text_size(11)
-        .child(div().text_color(t.muted).child('Git Blame 加载中…'));
-    }
-    if (!info) return null;
-
-    const lineBadge = div().px(5).py(1).rounded(4).flex_none().font_family(font).text_size(10)
-      .bg(t.chrome).border_1().border_color(t.border).text_color(t.muted)
-      .child(`L${info.line}`);
-
-    if (!info.committed || info.uncommitted) {
-      return h_flex().id('files-git-commit').h(34).flex_none().px(12).gap(8).items_center().bg(t.surface)
-        .border_t(1).border_color(t.border).text_size(11)
-        .tooltip(info.fromLine ? `第 ${info.line} 行为尚未提交的本地修改` : '尚未有 Git 提交记录')
-        .child(lineBadge)
-        .child(div().px(6).py(1).rounded(4).border_1().border_color(alpha(p.greenFill, '66'))
-          .bg(alpha(p.greenFill, p.dark ? '26' : '18')).text_color(p.green).font_semibold().text_size(10).child('NEW'))
-        .child(div().text_color(t.muted).child(info.edited ? '本地未提交修改（保存后更新 Blame）' : info.fromLine ? '本地未提交修改' : '未提交到 Git'));
-    }
-
-    const timeText = info.authorTime ? formatRelativeTime(info.authorTime) : (info.date || '');
-    const exactDate = info.authorTime ? formatIsoDate(info.authorTime) : '';
-    const subject = info.summary ?? info.subject ?? '';
-    const commitUrl = buildCommitUrl(this.remoteInfo, info.sha);
-    const review = this.activeReviewSha === info.sha ? this.activeReview : null;
-    const tipParts = [
-      `L${info.line} · ${info.sha ?? info.hash}`,
-      [info.author, exactDate || timeText].filter(Boolean).join(' · '),
-      subject,
-      review?.url ? `${review.label}: ${review.url}` : commitUrl ? `Commit: ${commitUrl}` : '',
-    ].filter(Boolean);
-
-    return h_flex().id('files-git-commit').h(34).flex_none().px(10).gap(7).items_center().bg(t.surface)
-      .border_t(1).border_color(t.border).text_size(11).tooltip(tipParts.join('\n'))
-      .child(lineBadge)
-      .child(div().id('files-git-hash').flex_none().px(6).py(1).rounded(4)
-        .border_1().border_color(alpha(p.blueFill, '66'))
-        .bg(alpha(p.blueFill, p.dark ? '26' : '16')).text_color(p.blue)
-        .font_family(font).font_semibold().text_size(10).cursor_pointer()
-        .hover(s => s.bg(t.hover))
-        .tooltip(commitUrl ? `在浏览器打开提交 ${commitUrl}` : `点击复制提交哈希 ${info.sha ?? info.hash}`)
-        .on_click((_e, cx) => {
-          if (commitUrl) cx.open_url(commitUrl);
-          else if (info.sha) cx.write_to_clipboard(info.sha);
-        })
-        .child(commitUrl ? `${info.hash} ↗` : info.hash))
-      .when(Boolean(review), el => el.child(div().id('files-git-review').flex_none().px(6).py(1).rounded(4)
-        .border_1().border_color(alpha(review.kind === 'MR' ? p.amberFill : p.purpleFill, '77'))
-        .bg(alpha(review.kind === 'MR' ? p.amberFill : p.purpleFill, p.dark ? '28' : '18'))
-        .text_color(review.kind === 'MR' ? p.amber : p.purple)
-        .font_semibold().text_size(10).when(Boolean(review.url), e => e.cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip(`在浏览器打开 ${review.url}`)
-          .on_click((_e, cx) => cx.open_url(review.url)))
-        .child(review.url ? `${review.label} ↗` : review.label)))
-      .when(Boolean(info.author), el => el.child(div().flex_none().font_semibold().text_color(t.foreground).child(info.author)))
-      .when(Boolean(timeText), el => el.child(div().flex_none().text_color(t.muted).child(timeText)))
-      .when(Boolean(subject), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(subject)));
+  cycleTabSize(cx) {
+    const buf = this.activeBuffer();
+    if (!buf?.editor) return;
+    buf.tabSize = buf.tabSize === 2 ? 4 : 2;
+    try { buf.editor.set_tab_size(buf.tabSize, false); } catch { /* ignore */ }
+    buf.editor.focus();
+    cx.notify();
   }
 
-  handleEditorChange(cx) {
-    if (!this.code) return;
+  handleBufferEditorChange(buf, cx) {
+    if (!buf?.editor) return;
     let shouldNotify = false;
-    if (!this.dirty && this.savedText !== null) {
-      this.dirty = true;
+    if (!buf.dirty && buf.savedText !== null) {
+      buf.dirty = true;
       shouldNotify = true;
     }
-    if (this.saveNotice) {
-      this.saveNotice = null;
-      this.saveNoticeTimer?.cancel();
-      this.saveNoticeTimer = null;
+    if (buf.recoverableDraft) {
+      buf.recoverableDraft = null;
       shouldNotify = true;
     }
-    if (this.saveError && !this.saveConflict) {
-      this.saveError = null;
+    if (buf.saveNotice) {
+      buf.saveNotice = null;
+      buf.saveNoticeTimer?.cancel();
+      buf.saveNoticeTimer = null;
+      shouldNotify = true;
+    }
+    if (buf.saveError && !buf.saveConflict) {
+      buf.saveError = null;
       shouldNotify = true;
     }
     if (shouldNotify) cx.notify();
 
-    // Debounce full-buffer FFI copy and line-offset rebuild so fast typing in ~1 MiB files stays smooth.
-    const serial = this.openSerial;
-    const editor = this.code;
-    this.changeDebounceTimer?.cancel();
-    this.changeDebounceTimer = cx.timer.after(120, cx => {
-      this.changeDebounceTimer = null;
-      if (serial !== this.openSerial || this.code !== editor) return;
+    const serial = buf.serial;
+    const editor = buf.editor;
+    buf.changeDebounceTimer?.cancel();
+    buf.changeDebounceTimer = cx.timer.after(120, cx => {
+      buf.changeDebounceTimer = null;
+      if (serial !== buf.serial || buf.editor !== editor) return;
       let value;
       try { value = editor.value(); } catch { return; }
-      this.fileText = value;
-      this.lineOffsets = buildLineOffsets(value);
-      const wasDirty = this.dirty;
-      const nextDirty = this.savedText !== null && value !== this.savedText;
-      this.dirty = nextDirty;
+      buf.text = value;
+      buf.lineOffsets = buildLineOffsets(value);
+      const wasDirty = buf.dirty;
+      const nextDirty = buf.savedText !== null && value !== buf.savedText;
+      buf.dirty = nextDirty;
+      this.updateDraftFor(buf, cx);
       let notify = wasDirty !== nextDirty;
-      if (this.pendingAction && !nextDirty) {
+      if (this.pendingAction?.bufferId === buf.id && !nextDirty) {
         this.pendingAction = null;
         notify = true;
       }
-      if (this.findOpen) {
+      if (this.findOpen && this.activeBufferId === buf.id) {
         this.recomputeFind(cx, { text: value, skipNotify: true });
         notify = true;
       }
@@ -777,142 +1401,180 @@ export default class SearchFiles extends Files {
     });
   }
 
-  saveFile(cx, { force = false, after = null } = {}) {
-    if (!this.code || !this.file || !this.fileAbsolute || this.saving) return;
+  saveFile(cx, opts) {
+    const buf = this.activeBuffer();
+    if (buf) this.saveBuffer(buf, cx, opts);
+  }
+
+  saveBuffer(buf, cx, { force = false, after = null } = {}) {
+    if (!buf?.editor || !buf.path || buf.saving) return;
     let currentText;
-    try { currentText = this.code.value(); } catch { return; }
-    if (!force && currentText === this.savedText) {
-      this.dirty = false;
-      this.saveError = null;
-      this.saveConflict = false;
+    try { currentText = buf.editor.value(); } catch { return; }
+    if (!force && currentText === buf.savedText) {
+      buf.dirty = false;
+      buf.saveError = null;
+      buf.saveConflict = false;
+      this.updateDraftFor(buf, cx);
       if (after) this.runPendingAction(after, cx);
       else cx.notify();
       return;
     }
-    const serial = this.openSerial;
-    const context = this.context;
-    const absolute = this.fileAbsolute;
-    const on = this.blameOn;
-    const expected = this.savedText;
-    this.saving = true;
-    this.saveError = null;
-    this.saveConflict = false;
-    this.saveNotice = null;
-    this.saveNoticeTimer?.cancel();
-    this.saveNoticeTimer = null;
+    const serial = buf.serial;
+    const expected = buf.savedText;
+    buf.saving = true;
+    buf.saveError = null;
+    buf.saveConflict = false;
+    buf.saveNotice = null;
+    buf.saveNoticeTimer?.cancel();
+    buf.saveNoticeTimer = null;
     cx.notify();
 
     cx.spawn(async cx => {
       try {
         await saveTextFile({
-          path: absolute,
+          path: buf.path,
           text: currentText,
           expected,
-          on,
+          on: buf.on,
           force,
           readTextFile,
           writeTextFile,
           exec,
         });
-        if (serial !== this.openSerial || !this.current(context)) return;
-        this.saving = false;
-        this.savedText = currentText;
+        if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+        buf.saving = false;
+        buf.savedText = currentText;
         let latest = currentText;
-        try { if (this.code) latest = this.code.value(); } catch { /* ignore */ }
-        this.dirty = latest !== this.savedText;
-        this.saveError = null;
-        this.saveConflict = false;
-        this.saveNotice = '已保存';
-        this.saveNoticeTimer?.cancel();
-        this.saveNoticeTimer = cx.timer.after(2200, cx => {
-          if (serial === this.openSerial) {
-            this.saveNotice = null;
+        try { if (buf.editor) latest = buf.editor.value(); } catch { /* ignore */ }
+        buf.dirty = latest !== buf.savedText;
+        buf.saveError = null;
+        buf.saveConflict = false;
+        buf.recoverableDraft = null;
+        this.updateDraftFor(buf, cx);
+        buf.saveNotice = '已保存';
+        buf.saveNoticeTimer?.cancel();
+        buf.saveNoticeTimer = cx.timer.after(2200, cx => {
+          if (serial === buf.serial && this.buffers.includes(buf)) {
+            buf.saveNotice = null;
             cx.notify();
           }
         });
-        if (this.context) this.context.dirtyAt = Date.now() + 1;
-        if (this.inGitRepo && this.blameTarget && !this.dirty) {
-          if (this.lineOffsets.length <= MAX_FULL_BLAME_LINES && currentText.length <= MAX_FULL_BLAME_BYTES) {
-            this.loadFullBlame(serial, context, this.blameTarget, on, cx, true);
+        if (this.treeContext) this.treeContext.dirtyAt = Date.now() + 1;
+        if (buf.inGitRepo && buf.target && !buf.dirty) {
+          if (buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && currentText.length <= MAX_FULL_BLAME_BYTES) {
+            this.loadFullBlame(buf, serial, cx, true);
           } else {
-            this.loadSingleLineBlame(this.cursorLine, serial, context, cx);
+            this.loadSingleLineBlame(buf, buf.cursorLine, serial, cx);
           }
         }
-        if (after && !this.dirty) {
+        if (after && !buf.dirty) {
           this.pendingAction = null;
           this.runPendingAction(after, cx);
           return;
         }
         cx.notify();
       } catch (err) {
-        if (serial !== this.openSerial || !this.current(context)) return;
-        this.saving = false;
+        if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+        buf.saving = false;
         if (err?.code === 'CONFLICT') {
-          this.saveConflict = true;
-          this.saveError = err.message || '文件已被外部修改，请重新加载或选择强制覆盖';
+          buf.saveConflict = true;
+          buf.saveError = err.message || '文件已被外部修改，请重新加载或选择强制覆盖';
         } else {
-          this.saveConflict = false;
-          this.saveError = String(err?.message ?? err);
+          buf.saveConflict = false;
+          buf.saveError = String(err?.message ?? err);
         }
         cx.notify();
       }
     });
   }
 
-  revertFile(cx) {
-    if (!this.code || this.savedText === null || this.saving) return;
-    this.code.set_value(this.savedText);
-    this.fileText = this.savedText;
-    this.lineOffsets = buildLineOffsets(this.savedText);
-    this.dirty = false;
-    this.saveError = null;
-    this.saveConflict = false;
-    this.pendingAction = null;
-    this.code.focus();
+  revertBuffer(buf, cx) {
+    if (!buf?.editor || buf.savedText === null || buf.saving) return;
+    buf.editor.set_value(buf.savedText);
+    buf.text = buf.savedText;
+    buf.lineOffsets = buildLineOffsets(buf.savedText);
+    buf.dirty = false;
+    buf.saveError = null;
+    buf.saveConflict = false;
+    buf.recoverableDraft = null;
+    this.updateDraftFor(buf, cx);
+    if (this.pendingAction?.bufferId === buf.id) this.pendingAction = null;
+    buf.editor.focus();
     cx.notify();
   }
 
-  reloadFromDisk(cx) {
-    if (!this.file || this.saving) return;
-    this.show(this.file, cx, { on: this.blameOn, line: this.cursorLine, column: 1, focus: true });
+  reloadBufferFromDisk(buf, cx) {
+    if (!buf || buf.saving) return;
+    buf.recoverableDraft = null;
+    this.drafts = removeDraft(this.drafts, buf.on, buf.path);
+    cx.spawn(async () => this.persistDraftStore());
+    this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: true }, cx);
+    cx.notify();
+  }
+
+  restoreDraft(buf, cx) {
+    if (!buf?.editor || !buf.recoverableDraft) return;
+    const draftText = buf.recoverableDraft.draftText;
+    buf.recoverableDraft = null;
+    buf.editor.set_value(draftText);
+    buf.text = draftText;
+    buf.lineOffsets = buildLineOffsets(draftText);
+    buf.dirty = buf.savedText !== null && draftText !== buf.savedText;
+    this.updateDraftFor(buf, cx);
+    buf.editor.focus();
+    cx.notify();
+  }
+
+  discardDraft(buf, cx) {
+    if (!buf) return;
+    buf.recoverableDraft = null;
+    this.drafts = removeDraft(this.drafts, buf.on, buf.path);
+    cx.spawn(async () => this.persistDraftStore());
     cx.notify();
   }
 
   requestAction(action, cx) {
-    if (!this.dirty) {
+    const buf = action?.bufferId
+      ? this.buffers.find(b => b.id === action.bufferId)
+      : (action?.type === 'close-pane' ? this.anyDirtyBuffer() : this.activeBuffer());
+    if (!buf?.dirty) {
       this.runPendingAction(action, cx);
       return;
     }
-    this.pendingAction = action;
+    this.activeBufferId = buf.id;
+    this.pendingAction = { ...action, bufferId: buf.id };
     cx.notify();
   }
 
   runPendingAction(action, cx) {
     if (!action) return;
     this.pendingAction = null;
-    if (action.type === 'close-panel') {
-      if (this.findOpen) this.closeFind(cx);
-      this.restorePanelAfterBlame();
-      run('layout.hide', { id: 'panel' });
-      const focus = focused();
-      const target = panes().find(p => p.tab === focus?.tab && p.pane === focus?.pane)
-        ?? panes().find(p => p.tab === focus?.tab);
-      if (target) run('pane.focus', { pane: target.pane });
-    } else if (action.type === 'back') {
-      setShared('code-search.files-context', null);
-      this.show(null);
-      cx.notify();
+    if (action.type === 'close-panel' || action.type === 'close-pane') {
+      const nextDirty = this.anyDirtyBuffer();
+      if (nextDirty) {
+        this.activeBufferId = nextDirty.id;
+        this.pendingAction = { type: 'close-pane', bufferId: nextDirty.id };
+        cx?.notify?.();
+        return;
+      }
+      this.closeSelfPane(cx);
+    } else if (action.type === 'close-buffer') {
+      this.closeBufferNow(action.bufferId, cx);
     } else if (action.type === 'blame') {
       this.toggleBlameMode(cx);
-    } else if (action.type === 'open') {
-      const req = action.request;
-      // Now that dirty is cleared, sync upstream context before opening the new target.
-      super.refresh(cx);
-      if (req.kind === 'dir') this.show(null);
-      else this.show(req.path, cx, req);
-      cx.notify();
+    } else if (action.type === 'pop-out') {
+      const nextDirty = this.anyDirtyBuffer();
+      if (nextDirty) {
+        this.activeBufferId = nextDirty.id;
+        this.pendingAction = { type: 'pop-out', bufferId: nextDirty.id };
+        cx?.notify?.();
+        return;
+      }
+      this.runPopOut(cx);
     }
   }
+
+  // ---- In-File Find ----
 
   openFind(cx) {
     if (!this.file || !this.findInput) return;
@@ -946,11 +1608,8 @@ export default class SearchFiles extends Files {
     if (!this.findOpen) return;
     this.findOpen = false;
     this.findDocument = null;
-    if (this.blameMode) {
-      this.blameHandle.focus();
-    } else if (this.code) {
-      this.code.focus();
-    }
+    if (this.blameMode) this.blameHandle.focus();
+    else if (this.code) this.code.focus();
     cx.notify();
   }
 
@@ -958,7 +1617,6 @@ export default class SearchFiles extends Files {
     if (!this.blameMode && this.code) {
       try {
         const text = this.code.value();
-        // Cmd+F can arrive before the editor's change debounce has rebuilt offsets.
         if (text !== this.fileText) {
           this.fileText = text;
           this.lineOffsets = buildLineOffsets(text);
@@ -986,7 +1644,6 @@ export default class SearchFiles extends Files {
     if (!nextQuery || textLen < 200_000) {
       this.recomputeFind(cx, { jump: true });
     } else {
-      // Never navigate results from the previous query while a new one is pending.
       this.resetFindResults();
       const serial = this.openSerial;
       this.findDebounceTimer = cx.timer.after(60, cx => {
@@ -1068,29 +1725,197 @@ export default class SearchFiles extends Files {
     const line = offsetToLine(this.lineOffsets, match.start);
     if (this.findOpen) this.findScroll.scroll_to_item(Math.max(0, line - 1), 'center');
     if (!this.blameMode && this.code) {
-      try {
-        // The native selection API scrolls to the match without changing focus.
-        this.code.set_selected_range({ start: match.start, end: match.end });
-      } catch { /* ignore */ }
+      try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
       if (line !== this.cursorLine) {
         this.cursorLine = line;
-        this.onCursorLineChanged(cx);
+        this.onCursorLineChanged(this.activeBuffer(), cx);
       }
     } else if (this.blameMode) {
       this.cursorLine = line;
       this.blameScroll.scroll_to_item(Math.max(0, line - 1));
-      this.onCursorLineChanged(cx);
+      this.onCursorLineChanged(this.activeBuffer(), cx);
     }
   }
 
   recallFindHistory(direction, cx) {
-    const value = this.findInput.value(), next = this.findHistory.step(value, direction);
+    const value = this.findInput.value();
+    const next = this.findHistory.step(value, direction);
     if (next !== value) {
       this.findInput.set_value(next);
       this.findInput.set_selected_range({ start: next.length, end: next.length });
       this.handleFindInputChange(cx);
     }
     cx.stop_propagation();
+  }
+
+  // ---- UI Builders ----
+
+  treeRows(prefix, depth, out, t, activePath) {
+    if (out.length >= TOTAL_ENTRIES_LIMIT || depth > 40) return out;
+    for (const entry of this.treeEntries.get(prefix) ?? []) {
+      if (out.length >= TOTAL_ENTRIES_LIMIT) break;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const abs = under(this.root, rel);
+      const open = this.treeFolders.has(rel);
+      const mark = this.treeMarks[abs];
+      const isSelected = !entry.dir && activePath === abs;
+      out.push(
+        h_flex().id(`tree-${rel}`).h(26).flex_none().pl(6 + depth * 14).pr(8).gap(6).items_center()
+          .rounded(6).cursor_pointer()
+          .bg(isSelected ? t.selected : '#00000000')
+          .hover(s => s.when(!isSelected, h => h.bg(t.hover)))
+          .drag_paths([abs], { on: this.on })
+          .on_click((_e, cx) => {
+            if (entry.dir) this.toggleTreeFolder(rel, cx);
+            else this.openBuffer({ path: abs, cwd: this.root, on: this.on, space: this.targetSpace, focus: true }, cx);
+          })
+          .child(entry.dir
+            ? svg(`mods/code-search-files/chevron-${open ? 'down' : 'right'}.svg`).size(12).flex_none().text_color(t.dim)
+            : div().w(12).flex_none())
+          .child(svg(`mods/code-search-files/${entry.dir ? 'folder' : 'file'}.svg`).size(13).flex_none()
+            .text_color(isSelected ? t.accent : t.muted))
+          .child(div().flex_1().min_w(0).truncate().text_size(12)
+            .text_color(isSelected ? t.foreground : t.foreground).when(isSelected, e => e.font_medium())
+            .child(entry.name))
+          .when(Boolean(mark), el => el.child(div().text_size(10.5).font_semibold()
+            .text_color(mark === 'A' ? t.ansi2 : mark === 'D' || mark === 'U' ? t.ansi1 : t.blocked)
+            .child(mark))),
+      );
+      if (entry.dir && open) this.treeRows(rel, depth + 1, out, t, activePath);
+    }
+    return out;
+  }
+
+  explorerSidebar(t, widthPx) {
+    const activePath = this.activeBuffer()?.path ?? null;
+    const rootName = baseNameOf(this.root) || this.root || 'Files';
+    return v_flex().id('editor-tree').w(widthPx).h_full().flex_none().min_h(0)
+      .bg(t.chrome).border_r(1).border_color(t.border)
+      .on_mouse_down('left', () => { if (!this.activeBuffer()) this.rootHandle.focus(); })
+      .child(h_flex().h(30).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(t.muted)
+          .tooltip(this.on ? `${this.on}:${this.root}` : this.root)
+          .child(rootName))
+        .when(Boolean(this.on), el => el.child(div().px(4).py(1).rounded(4).bg(t.raised)
+          .text_size(9.5).text_color(t.dim).child(this.on)))
+        .child(div().id('tree-refresh').w(20).h(20).flex().items_center().justify_center().rounded(4)
+          .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip('刷新目录')
+          .on_click((_e, cx) => this.refreshTree(cx, false))
+          .child('↻')))
+      .child(v_flex().id('editor-tree-list').flex_1().min_h(0).overflow_y_scrollbar().p(5)
+        .children(this.treeRows('', 0, [], t, activePath))
+        .when(Boolean(this.treeError) || !this.treeEntries.get('')?.length, el =>
+          el.child(div().p(8).text_size(11.5).text_color(t.dim)
+            .child(this.treeError || (this.treeLoading ? '加载目录…' : this.root ? '空目录' : '未指定目录'))))
+        .when(this.treeLimited, el =>
+          el.child(div().p(8).text_size(10.5).text_color(t.dim).child('目录已截断（单目录 500 项，总计 5,000 项）'))));
+  }
+
+  blameRow(row, buf, t, p, fontSize, gutterW, blameColW, rowH) {
+    const selected = row.line === buf.cursorLine;
+    const c = row.commit;
+    const showMeta = !row.sameAsPrev || selected;
+    const barColor = heatColor(row.heat, p, t);
+    const rowBg = selected ? p.selectedBg : t.background;
+    const gutterBg = selected ? alpha(p.blueFill, p.dark ? '34' : '22') : t.chrome;
+
+    return h_flex().w_full().h(rowH).flex_none().items_center().bg(rowBg).cursor_pointer()
+      .when(!row.sameAsPrev && row.line > 1, el => el.border_t(1).border_color(alpha(t.border, '77')))
+      .hover(s => s.when(!selected, h => h.bg(t.hover)))
+      .child(h_flex().w(blameColW).h_full().flex_none().items_center().gap(6).pr(8).bg(gutterBg)
+        .border_r(1).border_color(selected ? alpha(p.blueFill, '66') : t.border)
+        .child(div().w(3).h_full().flex_none().bg(barColor))
+        .when(Boolean(c && showMeta), el => el
+          .child(div().w(52).flex_none().truncate().text_size(10).font_semibold()
+            .text_color(c.uncommitted ? p.green : p.blue).child(c.hash))
+          .child(div().flex_1().min_w(0).truncate().text_size(11)
+            .text_color(selected ? t.foreground : t.muted).child(c.author || '—'))
+          .when(Boolean(row.shortTime), e => e.child(div().flex_none().text_size(10)
+            .text_color(selected ? t.foreground : t.dim).child(row.shortTime))))
+        .when(!c, el => el.child(div().text_size(10).text_color(t.dim).child('—'))))
+      .child(div().w(gutterW).h_full().flex_none().pr(8).flex().items_center().justify_end()
+        .bg(selected ? alpha(p.blueFill, p.dark ? '22' : '14') : t.background)
+        .border_r(1).border_color(t.border).text_size(Math.max(10, fontSize - 1))
+        .text_color(selected ? p.blue : t.muted).when(selected, el => el.font_semibold())
+        .child(String(row.line)))
+      .child(div().flex_1().min_w(0).pl(10).whitespace_nowrap()
+        .text_color(t.foreground).child(row.text));
+  }
+
+  commitBar(buf, t, p) {
+    if (!buf) return null;
+    const info = this.activeLineCommit(buf);
+    const font = settings().font_family ?? 'JetBrains Mono';
+    if ((buf.gitCommitLoading || (buf.blameLoading && !info)) && !info) {
+      return h_flex().h(32).flex_none().px(12).gap(8).items_center().bg(t.surface)
+        .border_t(1).border_color(t.border).text_size(11)
+        .child(div().text_color(t.muted).child('Git Blame 加载中…'));
+    }
+    if (!info) return null;
+
+    const lineBadge = div().px(5).py(1).rounded(4).flex_none().font_family(font).text_size(10)
+      .bg(t.chrome).border_1().border_color(t.border).text_color(t.muted)
+      .child(`L${info.line}`);
+
+    if (!info.committed || info.uncommitted) {
+      return h_flex().id('files-git-commit').h(32).flex_none().px(10).gap(8).items_center().bg(t.surface)
+        .border_t(1).border_color(t.border).text_size(11)
+        .tooltip(info.fromLine ? `第 ${info.line} 行为尚未提交的本地修改` : '尚未有 Git 提交记录')
+        .child(lineBadge)
+        .child(div().px(6).py(1).rounded(4).border_1().border_color(alpha(p.greenFill, '66'))
+          .bg(alpha(p.greenFill, p.dark ? '26' : '18')).text_color(p.green).font_semibold().text_size(10).child('NEW'))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
+          .child(info.edited ? '本地未提交修改（保存后更新 Blame）' : info.fromLine ? '本地未提交修改' : '未提交到 Git'))
+        .child(div().id('editor-tabsize').px(5).py(1).rounded(4).cursor_pointer()
+          .text_size(10).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip('点击切换缩进宽度 (2 / 4 空格)')
+          .on_click((_e, cx) => this.cycleTabSize(cx))
+          .child(`${buf.tabSize} 空格`));
+    }
+
+    const timeText = info.authorTime ? formatRelativeTime(info.authorTime) : (info.date || '');
+    const exactDate = info.authorTime ? formatIsoDate(info.authorTime) : '';
+    const subject = info.summary ?? info.subject ?? '';
+    const commitUrl = buildCommitUrl(buf.remoteInfo, info.sha);
+    const review = buf.activeReviewSha === info.sha ? buf.activeReview : null;
+    const tipParts = [
+      `L${info.line} · ${info.sha ?? info.hash}`,
+      [info.author, exactDate || timeText].filter(Boolean).join(' · '),
+      subject,
+      review?.url ? `${review.label}: ${review.url}` : commitUrl ? `Commit: ${commitUrl}` : '',
+    ].filter(Boolean);
+
+    return h_flex().id('files-git-commit').h(32).flex_none().px(10).gap(7).items_center().bg(t.surface)
+      .border_t(1).border_color(t.border).text_size(11).tooltip(tipParts.join('\n'))
+      .child(lineBadge)
+      .child(div().id('files-git-hash').flex_none().px(6).py(1).rounded(4)
+        .border_1().border_color(alpha(p.blueFill, '66'))
+        .bg(alpha(p.blueFill, p.dark ? '26' : '16')).text_color(p.blue)
+        .font_family(font).font_semibold().text_size(10).cursor_pointer()
+        .hover(s => s.bg(t.hover))
+        .tooltip(commitUrl ? `在浏览器打开提交 ${commitUrl}` : `点击复制提交哈希 ${info.sha ?? info.hash}`)
+        .on_click((_e, cx) => {
+          if (commitUrl) cx.open_url(commitUrl);
+          else if (info.sha) cx.write_to_clipboard(info.sha);
+        })
+        .child(commitUrl ? `${info.hash} ↗` : info.hash))
+      .when(Boolean(review), el => el.child(div().id('files-git-review').flex_none().px(6).py(1).rounded(4)
+        .border_1().border_color(alpha(review.kind === 'MR' ? p.amberFill : p.purpleFill, '77'))
+        .bg(alpha(review.kind === 'MR' ? p.amberFill : p.purpleFill, p.dark ? '28' : '18'))
+        .text_color(review.kind === 'MR' ? p.amber : p.purple)
+        .font_semibold().text_size(10).when(Boolean(review.url), e => e.cursor_pointer().hover(s => s.bg(t.hover))
+          .tooltip(`在浏览器打开 ${review.url}`)
+          .on_click((_e, cx) => cx.open_url(review.url)))
+        .child(review.url ? `${review.label} ↗` : review.label)))
+      .when(Boolean(info.author), el => el.child(div().flex_none().font_semibold().text_color(t.foreground).child(info.author)))
+      .when(Boolean(timeText), el => el.child(div().flex_none().text_color(t.muted).child(timeText)))
+      .when(Boolean(subject), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(subject)))
+      .child(div().id('editor-tabsize').flex_none().px(5).py(1).rounded(4).cursor_pointer()
+        .text_size(10).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip('点击切换缩进宽度 (2 / 4 空格)')
+        .on_click((_e, cx) => this.cycleTabSize(cx))
+        .child(`${buf.tabSize} 空格`));
   }
 
   findBar(t, p) {
@@ -1150,21 +1975,23 @@ export default class SearchFiles extends Files {
         .child('✕'));
   }
 
-  findView(t, p, font, fontSize, height) {
+  findView(t, p, font, fontSize, widthPx, heightPx) {
     const doc = this.findDocument;
-    if (!doc) return div().h(height).child('正在加载文件…');
-    const rowH = Math.ceil(fontSize * 1.75), charW = fontSize * 0.64;
+    if (!doc) return div().h(heightPx).p(12).text_color(t.dim).child('正在加载文件…');
+    const rowH = Math.ceil(fontSize * 1.75);
+    const charW = fontSize * 0.64;
     const gutterW = Math.ceil(doc.gutterChars * charW) + 18;
-    const width = Math.max(this.width - 2, gutterW + doc.longest * charW + 40);
+    const width = Math.max(widthPx - 2, gutterW + doc.longest * charW + 40);
     const syntax = editorSyntax(t);
-    return div().id('files-find-view').relative().w_full().h(height).flex_none().overflow_hidden()
+    return div().id('files-find-view').relative().w_full().h(heightPx).flex_none().overflow_hidden()
       .font_family(font).text_size(fontSize)
-      .child(div().id('files-find-x').w_full().h(height).overflow_x_scrollbar()
-        .child(div().w_full().min_w(width).h(height)
+      .child(div().id('files-find-x').w_full().h(heightPx).overflow_x_scrollbar()
+        .child(div().w_full().min_w(width).h(heightPx)
           .child(v_virtual_list('files-find-lines', doc.offsets.length, rowH,
             i => `${this.findViewRevision}:${i}`,
             range => Array.from({ length: range.end - range.start }, (_, offset) => {
-              const i = range.start + offset, line = findDocumentLine(doc, i);
+              const i = range.start + offset;
+              const line = findDocumentLine(doc, i);
               const parts = findLineParts(line, this.findMatches, doc.syntax);
               const selected = parts.some(part => part.matchIndex >= 0 && part.matchIndex === this.findIndex);
               return h_flex().w_full().h(rowH).items_center().bg(selected ? p.selectedBg : t.background)
@@ -1178,7 +2005,7 @@ export default class SearchFiles extends Files {
                       .border_b(2).border_color(part.matchIndex === this.findIndex ? '#ff9e43' : '#d4af28'))
                     .child(part.text || ' '))));
             }))
-            .track_scroll(this.findScroll).w_full().h(height)
+            .track_scroll(this.findScroll).w_full().h(heightPx)
             .on_item_click((key, cx) => {
               const [revision, index] = key.split(':').map(Number);
               if (revision !== this.findViewRevision || !this.findOpen) return;
@@ -1191,7 +2018,7 @@ export default class SearchFiles extends Files {
               } else {
                 this.cursorLine = index + 1;
                 this.code?.set_selected_range({ start: line.start, end: line.start });
-                this.onCursorLineChanged(cx);
+                this.onCursorLineChanged(this.activeBuffer(), cx);
               }
               this.findInput.focus();
               cx.notify();
@@ -1199,146 +2026,174 @@ export default class SearchFiles extends Files {
       .child(Scrollbar.vertical('files-find-lines').viewport_from_layout().absolute().inset_0());
   }
 
-  editBanner(t, p) {
-    if (this.saveConflict) {
+  editBanner(buf, t, p) {
+    if (!buf) return null;
+    if (buf.saveConflict) {
       return h_flex().id('files-conflict-banner').h(36).flex_none().px(12).gap(8).items_center()
         .bg(alpha(p.amberFill, p.dark ? '24' : '16')).border_b(1).border_color(alpha(p.amberFill, '66')).text_size(11)
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(p.amber)
-          .child(this.saveError || '文件已被外部修改，是否重新加载或强制覆盖？'))
+          .child(buf.saveError || '文件已被外部修改，是否重新加载或强制覆盖？'))
         .child(div().id('files-conflict-reload').px(8).h(22).flex_none().flex().items_center().rounded(5)
           .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground).cursor_pointer()
           .hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => this.reloadFromDisk(cx)).child('重新加载'))
+          .on_click((_e, cx) => this.reloadBufferFromDisk(buf, cx)).child('重新加载'))
         .child(div().id('files-conflict-force').px(8).h(22).flex_none().flex().items_center().rounded(5)
           .bg(alpha(p.redFill, p.dark ? '34' : '20')).border_1().border_color(alpha(p.redFill, '88'))
           .text_color(p.red).font_semibold().cursor_pointer().hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => this.saveFile(cx, { force: true, after: this.pendingAction })).child('强制覆盖'))
+          .on_click((_e, cx) => this.saveBuffer(buf, cx, { force: true, after: this.pendingAction })).child('强制覆盖'))
         .child(div().id('files-conflict-dismiss').px(6).h(22).flex_none().flex().items_center().rounded(5)
           .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => { this.saveConflict = false; this.saveError = null; cx.notify(); }).child('✕'));
+          .on_click((_e, cx) => { buf.saveConflict = false; buf.saveError = null; cx.notify(); }).child('✕'));
     }
-    if (this.saveError) {
+    if (buf.saveError) {
       return h_flex().id('files-save-error').h(36).flex_none().px(12).gap(8).items_center()
         .bg(alpha(p.redFill, p.dark ? '22' : '14')).border_b(1).border_color(alpha(p.redFill, '66')).text_size(11)
-        .child(div().flex_1().min_w(0).truncate().text_color(p.red).child(this.saveError))
+        .child(div().flex_1().min_w(0).truncate().text_color(p.red).child(buf.saveError))
         .child(div().id('files-save-retry').px(8).h(22).flex_none().flex().items_center().rounded(5)
           .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground).cursor_pointer()
           .hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => this.saveFile(cx, { after: this.pendingAction })).child('重试'))
+          .on_click((_e, cx) => this.saveBuffer(buf, cx, { after: this.pendingAction })).child('重试'))
         .child(div().id('files-save-dismiss').px(6).h(22).flex_none().flex().items_center().rounded(5)
           .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => { this.saveError = null; cx.notify(); }).child('✕'));
+          .on_click((_e, cx) => { buf.saveError = null; cx.notify(); }).child('✕'));
     }
     if (this.pendingAction) {
       const action = this.pendingAction;
       return h_flex().id('files-unsaved-banner').h(36).flex_none().px(12).gap(8).items_center()
         .bg(alpha(p.amberFill, p.dark ? '24' : '16')).border_b(1).border_color(alpha(p.amberFill, '66')).text_size(11)
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(p.amber)
-          .child('当前文件有未保存修改'))
+          .child(`「${buf.name}」有未保存修改`))
         .child(div().id('files-pending-save').px(8).h(22).flex_none().flex().items_center().rounded(5)
           .bg(alpha(p.blueFill, p.dark ? '34' : '20')).border_1().border_color(alpha(p.blueFill, '88'))
           .text_color(p.blue).font_semibold().cursor_pointer().hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => this.saveFile(cx, { after: action })).child('保存并继续'))
+          .on_click((_e, cx) => this.saveBuffer(buf, cx, { after: action })).child('保存并继续'))
         .child(div().id('files-pending-discard').px(8).h(22).flex_none().flex().items_center().rounded(5)
           .bg(t.raised).border_1().border_color(t.border).text_color(p.red).cursor_pointer()
           .hover(s => s.bg(t.hover))
           .on_click((_e, cx) => {
-            if (action.type === 'blame' || action.type === 'close-panel') this.revertFile(cx);
-            this.dirty = false;
+            this.revertBuffer(buf, cx);
             this.runPendingAction(action, cx);
           }).child('放弃修改'))
         .child(div().id('files-pending-cancel').px(6).h(22).flex_none().flex().items_center().rounded(5)
           .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.pendingAction = null; cx.notify(); }).child('取消'));
     }
+    if (buf.recoverableDraft && !buf.dirty) {
+      return h_flex().id('files-draft-banner').h(36).flex_none().px(12).gap(8).items_center()
+        .bg(alpha(p.blueFill, p.dark ? '22' : '14')).border_b(1).border_color(alpha(p.blueFill, '66')).text_size(11)
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(p.blue)
+          .child(buf.recoverableDraft.matchesDiskBase
+            ? '检测到上次未保存的本地草稿，是否恢复？'
+            : '检测到上次未保存草稿（原文件已变更），是否覆盖恢复？'))
+        .child(div().id('files-draft-restore').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(alpha(p.blueFill, p.dark ? '34' : '20')).border_1().border_color(alpha(p.blueFill, '88'))
+          .text_color(p.blue).font_semibold().cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.restoreDraft(buf, cx)).child('恢复草稿'))
+        .child(div().id('files-draft-discard').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(t.raised).border_1().border_color(t.border).text_color(t.muted).cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.discardDraft(buf, cx)).child('丢弃'));
+    }
     return null;
   }
 
-  rememberQuickOpen(request, path, on) {
-    const entry = openedRecentFile(request, path, on);
-    if (entry) setShared(RECENT_FILES_KEY, rememberRecentFile(shared(RECENT_FILES_KEY), entry));
+  consumeSharedRequest(cx) {
+    const req = shared(OPEN_REQUEST_KEY);
+    if (!req || !req.id || req.id === this.lastRequest) return;
+    const myPane = this.paneId ?? this.claimPaneId();
+    if (req.targetPane) {
+      if (myPane !== req.targetPane) return;
+    } else {
+      const myLive = this.livePane();
+      const activeSpace = spaces().find(s => s.active);
+      if (!activeSpace || (req.space && activeSpace.id !== req.space)) return;
+      const activeTab = activeSpace.tabs?.find(t => t.active);
+      if (myLive && activeTab && myLive.tab !== activeTab.id) return;
+    }
+
+    this.lastRequest = req.id;
+    cx.spawn(async cx => {
+      if (shared(OPEN_REQUEST_KEY)?.id !== req.id) return;
+      setShared(OPEN_REQUEST_KEY, null);
+      if (req.action === 'close') {
+        this.requestAction({ type: 'close-pane' }, cx);
+        return;
+      }
+      if (req.action === 'toggle-explorer') {
+        if (!this.buffers.length) {
+          this.closeSelfPane(cx);
+          return;
+        }
+        if (req.cwd && !this.root) this.root = normalizeAbsPath(req.cwd);
+        this.toggleExplorer(cx);
+        return;
+      }
+      if (req.kind === 'dir') {
+        if (req.path) this.root = normalizeAbsPath(req.path);
+        if (req.on !== undefined) this.on = req.on ?? null;
+        this.treeOpen = true;
+        this.refreshTree(cx, true);
+        this.syncPaneTitle();
+        cx.notify();
+        return;
+      }
+      this.openBuffer(req, cx);
+    });
   }
 
   render(cx) {
-    if (checking()) return div().child('Files · Search, Edit & Blame integration');
-
-    // Let upstream run context-switch detection & folder polling FIRST so
-    // `this.context` reflects any updated `code-search.files-context` before
-    // consuming `code-search.open-file` (otherwise `refresh()` wipes `this.file`).
-    const prevSerial = this.openSerial ?? 0;
-    const savedCode = this.file ? this.code : null;
-    if (savedCode) this.code = null;
-    const upstreamView = super.render(cx);
-    if (savedCode) {
-      if ((this.openSerial ?? 0) === prevSerial && this.file && !this.code) {
-        this.code = savedCode;
-      } else {
-        try { savedCode.release(); } catch { /* ignore */ }
-      }
+    if (checking()) return div().child('Code Editor & Explorer');
+    const hadPane = Boolean(this.paneId);
+    this.claimPaneId();
+    if (!hadPane && this.paneId) {
+      cx.timer.after(0, () => this.syncPaneTitle());
     }
-
-    const request = shared('code-search.open-file');
-    if (request && request.id !== this.lastRequest && spaces().some(s => s.active && s.id === request.space)) {
-      this.lastRequest = request.id;
-      // Run outside render: EditorState allocation/focus requires a live callback.
-      cx.spawn(async cx => {
-        if (shared('code-search.open-file')?.id !== request.id) return;
-        setShared('code-search.open-file', null);
-        const sameFile = request.kind !== 'dir'
-          && this.file && this.code
-          && (request.path === this.file || request.path === this.fileAbsolute)
-          && (request.on ?? null) === (this.blameOn ?? null);
-        if (sameFile) {
-          this.rememberQuickOpen(request, this.fileAbsolute ?? this.file, this.blameOn);
-          if (request.line != null && Number(request.line) >= 1) {
-            const text = this.fileText ?? '';
-            this.cursorLine = Math.max(1, Math.min(this.lineOffsets.length, Number(request.line)));
-            this.code.set_selected_range(matchRange(text, Number(request.line), Number(request.column) || 1));
-          }
-          if (request.blame && !this.blameMode) this.requestAction({ type: 'blame' }, cx);
-          else if (request.focus !== false && this.findOpen) this.findInput.focus();
-          else if (request.focus !== false && !this.blameMode) this.code.focus();
-          if (this.findOpen) this.findScroll.scroll_to_item(Math.max(0, this.cursorLine - 1), 'center');
-          cx.notify();
-          return;
-        }
-        this.requestAction({ type: 'open', request }, cx);
-      });
-    }
-
-    if (!this.file) return div().size_full().key_context('CodeSearchFiles')
-      .track_focus(this.rootHandle)
-      .on_mouse_down('left', () => this.rootHandle.focus())
-      .on_action('code-search-files.close-panel', (_ev, cx) => {
-        this.handleCommand('close-panel', cx);
-        cx.stop_propagation();
-      }).child(upstreamView);
+    this.consumeSharedRequest(cx);
 
     const t = theme();
     const p = palette(t);
     const cfg = settings();
     const font = cfg.font_family ?? 'JetBrains Mono';
     const fontSize = Math.min(14, Math.max(11, Number(cfg.font_size) || 12));
+    const buf = this.activeBuffer();
+    const live = this.livePane();
+    const siblingCount = live ? panes().filter(x => x.tab === live.tab).length : 0;
+
+    const totalW = this.width ?? 760;
+    const totalH = this.height ?? 720;
+    const showTree = this.treeOpen && (totalW >= 420 || !buf);
+    const treeW = showTree ? (buf ? Math.min(240, Math.max(175, Math.round(totalW * 0.28))) : totalW) : 0;
+    const editorW = Math.max(200, totalW - treeW);
+
+    const headerH = 38;
+    const findBar = buf ? this.findBar(t, p) : null;
+    const findBarH = findBar ? 38 : 0;
+    const banner = this.editBanner(buf, t, p);
+    const bannerH = banner ? 36 : 0;
+    const bar = buf ? this.commitBar(buf, t, p) : null;
+    const barH = bar ? 32 : 0;
+    const bodyH = Math.max(120, totalH - headerH - findBarH - bannerH - barH);
+
     const rowH = Math.ceil(fontSize * 1.75);
     const charW = fontSize * 0.64;
-    const findBar = this.findBar(t, p);
-    const findBarH = findBar ? 38 : 0;
-    const banner = this.editBanner(t, p);
-    const bannerH = banner ? 36 : 0;
-    const bar = this.commitBar(t, p);
-    const barH = bar ? 34 : 0;
-    const bodyH = Math.max(120, (this.height ?? 720) - 42 - findBarH - bannerH - barH);
-    const blameColW = Math.min(240, Math.max(180, Math.round((this.width ?? 760) * 0.30)));
-    const gutterW = Math.ceil(this.blameRows.gutterChars * charW) + 14;
-    const blameContentW = Math.max((this.width ?? 760) - 2, blameColW + gutterW + Math.ceil(this.blameRows.longest * charW) + 32);
-    const showBlameBtn = Boolean(this.code && (this.inGitRepo || this.blameData || this.gitCommit?.committed || this.blameLoading));
+    const blameColW = Math.min(240, Math.max(176, Math.round(editorW * 0.30)));
+    const gutterW = Math.ceil((buf?.blameRows?.gutterChars ?? 3) * charW) + 14;
+    const blameContentW = Math.max(editorW - 2, blameColW + gutterW + Math.ceil((buf?.blameRows?.longest ?? 0) * charW) + 32);
+    const showBlameBtn = Boolean(buf?.editor && (buf.inGitRepo || buf.blameData || buf.gitCommit?.committed || buf.blameLoading));
 
-    const parts = this.file.split('/');
-    const fileName = parts.pop() ?? this.file;
-    const fileDir = parts.join('/');
+    const toolBtn = (id, label, active, tip, onClick) => div().id(id).px(7).h(24).flex_none()
+      .flex().items_center().justify_center().rounded(6)
+      .border_1().border_color(active ? alpha(p.blueFill, '99') : t.border)
+      .bg(active ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
+      .text_color(active ? p.blue : t.muted)
+      .font_semibold().text_size(11).cursor_pointer()
+      .hover(s => s.bg(t.hover).when(!active, h => h.text_color(t.foreground)))
+      .tooltip(tip)
+      .on_click(onClick)
+      .child(label);
 
-    let root = v_flex().id('files').size_full().min_h(0).rounded(10).overflow_hidden()
-      .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+    let root = v_flex().id('code-editor').size_full().min_h(0).overflow_hidden()
+      .bg(t.background).text_color(t.foreground).text_size(13)
       .key_context('CodeSearchFiles').track_focus(this.rootHandle);
     for (const command of FILES_COMMANDS) {
       root = root.on_action(`code-search-files.${command}`, (_ev, cx) => {
@@ -1346,6 +2201,7 @@ export default class SearchFiles extends Files {
         else cx.propagate();
       });
     }
+
     return root
       .on_size_change((size, cx) => {
         const zoom = settings().zoom ?? 1;
@@ -1357,86 +2213,124 @@ export default class SearchFiles extends Files {
           cx.notify();
         }
       })
-      .child(h_flex().h(42).flex_none().px(12).gap(8).items_center().bg(t.surface).border_b(1).border_color(t.border)
-        .child(div().id('files-back').w(22).h(24).flex().items_center().justify_center().rounded(5)
-          .cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => this.requestAction({ type: 'back' }, cx)).child('←'))
-        .child(div().font_semibold().flex_none().child('Files'))
-        .child(h_flex().flex_1().min_w(0).justify_end().gap(4).items_center()
-          .when(Boolean(fileDir), el => el.child(div().truncate().text_size(11).text_color(t.muted).child(`${fileDir}/`)))
-          .child(div().flex_none().font_semibold().text_size(12).text_color(t.foreground).child(fileName))
-          .when(this.dirty, el => el.child(div().flex_none().text_size(10).text_color(p.amber)
-            .tooltip('有未保存修改（⌘S 保存）').child('●')))
-          .when(Boolean(this.saveNotice && !this.dirty && !this.saving), el => el.child(div().flex_none()
-            .px(6).py(1).rounded(4).bg(alpha(p.greenFill, p.dark ? '26' : '18'))
-            .border_1().border_color(alpha(p.greenFill, '66'))
-            .text_size(10).font_semibold().text_color(p.green).child(this.saveNotice))))
-        .when(this.dirty || this.saving, el => el
+      // Top bar: Explorer toggle + multi-file buffer tabs + compact action buttons
+      .child(h_flex().h(headerH).flex_none().px(8).gap(6).items_center()
+        .bg(t.surface).border_b(1).border_color(t.border)
+        .child(div().id('editor-toggle-tree').w(26).h(24).flex_none().flex().items_center().justify_center()
+          .rounded(6).cursor_pointer().border_1()
+          .border_color(this.treeOpen ? alpha(p.blueFill, '99') : t.border)
+          .bg(this.treeOpen ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
+          .hover(s => s.bg(t.hover))
+          .tooltip(this.treeOpen ? '收起文件目录树 (⌘⇧E)' : '展开文件目录树 (⌘⇧E)')
+          .on_click((_e, cx) => this.toggleExplorer(cx))
+          .child(svg('mods/code-search-files/folder.svg').size(13)
+            .text_color(this.treeOpen ? p.blue : t.muted)))
+        // Buffer tabs strip
+        .child(h_flex().id('editor-tabs').flex_1().min_w(0).h_full().gap(4).items_center().overflow_x_scroll()
+          .when(!this.buffers.length, el => el.child(div().px(4).truncate().text_size(12).font_medium()
+            .text_color(t.muted).child(baseNameOf(this.root) || this.root || 'Explorer')))
+          .children(this.buffers.map(b => {
+            const active = b.id === this.activeBufferId;
+            return h_flex().id(`buf-${b.id}`).h(26).flex_none().max_w(210).pl(9).pr(5).gap(5).items_center()
+              .rounded(6).cursor_pointer().border_1()
+              .border_color(active ? alpha(p.blueFill, '77') : t.border)
+              .bg(active ? t.background : t.chrome)
+              .hover(s => s.when(!active, h => h.bg(t.hover)))
+              .tooltip(b.on ? `${b.on}:${b.path}` : b.path)
+              .on_click((_e, cx) => this.selectBuffer(b.id, cx))
+              .child(div().min_w(0).truncate().text_size(11.5)
+                .text_color(active ? t.foreground : t.muted)
+                .when(active, e => e.font_semibold())
+                .child(b.name))
+              .when(b.dirty, e => e.child(div().flex_none().text_size(9).text_color(p.amber)
+                .tooltip('有未保存修改（⌘S 保存）').child('●')))
+              .when(Boolean(b.saveNotice && !b.dirty && !b.saving), e => e.child(div().flex_none()
+                .px(4).rounded(3).bg(alpha(p.greenFill, p.dark ? '26' : '18'))
+                .text_size(9.5).font_semibold().text_color(p.green).child(b.saveNotice)))
+              .child(div().id(`buf-close-${b.id}`).w(16).h(16).flex_none().flex().items_center().justify_center()
+                .rounded(4).text_size(10).text_color(t.dim)
+                .hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip('关闭标签 (⌘W)')
+                .on_click((_e, cx) => { cx.stop_propagation(); this.requestCloseBuffer(b.id, cx); })
+                .child('×'));
+          })))
+        // Right action group
+        .when(Boolean(buf && (buf.dirty || buf.saving)), el => el
           .child(div().id('files-save').px(8).h(24).flex_none().flex().items_center().rounded(6)
             .border_1().border_color(alpha(p.blueFill, '88'))
             .bg(alpha(p.blueFill, p.dark ? '30' : '1e'))
             .text_color(p.blue).font_semibold().text_size(11)
-            .when(!this.saving, b => b.cursor_pointer().hover(s => s.bg(t.hover))
-              .on_click((_e, cx) => this.saveFile(cx)))
+            .when(!buf.saving, b => b.cursor_pointer().hover(s => s.bg(t.hover))
+              .on_click((_e, cx) => this.saveBuffer(buf, cx)))
             .tooltip('保存修改 (⌘S / Ctrl+S)')
-            .child(this.saving ? '保存中…' : '保存'))
-          .when(!this.saving, e => e.child(div().id('files-revert').px(7).h(24).flex_none().flex().items_center().rounded(6)
+            .child(buf.saving ? '保存中…' : '保存'))
+          .when(!buf.saving, e => e.child(div().id('files-revert').px(7).h(24).flex_none().flex().items_center().rounded(6)
             .border_1().border_color(t.border).bg(t.raised).text_color(t.muted).text_size(11)
             .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip('放弃未保存修改并恢复到上次保存内容')
-            .on_click((_e, cx) => this.revertFile(cx))
+            .on_click((_e, cx) => this.revertBuffer(buf, cx))
             .child('还原'))))
-        .when(Boolean(this.code), el => el.child(div().id('files-toggle-find').px(7).h(24).flex_none().flex().items_center().rounded(6)
-          .border_1().border_color(this.findOpen ? alpha(p.blueFill, '99') : t.border)
-          .bg(this.findOpen ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
-          .text_color(this.findOpen ? p.blue : t.muted)
-          .font_semibold().text_size(11).cursor_pointer().hover(s => s.bg(t.hover).when(!this.findOpen, h => h.text_color(t.foreground)))
-          .tooltip('在当前文件中查找 (⌘F / Ctrl+F)')
-          .on_click((_e, cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx))
-          .child('查找')))
-        .when(showBlameBtn, el => el.child(div().id('files-toggle-blame').px(8).h(24).flex_none().flex().items_center().rounded(6)
-          .border_1().border_color(this.blameMode ? alpha(p.blueFill, '99') : t.border)
-          .bg(this.blameMode ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
-          .text_color(this.blameMode ? p.blue : t.foreground)
-          .font_semibold().text_size(11).cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip(this.blameMode ? '切回代码编辑器视图（支持编辑与语法高亮）' : '切换整页逐行 Git Blame 视图')
-          .on_click((_e, cx) => this.blameMode ? this.toggleBlameMode(cx) : this.requestAction({ type: 'blame' }, cx))
-          .child(this.blameMode ? '✓ Blame' : 'Blame'))))
-      .when(Boolean(findBar), el => el.child(findBar))
-      .when(Boolean(banner), el => el.child(banner))
-      .when(this.findOpen, el => el.child(this.findView(t, p, font, fontSize, bodyH)))
-      .when(!this.findOpen && !this.blameMode, el => el.child(this.code
-        ? Editor.new(this.code).font_family(font).text_size(fontSize).flex_1().min_h(0)
-        : div().flex_1().p(12).text_color(t.muted).child(this.fileError || 'Loading file…')))
-      .when(!this.findOpen && this.blameMode, el => el.child(div().id('files-blame-view').relative().w_full().h(bodyH).flex_none()
-        .overflow_hidden().font_family(font).text_size(fontSize).track_focus(this.blameHandle)
-        .on_key_down((event, cx) => {
-          const chord = event.keystroke ?? event.key;
-          if (chord === 'down') { this.stepBlameLine(1, cx); cx.stop_propagation(); }
-          else if (chord === 'up') { this.stepBlameLine(-1, cx); cx.stop_propagation(); }
-        })
-        .when(this.blameLoading && !this.blameRows.rows.length, e => e.child(v_flex().size_full().items_center().justify_center()
-          .child(div().text_size(13).text_color(t.muted).child('正在加载逐行 Git Blame…'))))
-        .when(!this.blameLoading && !this.blameRows.rows.length, e => e.child(v_flex().size_full().items_center().justify_center().px(20).gap(6)
-          .child(div().text_size(13).text_color(t.muted).child(this.blameError || '暂无逐行 Blame 数据'))))
-        .when(this.blameRows.rows.length > 0, e => e
-          .child(div().id('files-blame-x').w_full().h(bodyH).overflow_x_scrollbar()
-            .child(div().w_full().min_w(blameContentW).h(bodyH)
-              .child(v_virtual_list('files-blame-rows', this.blameRows.rows.length, rowH,
-                i => `${this.blameRevision}:${i}`,
-                range => this.blameRows.rows.slice(range.start, range.end)
-                  .map(row => this.blameRow(row, t, p, fontSize, gutterW, blameColW, rowH)))
-                .track_scroll(this.blameScroll).w_full().h(bodyH)
-                .on_item_click((key, cx) => {
-                  const [rev, idx] = key.split(':').map(Number);
-                  if (rev !== this.blameRevision) return;
-                  const row = this.blameRows.rows[idx];
-                  if (!row) return;
-                  this.cursorLine = row.line;
-                  this.onCursorLineChanged(cx);
-                  cx.notify();
-                }))))
-          .child(Scrollbar.vertical('files-blame-rows').viewport_from_layout().absolute().inset_0()))))
-      .when(Boolean(bar), el => el.child(bar));
+        .when(Boolean(buf?.editor && !this.blameMode), el =>
+          el.child(toolBtn('editor-wrap', '换行', buf.softWrap, '切换自动换行', (_e, cx) => this.toggleSoftWrap(cx))))
+        .when(Boolean(buf?.editor), el =>
+          el.child(toolBtn('files-toggle-find', '查找', this.findOpen, '在当前文件中查找 (⌘F / Ctrl+F)',
+            (_e, cx) => this.findOpen ? this.closeFind(cx) : this.openFind(cx))))
+        .when(showBlameBtn, el =>
+          el.child(toolBtn('files-toggle-blame', this.blameMode ? '✓ Blame' : 'Blame', this.blameMode,
+            this.blameMode ? '切回代码编辑器视图' : '切换整页逐行 Git Blame 视图',
+            (_e, cx) => this.blameMode ? this.toggleBlameMode(cx) : this.requestAction({ type: 'blame', bufferId: buf.id }, cx))))
+        .when(siblingCount > 1, el => el
+          .child(toolBtn('editor-zoom', live?.zoomed ? '还原' : '⤢', Boolean(live?.zoomed),
+            live?.zoomed ? '退出全屏放大' : '放大当前编辑器窗格 (⌘⇧↩)',
+            () => this.toggleZoom()))
+          .child(toolBtn('editor-popout', '↗', false, '在独立标签页打开编辑器',
+            (_e, cx) => this.popOutToTab(cx)))))
+      // Main split body: optional Explorer sidebar + active Editor / Find / Blame view
+      .child(h_flex().flex_1().min_h(0).w_full().overflow_hidden()
+        .when(showTree, el => el.child(this.explorerSidebar(t, treeW)))
+        .when(Boolean(buf) || !showTree, el => el.child(
+          v_flex().flex_1().min_w(0).h_full().min_h(0).overflow_hidden()
+            .when(Boolean(findBar), e => e.child(findBar))
+            .when(Boolean(banner), e => e.child(banner))
+            .when(!buf, e => e.child(v_flex().flex_1().items_center().justify_center().gap(6).p(20)
+              .child(div().text_size(13).font_medium().text_color(t.muted).child('未打开文件'))
+              .child(div().text_size(11.5).text_color(t.dim).child('从左侧目录树选择文件，或使用 ⌘P / ⌘⇧F / hopen / 终端 Cmd+点击打开'))))
+            .when(Boolean(buf) && this.findOpen, e => e.child(this.findView(t, p, font, fontSize, editorW, bodyH)))
+            .when(Boolean(buf) && !this.findOpen && !this.blameMode, e => e.child(buf.editor
+              ? Editor.new(buf.editor).font_family(font).text_size(fontSize).flex_1().min_h(0)
+              : div().flex_1().p(12).text_color(t.muted).child(buf.error || '正在加载文件…')))
+            .when(Boolean(buf) && !this.findOpen && this.blameMode, e => e.child(
+              div().id('files-blame-view').relative().w_full().h(bodyH).flex_none()
+                .overflow_hidden().font_family(font).text_size(fontSize).track_focus(this.blameHandle)
+                .on_key_down((event, cx) => {
+                  const chord = event.keystroke ?? event.key;
+                  if (chord === 'down') { this.stepBlameLine(1, cx); cx.stop_propagation(); }
+                  else if (chord === 'up') { this.stepBlameLine(-1, cx); cx.stop_propagation(); }
+                })
+                .when(buf.blameLoading && !buf.blameRows.rows.length, b => b.child(v_flex().size_full().items_center().justify_center()
+                  .child(div().text_size(13).text_color(t.muted).child('正在加载逐行 Git Blame…'))))
+                .when(!buf.blameLoading && !buf.blameRows.rows.length, b => b.child(v_flex().size_full().items_center().justify_center().px(20).gap(6)
+                  .child(div().text_size(13).text_color(t.muted).child(buf.blameError || '暂无逐行 Blame 数据'))))
+                .when(buf.blameRows.rows.length > 0, b => b
+                  .child(div().id('files-blame-x').w_full().h(bodyH).overflow_x_scrollbar()
+                    .child(div().w_full().min_w(blameContentW).h(bodyH)
+                      .child(v_virtual_list('files-blame-rows', buf.blameRows.rows.length, rowH,
+                        i => `${buf.id}:${buf.blameRevision}:${i}`,
+                        range => buf.blameRows.rows.slice(range.start, range.end)
+                          .map(row => this.blameRow(row, buf, t, p, fontSize, gutterW, blameColW, rowH)))
+                        .track_scroll(this.blameScroll).w_full().h(bodyH)
+                        .on_item_click((key, cx) => {
+                          const parts = key.split(':');
+                          const idx = Number(parts[parts.length - 1]);
+                          const rev = Number(parts[parts.length - 2]);
+                          if (rev !== buf.blameRevision) return;
+                          const row = buf.blameRows.rows[idx];
+                          if (!row) return;
+                          buf.cursorLine = row.line;
+                          this.onCursorLineChanged(buf, cx);
+                          cx.notify();
+                        }))))
+                  .child(Scrollbar.vertical('files-blame-rows').viewport_from_layout().absolute().inset_0()))))
+            .when(Boolean(bar), e => e.child(bar)))));
   }
 }

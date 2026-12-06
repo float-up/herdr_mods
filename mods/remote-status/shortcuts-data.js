@@ -28,8 +28,8 @@ export function buildShortcutGroups(isMac = true) {
         },
         {
           keys: key(mod, shift, 'E'),
-          label: '切换 Files 面板',
-          desc: '打开或收起右侧文件树与代码预览面板',
+          label: '打开/切换文件浏览器',
+          desc: '在当前标签右侧分屏打开文件树与编辑器，或切换目录树',
           action: { name: 'mod.open', args: { name: 'files-panel' } },
         },
       ],
@@ -63,7 +63,7 @@ export function buildShortcutGroups(isMac = true) {
       ],
     },
     {
-      title: 'Files 面板内操作',
+      title: '编辑器窗格内操作',
       items: [
         {
           keys: key(mod, 'F'),
@@ -73,17 +73,27 @@ export function buildShortcutGroups(isMac = true) {
         {
           keys: key(mod, 'S'),
           label: '保存文件修改',
-          desc: '支持本机与 SSH 远端原子保存及冲突检测',
+          desc: '支持本机与 SSH 远端原子保存、冲突检测与草稿恢复',
+        },
+        {
+          keys: key(mod, 'W'),
+          label: '关闭文件标签 / 窗格',
+          desc: '多文件时关闭当前标签，最后一个时关闭编辑器并回终端',
         },
       ],
     },
     {
-      title: '终端命令（本机 & SSH 远端）',
+      title: '终端直开与命令（本机 & SSH 远端）',
       items: [
         {
+          keys: [isMac ? '⌘ + Click' : 'Ctrl + Click'],
+          label: '点击终端文件路径直开',
+          desc: '点击报错栈或文件路径（支持 :行:列 与 SSH 远端）在分屏打开',
+        },
+        {
           keys: ['hopen'],
-          label: '在 Files 面板打开文件',
-          desc: 'hopen <文件[:行]>，加 -b 开启逐行 Git Blame',
+          label: '命令行在编辑器打开文件',
+          desc: 'hopen <文件[:行]>，-b 开逐行 Blame，-k 保持终端焦点，-c 关闭',
           mono: true,
         },
         {
