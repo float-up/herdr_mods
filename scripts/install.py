@@ -66,6 +66,8 @@ if cli_args.sync_cli is not None:
     raise SystemExit(0)
 
 source = repo_root / "mods" / "code-search"
+editor_source = repo_root / "mods" / "code-search-files"
+router_source = editor_source / "editor-router.js"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
 if cli_args.only == 'theme':
     backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
@@ -97,11 +99,14 @@ if cli_args.only in ('file-search', 'code-search'):
         for name, destination in destinations.items():
             bundle = Path(tmp) / name
             shutil.copytree(destination, bundle)
+            if name == 'code-search-files' and (bundle / 'upstream.js').exists():
+                (bundle / 'upstream.js').unlink()
             for file in (repo_root / 'mods' / name).iterdir():
-                if file.is_file() and file.suffix in ('.js', '.json', '.txt', '.py'):
+                if file.is_file() and file.suffix in ('.js', '.json', '.txt', '.py', '.svg'):
                     shutil.copy2(file, bundle / file.name)
             for file in ('history.js', 'recent-files.js'):
                 shutil.copy2(source / file, bundle / file)
+            shutil.copy2(router_source, bundle / 'editor-router.js')
             if name == 'file-search':
                 for file in ('model.js', 'task.js', 'worker.py', 'rpc.py'):
                     shutil.copy2(source / file, bundle / file)
@@ -109,7 +114,9 @@ if cli_args.only in ('file-search', 'code-search'):
             subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
         for name, destination in destinations.items():
             shutil.copytree(destination, backup / name)
-            for file in sorted((Path(tmp) / name).iterdir(), key=lambda file: file.name in ('main.js', 'search-base.js')):
+            if name == 'code-search-files' and (destination / 'upstream.js').exists():
+                (destination / 'upstream.js').unlink()
+            for file in sorted((Path(tmp) / name).iterdir(), key=lambda file: file.name in ('main.js', 'search-base.js', 'link.js')):
                 if file.is_file():
                     shutil.copy2(file, destination / file.name)
     print('Installed ' + ', '.join(names) + '; keys and layouts unchanged. Backup: ' + str(backup))
@@ -133,21 +140,27 @@ if cli_args.only:
     raise SystemExit(0)
 
 destination = home / "mods/code-search"
-subprocess.run(["herdr-app", "check", str(source)], check=True)
 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 backup = home / "code-search-backups" / stamp
 backup.mkdir(parents=True)
 # Herdr rebuilds its keymap when keys.json changes, dropping cx.bind_keys.
-# Apply keys before the checked module copies; Files must initialize after it.
+# Apply keys before the checked module copies; code-search-files initializes after it.
 install_keys(home, backup)
 if destination.exists():
     if not (destination / ".herdr-code-search-owned").exists():
         raise SystemExit("Mod name is already taken; refusing to overwrite")
     shutil.copytree(destination, backup / "code-search")
-destination.mkdir(parents=True, exist_ok=True)
-for file in sorted(source.iterdir(), key=lambda file: file.name == 'main.js'):
-    if file.is_file():
-        shutil.copy2(file, destination / file.name)
+with tempfile.TemporaryDirectory(prefix="herdr-code-search-") as temporary_bundle:
+    bundle = Path(temporary_bundle)
+    for file in source.iterdir():
+        if file.is_file():
+            shutil.copy2(file, bundle / file.name)
+    shutil.copy2(router_source, bundle / "editor-router.js")
+    subprocess.run(["herdr-app", "check", str(bundle)], check=True)
+    destination.mkdir(parents=True, exist_ok=True)
+    for file in sorted(bundle.iterdir(), key=lambda file: file.name == "main.js"):
+        if file.is_file():
+            shutil.copy2(file, destination / file.name)
 (destination / ".herdr-code-search-owned").write_text("herdr-code-search\n")
 
 # Bundle shared code at install time: mods never read another mod's JS at runtime.
@@ -162,10 +175,11 @@ with tempfile.TemporaryDirectory(prefix='herdr-file-search-') as temporary_bundl
         shutil.copy2(source.parent / 'file-search' / name, bundle / name)
     for name in ('model.js', 'task.js', 'history.js', 'recent-files.js', 'worker.py', 'rpc.py'):
         shutil.copy2(source / name, bundle / name)
+    shutil.copy2(router_source, bundle / 'editor-router.js')
     shutil.copy2(source / 'main.js', bundle / 'search-base.js')
     subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
     file_destination.mkdir(parents=True, exist_ok=True)
-    for file in bundle.iterdir():
+    for file in sorted(bundle.iterdir(), key=lambda file: file.name in ('main.js', 'search-base.js')):
         if file.is_file():
             shutil.copy2(file, file_destination / file.name)
 (file_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
@@ -173,27 +187,39 @@ subprocess.run(['herdr-app', 'check', str(file_destination)], check=True)
 
 panel_source = source.parent / 'files-panel'
 panel_destination = home / 'mods/files-panel'
-subprocess.run(['herdr-app', 'check', str(panel_source)], check=True)
 if panel_destination.exists():
     if not (panel_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('files-panel name already taken; refusing to overwrite')
     shutil.copytree(panel_destination, backup / 'files-panel')
-panel_destination.mkdir(parents=True, exist_ok=True)
-for name in ('main.js', 'mod.json'):
-    shutil.copy2(panel_source / name, panel_destination / name)
+with tempfile.TemporaryDirectory(prefix='herdr-files-panel-') as temporary_bundle:
+    bundle = Path(temporary_bundle)
+    for name in ('main.js', 'mod.json'):
+        shutil.copy2(panel_source / name, bundle / name)
+    shutil.copy2(router_source, bundle / 'editor-router.js')
+    subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
+    panel_destination.mkdir(parents=True, exist_ok=True)
+    for file in sorted(bundle.iterdir(), key=lambda file: file.name == 'main.js'):
+        if file.is_file():
+            shutil.copy2(file, panel_destination / file.name)
 (panel_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(panel_destination)], check=True)
 
 git_source = source.parent / 'git-changes'
 git_destination = home / 'mods/git-changes'
-subprocess.run(['herdr-app', 'check', str(git_source)], check=True)
 if git_destination.exists():
     if not (git_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('git-changes name already taken; refusing to overwrite')
     shutil.copytree(git_destination, backup / 'git-changes')
-git_destination.mkdir(parents=True, exist_ok=True)
-for name in ('main.js', 'model.js', 'mod.json'):
-    shutil.copy2(git_source / name, git_destination / name)
+with tempfile.TemporaryDirectory(prefix='herdr-git-changes-') as temporary_bundle:
+    bundle = Path(temporary_bundle)
+    for name in ('main.js', 'model.js', 'mod.json'):
+        shutil.copy2(git_source / name, bundle / name)
+    shutil.copy2(router_source, bundle / 'editor-router.js')
+    subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
+    git_destination.mkdir(parents=True, exist_ok=True)
+    for file in sorted(bundle.iterdir(), key=lambda file: file.name == 'main.js'):
+        if file.is_file():
+            shutil.copy2(file, git_destination / file.name)
 (git_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(git_destination)], check=True)
 
@@ -366,6 +392,7 @@ else:
 patched_tabs = patch_tabs((tabs_mod / 'upstream.js').read_text())
 for name in ('changes-tab.js', 'open-file-model.js', 'open-file-listener.js', 'copy-toast-model.js', 'copy-toast-watcher.js'):
     shutil.copy2(source.parent / 'git-tabs' / name, tabs_mod / name)
+shutil.copy2(router_source, tabs_mod / 'editor-router.js')
 (tabs_mod / 'main.js').write_text(patched_tabs)
 subprocess.run(['herdr-app', 'check', str(tabs_mod)], check=True)
 
@@ -385,49 +412,31 @@ for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'k
 subprocess.run(['herdr-app', 'check', str(status_mod)], check=True)
 
 files_mod = home / 'mods/code-search-files'
-files_source = source.parent / 'code-search-files'
-if not files_mod.exists():
-    subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'files', 'as': 'code-search-files'})], check=True)
-    shutil.copy2(files_mod / 'main.js', files_mod / 'upstream.js')
-    (files_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
-elif not (files_mod / '.herdr-code-search-owned').exists():
-    raise SystemExit('code-search-files name already taken; refusing to overwrite')
-else:
+files_source = editor_source
+if files_mod.exists():
+    if not (files_mod / '.herdr-code-search-owned').exists():
+        raise SystemExit('code-search-files name already taken; refusing to overwrite')
     shutil.copytree(files_mod, backup / 'code-search-files')
-for file in files_source.iterdir():
-    if file.is_file():
-        shutil.copy2(file, files_mod / file.name)
-shutil.copy2(source / 'history.js', files_mod / 'history.js')
-shutil.copy2(source / 'recent-files.js', files_mod / 'recent-files.js')
-files_manifest_path = files_mod / 'mod.json'
-if files_manifest_path.exists():
-    files_manifest = json.loads(files_manifest_path.read_text())
-    if not files_manifest.get('focusable'):
-        files_manifest['focusable'] = True
-        files_manifest_path.write_text(json.dumps(files_manifest, indent=2) + '\n')
+with tempfile.TemporaryDirectory(prefix='herdr-code-editor-') as temporary_bundle:
+    bundle = Path(temporary_bundle)
+    for file in files_source.iterdir():
+        if file.is_file():
+            shutil.copy2(file, bundle / file.name)
+    shutil.copy2(source / 'history.js', bundle / 'history.js')
+    shutil.copy2(source / 'recent-files.js', bundle / 'recent-files.js')
+    subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
+    files_mod.mkdir(parents=True, exist_ok=True)
+    if (files_mod / 'upstream.js').exists():
+        (files_mod / 'upstream.js').unlink()
+    for file in sorted(bundle.iterdir(), key=lambda file: file.name in ('main.js', 'link.js')):
+        if file.is_file():
+            shutil.copy2(file, files_mod / file.name)
+(files_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 repo_env = source.parent.parent / '.env'
 if repo_env.is_file():
     target_env = files_mod / '.env'
     shutil.copy2(repo_env, target_env)
     os.chmod(target_env, 0o600)
-# Pin an opened search file to its origin while this tab is shown. Native
-# editor focus otherwise makes upstream location() briefly lose the terminal.
-upstream = files_mod / 'upstream.js'
-upstream_text = upstream.read_text()
-anchor = 'function location() {\n'
-addition = '''function location() {
-  const search = shared("code-search.files-context"), active = focused();
-  if (search && active?.space === search.space && active?.tab === search.tab) return search;
-'''
-if 'code-search.files-context' not in upstream_text:
-    if anchor not in upstream_text:
-        raise SystemExit('Installed Files version has an incompatible location helper')
-    upstream_text = upstream_text.replace('import { spaces,', 'import { shared, spaces,', 1)
-    upstream_text = upstream_text.replace(anchor, addition, 1)
-if 'code-search.files-context", null' not in upstream_text:
-    upstream_text = upstream_text.replace('import { shared, spaces,', 'import { shared, setShared, spaces,', 1)
-    upstream_text = upstream_text.replace('this.show(null); cx.notify();', 'setShared("code-search.files-context", null); this.show(null); cx.notify();')
-upstream.write_text(upstream_text)
 subprocess.run(['herdr-app', 'check', str(files_mod)], check=True)
 
 status = json.loads(subprocess.check_output(['herdr-app', 'status'], text=True))
@@ -443,12 +452,8 @@ def find(node, name):
         if result is not None:
             return result
 
-files_node = find(tree, 'files')
-if not files_node or not find(tree, 'panel-body') or not find(tree, 'panel'):
-    raise SystemExit('Current layout has no standard Files panel; cannot integrate automatically')
-if files_node.get('content', {}).get('mod') != 'code-search-files':
-    if files_node.get('content', {}).get('mod') != 'files':
-        raise SystemExit('Current Files panel is customized; refusing to replace it')
+# Clone shipped layouts before applying our sidebar/chrome/link_handlers enhancements.
+if layout_name in ('main', 'terminals', 'win98'):
     candidate = layout_name + '-code-search'
     number = 2
     while (home / 'layouts' / (candidate + '.json')).exists():
@@ -457,10 +462,25 @@ if files_node.get('content', {}).get('mod') != 'code-search-files':
     subprocess.run(['herdr-app', 'do', 'layout.clone', json.dumps({'name': layout_name, 'as': candidate})], check=True)
     layout_path = home / 'layouts' / (candidate + '.json')
     tree = json.loads(layout_path.read_text())
-    find(tree, 'files')['content']['mod'] = 'code-search-files'
     preview = home / 'layouts' / (candidate + '.svg')
     preview.write_text(PREVIEW_SVG)
     tree['preview'] = 'layouts/' + candidate + '.svg'
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+# Restore the right-hand Files drawer to the clean shipped `files` mod: our
+# standalone `code-search-files` now opens as native Mod Panes / Mod Tabs.
+files_node = find(tree, 'files')
+if files_node and files_node.get('content', {}).get('mod') == 'code-search-files':
+    files_node['content'] = {'mod': 'files', 'props': {'bare': True}}
+    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+# Enable terminal Cmd/Ctrl-click file link handling for local & SSH terminals.
+link_handlers = tree.get('link_handlers')
+if not isinstance(link_handlers, list):
+    link_handlers = []
+if 'code-search-files' not in link_handlers:
+    link_handlers.append('code-search-files')
+    tree['link_handlers'] = link_handlers
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 agents_node = find(tree, 'agents')

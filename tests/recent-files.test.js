@@ -1,4 +1,5 @@
 import * as searchTask from '../mods/code-search/task.js';
+import * as editorRouter from '../mods/code-search-files/editor-router.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -49,10 +50,12 @@ function controller() {
   let history = [entry('recent.js')];
   const events = [], timers = [];
   const FileSearch = vm.runInNewContext(strip('../mods/code-search/main.js') + '\n' + strip('../mods/file-search/main.js') + '\nFileSearch;', {
-    View: class {}, ...searchTask, RECENT_FILES_KEY, recentFileRows,
+    View: class {}, ...searchTask, ...editorRouter, RECENT_FILES_KEY, recentFileRows,
     shared: key => { assert.equal(key, RECENT_FILES_KEY); return history; },
     groupResults: () => ({ items: [] }),
-    layout: () => ({ id: 'files', content: { mod: 'code-search-files' } }),
+    spaces: () => [{ id: 'project', machine: 'ssh', folder: '/repo', active: true, tabs: [{ id: 'tab1', active: true }] }],
+    panes: () => [{ pane: 'p1', tab: 'tab1', cwd: '/repo', terminal: 'ssh/t1', focused: true }],
+    focused: () => ({ space: 'project', tab: 'tab1', pane: 'p1', cwd: '/repo' }),
     run: (name, args) => events.push({ name, args }),
     setShared: (key, value) => events.push({ key, value }),
     token: () => 'request', closeOverlay: () => {},
@@ -82,9 +85,21 @@ test('empty or whitespace query shows recent rows without timers; typing clears 
 
 test('recent selection opens the original remote path with line 1; dispatch alone does not write history', () => {
   const f = controller(); f.view.schedule(f.cx); f.view.openFile(0, f.cx);
-  const request = f.events.find(e => e.key === 'code-search.open-file').value;
+  const split = f.events.find(e => e.name === 'pane.split');
+  assert.ok(split);
+  assert.equal(split.args.mod, 'code-search-files');
+  const request = split.args.props.initialRequest;
   assert.equal(request.path, '/repo/recent.js');
   assert.equal(request.on, 'ssh'); assert.equal(request.line, 1);
   assert.equal(request.recentFile.space, 'project');
   assert.ok(!f.events.some(e => e.key === RECENT_FILES_KEY));
+});
+
+test('Enter submit + keydown bubbling opens only one editor pane', () => {
+  const f = controller();
+  f.view.schedule(f.cx);
+  f.view.openFile(0, f.cx);
+  f.view.openFile(0, f.cx);
+  const splits = f.events.filter(e => e.name === 'pane.split');
+  assert.equal(splits.length, 1);
 });

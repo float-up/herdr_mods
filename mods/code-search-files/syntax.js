@@ -83,8 +83,22 @@ export function syntaxSpans(text, path) {
   }
 }
 
-// One palette for both EditorState and the find view.
+// One palette for both EditorState (including native Markdown highlighting) and the find view.
 export function editorSyntax(theme) {
-  return { keyword: theme.ansi5, string: theme.ansi2, comment: theme.dim,
-    function: theme.ansi4, type: theme.ansi3, number: theme.ansi1, constant: theme.ansi6 };
+  return {
+    keyword: theme.ansi5,
+    string: theme.ansi2,
+    comment: theme.dim,
+    function: theme.ansi4,
+    type: theme.ansi3,
+    number: theme.ansi1,
+    constant: theme.ansi6,
+    heading: theme.ansi4,
+    strong: theme.ansi3,
+    emphasis: theme.ansi5,
+    code: theme.ansi2,
+    quote: theme.dim,
+    list: theme.ansi6,
+    link: theme.ansi4,
+  };
 }

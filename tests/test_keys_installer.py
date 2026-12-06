@@ -27,6 +27,7 @@ class KeysInstallerTests(unittest.TestCase):
         self.assertEqual(keys['mod:code-search-files']['cmd-f'], 'code-search-files.find')
         self.assertEqual(keys['mod:code-search-files']['ctrl-f'], 'code-search-files.find')
         self.assertEqual(keys['mod:code-search-files']['escape'], 'code-search-files.escape')
+        self.assertEqual(keys['mod:code-search-files']['cmd-w'], 'code-search-files.close-panel')
         self.assertEqual((self.backup / 'keys.json').read_text(), original)
 
     def test_migrates_old_router_to_focus_scoped_search(self):

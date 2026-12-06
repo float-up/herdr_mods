@@ -5,7 +5,9 @@ import {
   GIT_READ_FLAGS, location, decideChangesTabAction, token, parseForEachRef, pickBaseCandidates,
   parseStatusZ, parseNameStatusZ, parseNumstatZ, buildChangeEntries, buildBranchEntries,
   filterAndGroup, filterAndGroupBranch, parseDiffRows, buildUntrackedDiffRows, parseCommitInfo,
+  resolveDiffRowLine, firstChangedLine,
 } from './model.js';
+import { openInEditor } from './editor-router.js';
 
 const RETURN_TABS = globalThis[Symbol.for('herdr.gitChanges.returnTab.v1')] ??= new Map();
 const PREFS = globalThis[Symbol.for('herdr.gitChanges.prefs.v1')] ??= { hideUntracked: false };
@@ -117,6 +119,7 @@ export default class GitChanges extends View {
     this.lastParsedStatus = { entries: [], limited: false };
     this.grouped = filterAndGroup(EMPTY_ENTRIES, 'all');
     this.selectedId = null;
+    this.selectedDiffIdx = -1;
     this.diff = EMPTY_DIFF;
     this.fileCommit = null;
     this.loading = false;
@@ -190,6 +193,7 @@ export default class GitChanges extends View {
 
   clearDiff() {
     this.selectedId = null;
+    this.selectedDiffIdx = -1;
     this.diff = EMPTY_DIFF;
     this.fileCommit = null;
     this.diffError = null;
@@ -439,6 +443,7 @@ export default class GitChanges extends View {
     this.fileCommit = null;
     this.diffError = null;
     this.notice = '';
+    this.selectedDiffIdx = -1;
     this.diffLoading = true;
     const serial = ++this.diffSerial;
     this.diffRevision++;
@@ -498,6 +503,22 @@ export default class GitChanges extends View {
     cx.notify();
   }
 
+  myPaneInfo() {
+    const allPanes = panes();
+    const active = focused();
+    const activeSpace = spaces().find(s => s.active);
+    const activeTabId = active?.tab ?? activeSpace?.tabs?.find(t => t.active)?.id ?? null;
+    return (activeTabId ? allPanes.find(p => p.tab === activeTabId && p.mod === 'git-changes') : null)
+      ?? allPanes.find(p => p.mod === 'git-changes')
+      ?? null;
+  }
+
+  hasEditorSibling() {
+    const mine = this.myPaneInfo();
+    if (!mine) return false;
+    return panes().some(p => p.tab === mine.tab && p.mod === 'code-search-files');
+  }
+
   stepSelection(delta, cx) {
     const files = this.grouped.files;
     if (!files.length) return;
@@ -505,36 +526,48 @@ export default class GitChanges extends View {
     const nextIdx = currentIdx < 0
       ? 0
       : Math.max(0, Math.min(files.length - 1, currentIdx + delta));
-    if (files[nextIdx] && files[nextIdx].id !== this.selectedId) this.selectFile(files[nextIdx], cx);
+    const next = files[nextIdx];
+    if (next && next.id !== this.selectedId) this.selectFile(next, cx);
   }
 
-  openInFiles(file, cx) {
+  openInFiles(file, cx, { line = null, focus = true } = {}) {
     if (!file || !this.root || !this.target.space || file.status === 'D') return;
-    if (findLayoutNode(layout(), 'files')?.content?.mod !== 'code-search-files') {
-      this.notice = '请切换到搜索增强布局以使用 Files 联动';
+    const active = focused();
+    const mine = this.myPaneInfo();
+    const space = active?.space ?? this.target.space;
+    const tab = mine?.tab ?? active?.tab ?? this.target.tab;
+    const gitPaneId = mine?.pane ?? active?.pane ?? null;
+    const preSplitWidth = this.width ?? 1120;
+    const targetLine = Number.isInteger(line) && line >= 1 ? line : firstChangedLine(this.diff.rows);
+    const opened = openInEditor({
+      id: token(),
+      action: 'open',
+      kind: 'file',
+      space,
+      tab,
+      pane: gitPaneId,
+      on: this.target.on,
+      cwd: this.root,
+      path: `${this.root}/${file.path}`,
+      line: targetLine,
+      column: 1,
+      focus,
+    }, { spaces, panes, focused, run, setShared });
+    if (!opened.ok) {
+      this.notice = '无法在当前工作区打开文件';
       cx.notify();
       return;
     }
-    const active = focused();
-    const space = active?.space ?? this.target.space;
-    const tab = active?.tab ?? this.target.tab;
-    setShared('code-search.files-context', {
-      cwd: this.root,
-      on: this.target.on,
-      space,
-      tab,
-    });
-    setShared('code-search.open-file', {
-      id: token(),
-      space,
-      on: this.target.on,
-      path: `${this.root}/${file.path}`,
-      line: 1,
-      column: 1,
-    });
-    run('layout.select', { stack: 'panel-body', child: 'files' });
-    run('layout.show', { id: 'panel' });
-    run('layout.resize', { id: 'panel', px: 780 });
+    // Synchronously nudge the split divider in the same layout pass (no delayed jump)
+    // so the full-file editor gets ~58% width while git-changes keeps an unsqueezed
+    // left file list (~304px) plus a compact, clickable Diff column (~280px).
+    if (opened.mode === 'split-pane' && gitPaneId && preSplitWidth >= 1000) {
+      const targetChangesW = Math.min(620, Math.max(540, Math.round(preSplitWidth * 0.42)));
+      const deltaPx = Math.round(preSplitWidth / 2 - targetChangesW);
+      if (deltaPx > 12) {
+        run('pane.resize', { direction: 'left', pane: gitPaneId, px: deltaPx });
+      }
+    }
   }
 
   filterButton(id, text, active, accentColor, fn) {
@@ -605,11 +638,13 @@ export default class GitChanges extends View {
       .when(file.del > 0, el => el.child(div().flex_none().text_size(11).font_semibold().text_color(p.red).child(`−${file.del}`)));
   }
 
-  diffRow(row, t, p, fontSize, gutterW, rowH) {
+  diffRow(row, index, t, p, fontSize, gutterW, rowH) {
+    const synced = index === this.selectedDiffIdx;
     if (row.kind === '@') {
       const m = /^(@@ [^@]+ @@)(.*)$/.exec(row.text);
-      return h_flex().w_full().h(rowH).flex_none().items_center().gap(10).pr(12)
-        .bg(p.hunkBg).border_t(1).border_b(1).border_color(p.hunkBorder)
+      return h_flex().w_full().h(rowH).flex_none().items_center().gap(10).pr(12).cursor_pointer()
+        .bg(synced ? p.selectedBg : p.hunkBg).border_t(1).border_b(1).border_color(p.hunkBorder)
+        .hover(s => s.bg(p.selectedBg))
         .child(div().w(3).h_full().flex_none().bg(p.blue))
         .child(div().flex_none().font_semibold().text_color(p.blue).text_size(Math.max(10, fontSize - 1)).child(m ? m[1] : row.text))
         .when(Boolean(m?.[2]?.trim()), el => el.child(div().flex_1().min_w(0).truncate()
@@ -621,15 +656,16 @@ export default class GitChanges extends View {
     }
     const added = row.kind === '+';
     const removed = row.kind === '-';
-    const barColor = added ? p.green : removed ? p.red : null;
-    const gutterBg = added ? p.addGutterBg : removed ? p.delGutterBg : t.chrome;
-    const gutterDivider = added ? p.addBorder : removed ? p.delBorder : t.border;
-    const numColor = added ? p.green : removed ? p.red : t.muted;
-    const rowBg = added ? p.addBg : removed ? p.delBg : t.background;
+    const barColor = synced ? p.blue : (added ? p.green : removed ? p.red : null);
+    const gutterBg = synced ? alpha(p.blueFill, p.dark ? '34' : '22') : (added ? p.addGutterBg : removed ? p.delGutterBg : t.chrome);
+    const gutterDivider = synced ? alpha(p.blueFill, '77') : (added ? p.addBorder : removed ? p.delBorder : t.border);
+    const numColor = synced ? p.blue : (added ? p.green : removed ? p.red : t.muted);
+    const rowBg = synced ? p.selectedBg : (added ? p.addBg : removed ? p.delBg : t.background);
     const inlineBg = added ? p.addInlineBg : removed ? p.delInlineBg : null;
-    const codeColor = added || removed ? t.foreground : t.muted;
+    const codeColor = added || removed || synced ? t.foreground : t.muted;
 
-    return h_flex().w_full().h(rowH).flex_none().items_center().bg(rowBg)
+    return h_flex().w_full().h(rowH).flex_none().items_center().bg(rowBg).cursor_pointer()
+      .hover(s => s.when(!synced, h => h.bg(t.hover)))
       .child(h_flex().h_full().flex_none().items_center().gap(6).pr(6).bg(gutterBg)
         .border_r(1).border_color(gutterDivider)
         .child(div().w(3).h_full().flex_none().when(Boolean(barColor), el => el.bg(barColor)))
@@ -686,8 +722,17 @@ export default class GitChanges extends View {
     const charW = fontSize * 0.64;
     const gutterW = Math.ceil(this.diff.gutterChars * charW) + 6;
     const bodyH = Math.max(160, (this.height ?? 760) - 48 - 30);
-    const leftW = Math.min(390, Math.max(304, Math.round((this.width ?? 1120) * 0.31)));
-    const rightW = Math.max(360, (this.width ?? 1120) - leftW - 2);
+    const totalW = this.width ?? 1120;
+    const compactTop = totalW < 820;
+    // Keep the left Changed Files list unsqueezed (~304px+); only compress the middle Diff column.
+    const leftW = Math.min(390, Math.max(304, Math.min(Math.round(totalW * 0.31), Math.max(304, totalW - 200))));
+    const rightW = Math.max(180, totalW - leftW - 2);
+    const showDiffSectionBadge = rightW >= 540;
+    const showDiffLocalTag = rightW >= 450;
+    const showDiffStats = rightW >= 340;
+    const showTopBranchTag = totalW >= 780;
+    const showTopPath = totalW >= 900;
+    const compactFilter = leftW < 300;
     const isBranch = this.scope === 'branch';
     const showBranchMeta = isBranch && Boolean(this.baseRef);
     const untrackedCount = isBranch ? this.branchEntries.untrackedCount : this.entries.untracked.length;
@@ -735,46 +780,46 @@ export default class GitChanges extends View {
         else if (chord === '4' || chord === 'b') { this.setScope('branch', cx); cx.stop_propagation(); }
         else if (chord === 'u') { this.toggleHideUntracked(cx); cx.stop_propagation(); }
       })
-      .child(h_flex().h(48).flex_none().px(14).gap(10).items_center().bg(t.surface).border_b(1).border_color(t.border)
+      .child(h_flex().h(48).flex_none().px(14).gap(8).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
         .child(svg('mods/changes/changes.svg').size(16).flex_none().text_color(p.blue))
         .child(div().font_semibold().text_size(14).flex_none().text_color(t.foreground).child('Git 改动'))
         .child(h_flex().flex_none().p(3).gap(3).rounded(8).bg(t.background).border_1().border_color(t.border)
-          .child(div().id('scope-working').px(10).h(24).flex().items_center().rounded(6).cursor_pointer()
+          .child(div().id('scope-working').px(compactTop ? 7 : 10).h(24).flex().items_center().rounded(6).cursor_pointer()
             .bg(!isBranch ? t.solid : t.background)
             .text_color(!isBranch ? t.solid_foreground : t.foreground)
             .font_semibold().text_size(11)
             .hover(s => s.when(isBranch, h => h.bg(t.hover)))
             .on_click((_e, cx) => this.setScope('working', cx))
             .child(`工作区 · ${workingCount}`))
-          .child(div().id('scope-branch').px(10).h(24).flex().items_center().rounded(6).cursor_pointer()
+          .child(div().id('scope-branch').px(compactTop ? 7 : 10).h(24).flex().items_center().rounded(6).cursor_pointer()
             .bg(isBranch ? p.blueFill : t.background)
             .text_color(isBranch ? '#ffffff' : t.foreground)
             .font_semibold().text_size(11)
             .hover(s => s.when(!isBranch, h => h.bg(t.hover)))
             .on_click((_e, cx) => this.setScope('branch', cx))
-            .child(this.baseRef ? `分支全部 vs ${this.baseRef} · ${branchCount}` : `分支全部 · ${branchCount}`)))
-        .when(Boolean(this.branch), el => el.child(div().px(8).py(2).rounded(5).flex_none()
+            .child(this.baseRef && !compactTop ? `分支全部 vs ${this.baseRef} · ${branchCount}` : `分支全部 · ${branchCount}`)))
+        .when(Boolean(this.branch && showTopBranchTag), el => el.child(div().px(8).py(2).rounded(5).flex_none()
           .border_1().border_color(alpha(p.blueFill, '55')).bg(alpha(p.blueFill, p.dark ? '22' : '14'))
           .text_color(p.blue).font_semibold().text_size(11).child(this.branch)))
-        .child(div().px(6).py(2).rounded(5).flex_none().border_1().border_color(t.border).bg(t.raised)
-          .text_color(t.foreground).font_semibold().text_size(10).child(this.target.on ? 'SSH' : 'LOCAL'))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).text_size(11).child(this.root || this.target.root))
+        .when(showTopBranchTag, el => el.child(div().px(6).py(2).rounded(5).flex_none().border_1().border_color(t.border).bg(t.raised)
+          .text_color(t.foreground).font_semibold().text_size(10).child(this.target.on ? 'SSH' : 'LOCAL')))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).text_size(11).child(showTopPath ? (this.root || this.target.root) : ''))
         .when(activeTotalAdd > 0, el => el.child(this.statPill(`+${activeTotalAdd}`, p.green, p.greenFill, p)))
         .when(activeTotalDel > 0, el => el.child(this.statPill(`−${activeTotalDel}`, p.red, p.redFill, p)))
         .child(this.actionButton('git-refresh', this.loading ? '刷新中…' : '刷新', false, cx => this.refresh(cx), p)))
       .child(h_flex().w_full().h(bodyH).flex_none().overflow_hidden()
-        .child(v_flex().w(leftW).h_full().flex_none().bg(t.chrome)
-          .child(h_flex().h(40).flex_none().px(8).gap(4).items_center().bg(t.surface).border_b(1).border_color(t.border)
+        .child(v_flex().w(leftW).h_full().flex_none().overflow_hidden().bg(t.chrome)
+          .child(h_flex().h(40).flex_none().px(8).gap(4).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
             .when(!isBranch, el => el
               .child(this.filterButton('filter-all', `全部 ${workingCount}`, this.filter === 'all', p.blue, cx => this.setFilter('all', cx)))
-              .child(this.filterButton('filter-staged', `已暂存 ${this.entries.staged.length}`, this.filter === 'staged', p.green, cx => this.setFilter('staged', cx)))
-              .child(this.filterButton('filter-unstaged', `未暂存 ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx))))
+              .child(this.filterButton('filter-staged', `${compactFilter ? '暂存' : '已暂存'} ${this.entries.staged.length}`, this.filter === 'staged', p.green, cx => this.setFilter('staged', cx)))
+              .child(this.filterButton('filter-unstaged', `${compactFilter ? '未暂' : '未暂存'} ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx))))
             .when(isBranch, el => el
               .child(this.filterButton('bfilter-all', `全部 ${branchCount}`, this.branchFilter === 'all', p.blue, cx => this.setBranchFilter('all', cx)))
-              .child(this.filterButton('bfilter-committed', `已提交 ${this.branchEntries.committedOnlyCount}`, this.branchFilter === 'committed', p.purple, cx => this.setBranchFilter('committed', cx)))
+              .child(this.filterButton('bfilter-committed', `${compactFilter ? '提交' : '已提交'} ${this.branchEntries.committedOnlyCount}`, this.branchFilter === 'committed', p.purple, cx => this.setBranchFilter('committed', cx)))
               .child(this.filterButton('bfilter-local', `本地 ${this.branchEntries.localTrackedCount}`, this.branchFilter === 'local', p.amber, cx => this.setBranchFilter('local', cx))))
-            .child(div().flex_1())
-            .child(div().id('toggle-hide-untracked').px(7).h(26).flex_none().flex().items_center().rounded(6)
+            .child(div().flex_1().min_w(0))
+            .child(div().id('toggle-hide-untracked').px(compactFilter ? 5 : 7).h(26).flex_none().flex().items_center().rounded(6)
               .border_1().border_color(this.hideUntracked ? alpha(p.cyanFill, '99') : t.border)
               .bg(this.hideUntracked ? alpha(p.cyanFill, p.dark ? '30' : '1f') : t.surface)
               .text_color(this.hideUntracked ? p.cyan : t.muted)
@@ -784,7 +829,9 @@ export default class GitChanges extends View {
                 ? `已筛掉 ${untrackedCount} 个 Untracked 未跟踪文件，点击恢复显示 (快捷键 U)`
                 : `点击筛掉 ${untrackedCount} 个 Untracked 未跟踪文件 (快捷键 U)`)
               .on_click((_e, cx) => this.toggleHideUntracked(cx))
-              .child(this.hideUntracked ? '✓ 隐藏未跟踪' : '隐藏未跟踪')))
+              .child(compactFilter
+                ? (this.hideUntracked ? '✓ 隐未' : '隐未')
+                : (this.hideUntracked ? '✓ 隐藏未跟踪' : '隐藏未跟踪'))))
           .when(showBranchMeta, el => el.child(h_flex().h(30).flex_none().px(10).gap(6).items_center()
             .bg(alpha(p.blueFill, p.dark ? '18' : '0f')).border_b(1).border_color(t.border)
             .child(div().text_size(10).text_color(t.muted).flex_none().child('基线'))
@@ -816,7 +863,10 @@ export default class GitChanges extends View {
                   const [rev, idx] = key.split(':').map(Number);
                   if (rev !== this.listRevision) return;
                   const item = items[idx];
-                  if (item?.kind === 'file') this.selectFile(item.file, cx);
+                  if (item?.kind === 'file') {
+                    this.selectedDiffIdx = -1;
+                    this.selectFile(item.file, cx);
+                  }
                 }))
               .child(Scrollbar.vertical('git-file-list').viewport_from_layout().absolute().inset_0()))
             .when(items.length === 0, el => el.child(v_flex().size_full().items_center().justify_center().px(18).gap(6)
@@ -825,14 +875,14 @@ export default class GitChanges extends View {
               .when(!listError && !listLoading, el => el.child(div().text_size(11).text_color(t.muted)
                 .child(isBranch ? '包含分支已提交、已暂存与未暂存改动' : '包含 git add 已暂存与工作区改动')))))))
         .child(div().w(1).h_full().flex_none().bg(t.border))
-        .child(v_flex().flex_1().min_w(0).h_full().bg(t.background)
-          .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().bg(t.surface).border_b(1).border_color(t.border)
+        .child(v_flex().flex_1().min_w(0).h_full().overflow_hidden().bg(t.background)
+          .child(h_flex().h(42).flex_none().px(12).gap(8).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
             .when(Boolean(activeFile), el => el
               .child(svg('mods/files/file.svg').size(14).flex_none().text_color(p.blue))
-              .child(h_flex().flex_1().min_w(0).gap(4).items_center()
-                .when(Boolean(activeFileDir), e => e.child(div().truncate().text_size(12).text_color(t.muted).child(`${activeFileDir}/`)))
-                .child(div().flex_none().font_semibold().text_size(13).text_color(t.foreground).child(activeFileName)))
-              .child(div().px(7).py(2).rounded(5).flex_none().text_size(10).font_semibold()
+              .child(h_flex().flex_1().min_w(0).gap(4).items_center().overflow_hidden().tooltip(activeFile.path)
+                .when(Boolean(activeFileDir && rightW >= 420), e => e.child(div().min_w(0).truncate().text_size(12).text_color(t.muted).child(`${activeFileDir}/`)))
+                .child(div().min_w(0).truncate().font_semibold().text_size(13).text_color(t.foreground).child(activeFileName)))
+              .when(showDiffSectionBadge, e => e.child(div().px(7).py(2).rounded(5).flex_none().text_size(10).font_semibold()
                 .border_1()
                 .border_color(activeFile.untracked ? alpha(p.cyanFill, '66')
                   : activeFile.section === 'branch' ? alpha(p.blueFill, '66')
@@ -845,15 +895,15 @@ export default class GitChanges extends View {
                   : activeFile.section === 'staged' ? p.green : p.amber)
                 .child(activeFile.untracked ? '未跟踪 · Untracked'
                   : activeFile.section === 'branch' ? `分支 diff vs ${this.baseRef}`
-                  : activeFile.section === 'staged' ? '已暂存 · git add' : '未暂存 · 已跟踪'))
-              .when(Boolean(activeFile.section === 'branch' && !activeFile.untracked && activeFile.localTag), e => {
+                  : activeFile.section === 'staged' ? '已暂存 · git add' : '未暂存 · 已跟踪')))
+              .when(Boolean(showDiffLocalTag && activeFile.section === 'branch' && !activeFile.untracked && activeFile.localTag), e => {
                 const st = localTagStyle(activeFile.localTag, p);
                 return e.child(div().px(6).py(2).rounded(5).flex_none().text_size(10).font_semibold()
                   .bg(st.bg).text_color(st.fg).child(activeFile.localTag));
               })
-              .when(activeFile.add > 0, e => e.child(this.statPill(`+${activeFile.add}`, p.green, p.greenFill, p)))
-              .when(activeFile.del > 0, e => e.child(this.statPill(`−${activeFile.del}`, p.red, p.redFill, p)))
-              .when(activeFile.status !== 'D', e => e.child(this.actionButton('git-open-file', '在 Files 打开', true, cx => this.openInFiles(activeFile, cx), p))))
+              .when(showDiffStats && activeFile.add > 0, e => e.child(this.statPill(`+${activeFile.add}`, p.green, p.greenFill, p)))
+              .when(showDiffStats && activeFile.del > 0, e => e.child(this.statPill(`−${activeFile.del}`, p.red, p.redFill, p)))
+              .when(activeFile.status !== 'D', e => e.child(this.actionButton('git-open-file', rightW < 340 ? '打开' : '打开全文', true, cx => this.openInFiles(activeFile, cx), p))))
             .when(!activeFile, el => el.child(div().text_size(12).text_color(t.muted).child('从左侧选择文件查看 Diff'))))
           .when(showCommitBar, el => el.child(h_flex().id('git-diff-commit').h(28).flex_none().px(14).gap(8).items_center()
             .bg(t.chrome).border_b(1).border_color(t.border).text_size(11)
@@ -883,14 +933,24 @@ export default class GitChanges extends View {
                 .child(div().w_full().min_w(diffContentW).h(diffH)
                   .child(v_virtual_list('git-diff-rows', this.diff.rows.length, rowH,
                     i => `${this.diffRevision}:${i}`,
-                    range => this.diff.rows.slice(range.start, range.end).map(row => this.diffRow(row, t, p, fontSize, gutterW, rowH)))
-                    .track_scroll(this.diffScroll).w_full().h(diffH))))
+                    range => this.diff.rows.slice(range.start, range.end).map((row, offset) =>
+                      this.diffRow(row, range.start + offset, t, p, fontSize, gutterW, rowH)))
+                    .track_scroll(this.diffScroll).w_full().h(diffH)
+                    .on_item_click((key, cx) => {
+                      const [rev, idx] = key.split(':').map(Number);
+                      if (rev !== this.diffRevision || !activeFile || activeFile.status === 'D') return;
+                      const line = resolveDiffRowLine(this.diff.rows, idx);
+                      if (!line) return;
+                      this.selectedDiffIdx = idx;
+                      this.openInFiles(activeFile, cx, { line, focus: true });
+                      cx.notify();
+                    }))))
               .child(Scrollbar.vertical('git-diff-rows').viewport_from_layout().absolute().inset_0()))
             .when(!this.diffLoading && !this.diffError && this.diff.rows.length === 0, el => el.child(v_flex().size_full().items_center().justify_center().gap(8)
               .child(svg('mods/changes/changes.svg').size(28).text_color(p.blue))
               .child(div().text_size(14).font_semibold().text_color(t.foreground).child(activeFile ? '没有可显示的文本改动' : '选择左侧文件查看改动 Diff')))))))
-      .child(h_flex().h(30).flex_none().px(14).gap(16).items_center().bg(t.surface).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
-        .child(div().flex_1().child('↑ ↓ 切换文件  ·  1/2/3 工作区（全部/暂存/未暂存）  ·  4 / B 分支全部改动  ·  U 隐藏未跟踪  ·  R 刷新'))
-        .child(div().child(isBranch && this.baseRef ? `PR 视图 · 相对 ${this.baseRef}（U 筛掉 Untracked）` : '工作区视图 · 支持 U 一键筛掉 Untracked')));
+      .child(h_flex().h(30).flex_none().px(14).gap(16).items_center().overflow_hidden().bg(t.surface).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
+        .child(div().flex_1().min_w(0).truncate().child('点击 Diff 改动行同步跳转右侧全文  ·  ↑ ↓ 切换文件  ·  1/2/3 工作区  ·  4 / B 分支  ·  U 隐未跟踪'))
+        .when(!compactTop, el => el.child(div().flex_none().child(isBranch && this.baseRef ? `PR 视图 · 相对 ${this.baseRef}（U 筛掉 Untracked）` : '工作区视图 · 支持 U 一键筛掉 Untracked'))));
   }
 }

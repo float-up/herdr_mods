@@ -1,0 +1,21 @@
+{
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "打开代码编辑器标签页 / Open Editor Tab",
+      "command": "tab.new",
+      "args": {
+        "name": "Editor",
+        "mod": "code-search-files",
+        "props": {
+          "showTree": true
+        }
+      },
+      "words": "editor files code explorer tab 编辑器 文件 标签页"
+    }
+  ],
+  "link_handlers": [
+    { "kind": "file", "pattern": "." }
+  ]
+}

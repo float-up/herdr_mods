@@ -13,10 +13,11 @@
 | 代码文本搜索 | `⌘⇧F` / `Ctrl⇧F` | 搜索代码 / Search in files | `code-search` |
 | 快速打开文件 | `⌘P` | 快速打开文件 / Quick Open | `file-search` |
 | 查看 Git 改动（两栏独立 Tab） | 顶栏 **Changes** 按钮 / `⌘⇧G` / `Ctrl⇧G` | 查看 Git 改动 / Git Changes | `git-changes` + `git-tabs` |
-| 切换 Files 面板 | `⌘⇧E` | 切换 Files 面板 / Toggle Files | `files-panel` |
-| 收起 Files 面板 | Files 内 `⌘W`（含目录树、编辑器和查找框） | — | `code-search-files` |
-| Files 当前文件内查找 | 正文内 `⌘F` / `Ctrl+F`；`Esc` 关闭 | 顶栏「查找」 | `code-search-files` |
-| 终端命令行直开 Files | `hopen <文件[:行[:列]]>` | — | `bin/hopen` + `git-tabs` |
+| 打开/切换文件浏览器 | `⌘⇧E` | 切换 Files 面板 / Toggle Files | `files-panel` |
+| 关闭文件标签 / 编辑器窗格 | 编辑器内 `⌘W`（多文件关当前标签，最后一个关窗格回终端） | — | `code-search-files` |
+| 编辑器当前文件内查找 | 正文内 `⌘F` / `Ctrl+F`；`Esc` 关闭 | 顶栏「查找」 | `code-search-files` |
+| 终端路径点击直开 | 终端内 `⌘ + Click` / `Ctrl + Click` 文件路径（含 `:行:列` 与 SSH 远端） | — | `code-search-files/link.js` |
+| 终端命令行直开编辑器 | `hopen <文件[:行[:列]]>` | — | `bin/hopen` + `git-tabs` |
 | 远端 SSH 下载文件到本机 | `hget <文件或目录> [...]` | — | `bin/hget` + `remote-download` |
 | 原标签页切换（迁移） | `⌘⌥P` (`cmd-alt-p`) | 切换标签页 / Go to a tab | 官方 `picker` |
 | 搜索跳转 Files 定位 & 提交信息 | 点击结果或 `Enter` | — | `code-search-files` |
@@ -45,23 +46,22 @@
   - **分支全部改动模式**（快捷键 `4` 或 `B`）：自动检测基线分支（优先 `origin/HEAD`、`origin/main` / `origin/master`、`main` / `master`，存在多个候选时可点击基线标签切换），基于 `git merge-base <base> HEAD` 与工作区对比（`git diff <mergeBase>` 并独立分组展示未跟踪新文件），一次查看 **已提交 + 已暂存 + 未暂存 + Untracked** 的完整 PR/MR 改动，同时屏蔽基线分支后续的无关提交；支持按 `全部` / `已提交` / `本地` 筛选，同样支持 **隐藏未跟踪** 开关（快捷键 `U`）随时筛掉未跟踪文件。
 - **高对比 Diff 视图**：左侧文件栏采用彩色状态徽标、分组色条与高亮选中态；右侧 Diff 采用独立着色行号栏、左侧红绿指示条、鲜明 hunk 蓝条以及行内字符级差异高亮，顶部附带该文件最近一条 Git 提交信息，并可一键在右侧 **Files** 面板打开查看全文。
 
-### 4. Files 联动、在线编辑保存、逐行 Git Blame / MR 链接与快捷键切换（`code-search-files` / `files-panel`）
-- **`code-search-files`**：克隆官方 `files` 模块并保留原目录树、Git 装饰（沿用 Herdr 1 MiB 读取上限），扩展按请求打开指定文件并完成 UTF-8 字节列号到编辑器 UTF-16 偏移的定位；打开期间固定原机器/目录上下文，返回目录树时清除。
-  - **当前文件内查找**：点击代码正文后按 `⌘F` / `Ctrl+F`，或点击顶栏「查找」，打开并聚焦搜索框，正文切换为保留文件语法配色的只读全文高亮视图（普通命中黄色背景/底线、当前命中橙色背景/底线）；`Esc` 回到原编辑器，保留未保存修改。焦点在终端时 `⌘F` 仍只打开终端搜索，不会激活右侧 Files。选中的单行文本可自动填入。搜索框内 `↑` / `↓` 切换关键词历史，与全局搜索分别保留最近 50 条；关闭查找仍保留，重启 App 清空。支持大小写、全词和正则，`Enter` / `⌘G` / `F3` 下一个，`Shift+Enter` / `Shift+F3` 上一个，`Esc` 关闭并回到正文；Blame 视图同样支持。只搜索已打开的文本（含未保存编辑），最多保留 5,000 个匹配，不启动远端搜索进程；全文视图只绘制可见行，语法 token 只随文本变化重算（支持 C/C++、Python、JS/TS、JSON、YAML、Shell、Go、Rust 等常见类型），跳转时保持当前输入焦点，大文件的新查询等待期间不会跳到旧结果。
-  - **直接编辑与原子保存（本机 + SSH 远端）**：通过 `hopen`、搜索结果或目录树打开文件后即可直接编辑，未保存时文件名旁显示琥珀色 `●` 标记并在顶栏出现 **`保存`**（快捷键 `⌘S` / `Ctrl+S`）与 **`还原`** 按钮。本机走 Herdr 原生 `writeTextFile` 原子 CAS 写入；SSH 远端通过 `python3` 分片写入同目录临时文件、校验原文件 SHA-256 防外部并发覆盖并保留权限/软链接后 `os.replace` 原子替换。若检测到外部修改会弹出冲突提示栏（支持「重新加载」或「强制覆盖」）；未保存时点击返回目录树、切换 Blame 或打开其他文件均会二次确认。
-  - **当前行实时 Blame（默认编辑器模式）**：保留原生语法高亮、折叠与自由复制，随着光标所在行实时在底部栏展示该行的行号、短 hash、作者、相对时间与提交标题（未提交修改行显示 `NEW · 本地未提交修改`）；超大文件（>3,000 行或 >512 KiB）或超时自动降级为单行按需 `git blame -L`。
-  - **可切换整页逐行 Blame 视图**：点击顶栏 **`Blame`** 按钮可切换为虚拟列表逐行 Blame 视图（左侧固定 Blame 列展示时间热度条、短 hash、作者与紧凑时间，同提交连续行自动合并弱化；支持点击或 `↑`/`↓` 切行、`Esc` 返回编辑器）；打开整体 Blame 时会自动向左扩展右侧 Files 面板宽度（最多至 `1040px`，挤压主窗口留出充足代码空间），退出 Blame 或返回目录树时自动恢复原宽度。
-  - **关联 GitLab MR / GitHub PR 与提交链接**：基于 `origin` 远端 URL 与提交/合并记录（`git log --ancestry-path --merges`）自动识别对应 **GitLab MR (`MR !xxx ↗`)** 或 **GitHub PR (`PR #xxx ↗`)**，点击底部栏的 MR/PR 徽标或 commit hash 可直接调用系统浏览器打开。
-  - **私有 GitLab / 自托管 MR 基础域名配置（`.env`）**：若公司内网仓库的 SSH 域名与网页 MR 域名不同，可将根目录的 `.env.example` 复制为 `.env`（已加入 `.gitignore`，不会提交到仓库）并配置 `HERDR_GIT_MR_BASE_URL=https://<你的GitLab或代码平台域名>`，运行 `python3 scripts/install.py` 会自动以 `0600` 权限同步到 `~/.config/herdr-app/mods/code-search-files/.env`（也可直接编辑该文件）；GitHub 仓库不受影响，仍自动打开 `github.com`。
-- **`files-panel`**：按 `⌘⇧E` 切换右侧 Files 面板——当 Files 已展开且处于当前激活 tab 时隐藏；当面板隐藏或当前显示 Changes 时，先切换到 Files 再显示。
+### 4. 独立编辑器窗格 / 标签页、多文件编辑、逐行 Git Blame 与终端点击直开（`code-search-files` / `files-panel`）
+- **`code-search-files`**：已彻底解绑官方右侧 `files` 抽屉（不再克隆/修补 `upstream.js`，也不再强依赖特定布局节点），以 Herdr 原生 **Mod Pane（右侧分屏）** 或 **独立 Mod Tab** 运行；布局里的官方 **Files** 按钮恢复干净原版。
+  - **统一打开路由 & 多文件标签**：`⌘P`、`⌘⇧F`、`hopen`、`git-changes`「打开全文」与终端 `Cmd+Click` 统一在当前 Tab 右侧分屏打开编辑器；同一 Tab 再次打开其他文件时自动**复用已有编辑器窗格并新增文件标签**，不覆盖未保存文件。支持顶栏一键 `⤢` 原生 `pane.zoom` 放大、`↗` 弹出为独立标签页，以及可折叠的内置目录树（复用 Herdr `herdr.repoStatus.v2` 缓存，支持拖拽文件/目录路径直入终端 `drag_paths`）。
+  - **终端 `Cmd+Click` 直开（`link.js`）**：接入 Herdr 原生 `link_handlers`，在本机与 SSH 远端终端中按住 `⌘`（Linux/Windows `Ctrl`）点击报错栈或路径（支持 `:行:列`、`#L行`、`~` 与相对路径），直接分屏打开并定位；图片、PDF、压缩包等二进制文件自动交回系统默认打开方式。
+  - **当前文件内查找**：点击代码正文后按 `⌘F` / `Ctrl+F`，或点击顶栏「查找」，打开并聚焦搜索框，正文切换为保留文件语法配色的只读全文高亮视图（普通命中黄色背景/底线、当前命中橙色背景/底线）；`Esc` 回到原编辑器，保留未保存修改。焦点在终端时 `⌘F` 仍只打开终端搜索。支持大小写、全词、正则、会话内 50 条历史（`↑`/`↓`）与最多 5,000 个匹配。
+  - **直接编辑、原子保存与本地草稿兜底（本机 + SSH 远端）**：打开文件即可编辑（支持软换行切换、`2 / 4` 空格缩进切换与原生 Markdown 语法着色），未保存时标签旁显示 `●` 并在顶栏出现 **`保存`**（`⌘S` / `Ctrl+S`）与 **`还原`**。本机走 `writeTextFile` CAS，SSH 远端走 `python3` 分片原子写入与 SHA-256 CAS 冲突检测；未保存修改同时自动备份到 `appHome()/data/code-editor/drafts.json`，即便误点原生窗格顶栏 `×` 也能在下次打开时一键恢复草稿。
+  - **当前行实时 Blame 与整页 Blame**：底部栏实时展示当前行号、短 hash、作者、时间、提交标题及可点击的 **GitLab MR (`MR !xxx ↗`) / GitHub PR (`PR #xxx ↗`)**（继续支持 `.env` 配置 `HERDR_GIT_MR_BASE_URL`）。点击 **`Blame`** 进入虚拟列表逐行视图；在较窄分屏内会自动触发原生 `pane.zoom` 放大，退出时自动还原。
+- **`files-panel`**：按 `⌘⇧E` 在当前 Tab 右侧分屏打开带目录树的编辑器；若当前 Tab 已有编辑器窗格，有打开文件时切换目录树展开/收起，无打开文件时关闭窗格并回终端。
 
-### 5. 终端命令行直开 Files 面板（`hopen` + `git-tabs`）
-- 在 Herdr App 打开的**本机或任意 SSH 远端终端**中，直接通过 `hopen` 命令在右侧 **Files** 面板预览文件、跳转行号或打开整页 Git Blame，无需 SSH 端口转发、不污染 Agents 列表：
+### 5. 终端命令行直开编辑器（`hopen` + `git-tabs`）
+- 在 Herdr App 打开的**本机或任意 SSH 远端终端**中，直接通过 `hopen` 命令在当前 Tab 右侧编辑器分屏打开文件、跳转行号或打开整页 Git Blame（跨任意布局可用，无需 SSH 端口转发、不污染 Agents 列表）：
   - `hopen path/to/file` / `hopen path/to/file:42` / `hopen path/to/file:42:10`（兼容 `file#L42`、`+42 file`、`file://` URI 与含冒号/中文/空格的真实文件名）
-  - `hopen -b path/to/file[:42]`：直接以整页逐行 Git Blame 视图打开（自动扩宽右侧面板）
-  - `hopen -k path/to/file[:42]`：在右侧打开预览同时**保持终端键盘焦点**
-  - `hopen .` / `hopen path/to/dir`：在 Files 面板直接切换浏览目标目录树
-  - `hopen -c`：收起右侧 Files 面板；`hopen --check`：一键自检当前终端的 `HC_TERMINAL_ID` 与 `hc` 连通性
+  - `hopen -b path/to/file[:42]`：直接以整页逐行 Git Blame 视图打开（窄分屏自动原生 `pane.zoom`）
+  - `hopen -k path/to/file[:42]`：在右侧分屏打开同时**保持终端键盘焦点**
+  - `hopen .` / `hopen path/to/dir`：在编辑器分屏中展开浏览目标目录树
+  - `hopen -c`：关闭当前 Tab 的编辑器窗格（有未保存修改时先弹确认）；`hopen --check`：一键自检当前终端环境
 - **安装友好**：运行 `python3 scripts/install.py` 会自动将 `hopen` 安装到本机 `~/.local/bin/hopen`，并通过已有 `herdr-core` 连接自动同步到所有已连通的 SSH 远端机器（带所有权校验，绝不覆盖第三方同名文件）；后续新增 SSH 机器时只需运行 `python3 scripts/install.py --sync-cli`（或 `npm run sync-cli`）即可秒级同步。
 
 ### 5.1 远端 SSH 命令行下载到本机（`hget` + `remote-download`）
