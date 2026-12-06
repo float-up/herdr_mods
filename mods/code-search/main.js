@@ -153,8 +153,10 @@ export default class CodeSearch extends View {
   }
 
   openFile(index, cx) {
+    if (this.opened) return;
     const row = this.rows[index];
     if (!row || !this.target.space) return;
+    this.opened = true;
     // Freeze origin: a later focus change must not reinterpret a remote path.
     const baseRoot = this.resultRoot === '/' ? '' : this.resultRoot.replace(/\/+$/, '');
     const relPath = row.path.replace(/^\.\//, '').replace(/^\/+/, '');
@@ -181,6 +183,7 @@ export default class CodeSearch extends View {
       } : {}),
     }, { spaces, panes, focused, run, setShared });
     if (!opened.ok) {
+      this.opened = false;
       this.message = '无法定位来源工作区以打开文件';
       cx.notify();
       return;

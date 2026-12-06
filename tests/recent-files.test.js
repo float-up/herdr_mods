@@ -94,3 +94,12 @@ test('recent selection opens the original remote path with line 1; dispatch alon
   assert.equal(request.recentFile.space, 'project');
   assert.ok(!f.events.some(e => e.key === RECENT_FILES_KEY));
 });
+
+test('Enter submit + keydown bubbling opens only one editor pane', () => {
+  const f = controller();
+  f.view.schedule(f.cx);
+  f.view.openFile(0, f.cx);
+  f.view.openFile(0, f.cx);
+  const splits = f.events.filter(e => e.name === 'pane.split');
+  assert.equal(splits.length, 1);
+});
