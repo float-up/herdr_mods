@@ -9,6 +9,7 @@ import {
   location, findChangesTab, decideChangesTabAction, parseForEachRef, pickBaseCandidates,
   parseStatusZ, parseNameStatusZ, parseNumstatZ, buildChangeEntries, buildBranchEntries,
   filterAndGroup, filterAndGroupBranch, computeIntralineSpans, parseDiffRows, buildUntrackedDiffRows,
+  resolveDiffRowLine, firstChangedLine,
 } from '../mods/git-changes/model.js';
 
 test('location falls back to a terminal pane in the space and findChangesTab locates existing tab', () => {
@@ -262,4 +263,35 @@ test('buildUntrackedDiffRows renders added lines and detects binary or empty fil
   const emptyDiff = buildUntrackedDiffRows('');
   assert.equal(emptyDiff.add, 0);
   assert.match(emptyDiff.rows[0].text, /空文件/);
+});
+
+test('resolveDiffRowLine and firstChangedLine map added, deleted, context, and hunk rows to target editor lines', () => {
+  const diff = parseDiffRows([
+    'diff --git a/a.js b/a.js',
+    '@@ -10,5 +20,6 @@ function demo() {',
+    ' const a = 1;',
+    '-const oldLine = 2;',
+    '+const newLine = 2;',
+    '+const added = 3;',
+    ' const tail = 4;',
+    '@@ -40,3 +51,2 @@',
+    '-removedOnly();',
+    ' keepAfter();',
+  ].join('\n'));
+
+  // Hunk 1 header -> +20
+  assert.equal(resolveDiffRowLine(diff.rows, 0), 20);
+  // Context line -> 20
+  assert.equal(resolveDiffRowLine(diff.rows, 1), 20);
+  // Deleted line maps forward to replacement '+' line 21
+  assert.equal(resolveDiffRowLine(diff.rows, 2), 21);
+  // Added lines -> 21, 22
+  assert.equal(resolveDiffRowLine(diff.rows, 3), 21);
+  assert.equal(resolveDiffRowLine(diff.rows, 4), 22);
+  // Context tail -> 23
+  assert.equal(resolveDiffRowLine(diff.rows, 5), 23);
+  // Pure deletion in hunk 2 maps forward to following context line 51
+  assert.equal(resolveDiffRowLine(diff.rows, 7), 51);
+  // First changed line in the file -> 21
+  assert.equal(firstChangedLine(diff.rows), 21);
 });

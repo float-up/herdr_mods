@@ -489,6 +489,42 @@ export function parseDiffRows(stdout, binary = false) {
   return finalizeDiffRows(rows, truncated);
 }
 
+export function parseHunkNewStart(text) {
+  const m = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(String(text ?? ''));
+  return m ? Math.max(1, Number(m[1])) : null;
+}
+
+export function resolveDiffRowLine(rows, index) {
+  if (!Array.isArray(rows) || index < 0 || index >= rows.length) return null;
+  const row = rows[index];
+  if (!row || row.kind === 'meta') return null;
+  if (Number.isInteger(row.newLine) && row.newLine >= 1) return row.newLine;
+  if (row.kind === '@') return parseHunkNewStart(row.text);
+  // Deleted '-' row: map to the nearest new-file line inside the same hunk.
+  for (let i = index + 1; i < rows.length && rows[i].kind !== '@'; i++) {
+    if (Number.isInteger(rows[i].newLine) && rows[i].newLine >= 1) return rows[i].newLine;
+  }
+  for (let i = index - 1; i >= 0; i--) {
+    if (Number.isInteger(rows[i].newLine) && rows[i].newLine >= 1) return rows[i].newLine;
+    if (rows[i].kind === '@') return parseHunkNewStart(rows[i].text) ?? 1;
+  }
+  return 1;
+}
+
+export function firstChangedLine(rows) {
+  if (!Array.isArray(rows)) return 1;
+  for (const row of rows) {
+    if (row?.kind === '+' && Number.isInteger(row.newLine) && row.newLine >= 1) return row.newLine;
+  }
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i]?.kind === '-') return resolveDiffRowLine(rows, i) ?? 1;
+  }
+  for (const row of rows) {
+    if (row?.kind === '@') return parseHunkNewStart(row.text) ?? 1;
+  }
+  return 1;
+}
+
 export function buildUntrackedDiffRows(text) {
   if (text === null || text === undefined) {
     return { add: 0, ...finalizeDiffRows([{ kind: 'meta', text: '无法预览该文件（超过 1 MiB、二进制或不可读）' }]) };

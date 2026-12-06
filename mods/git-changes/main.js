@@ -5,6 +5,7 @@ import {
   GIT_READ_FLAGS, location, decideChangesTabAction, token, parseForEachRef, pickBaseCandidates,
   parseStatusZ, parseNameStatusZ, parseNumstatZ, buildChangeEntries, buildBranchEntries,
   filterAndGroup, filterAndGroupBranch, parseDiffRows, buildUntrackedDiffRows, parseCommitInfo,
+  resolveDiffRowLine, firstChangedLine,
 } from './model.js';
 import { openInEditor } from './editor-router.js';
 
@@ -118,6 +119,7 @@ export default class GitChanges extends View {
     this.lastParsedStatus = { entries: [], limited: false };
     this.grouped = filterAndGroup(EMPTY_ENTRIES, 'all');
     this.selectedId = null;
+    this.selectedDiffIdx = -1;
     this.diff = EMPTY_DIFF;
     this.fileCommit = null;
     this.loading = false;
@@ -191,6 +193,7 @@ export default class GitChanges extends View {
 
   clearDiff() {
     this.selectedId = null;
+    this.selectedDiffIdx = -1;
     this.diff = EMPTY_DIFF;
     this.fileCommit = null;
     this.diffError = null;
@@ -440,6 +443,7 @@ export default class GitChanges extends View {
     this.fileCommit = null;
     this.diffError = null;
     this.notice = '';
+    this.selectedDiffIdx = -1;
     this.diffLoading = true;
     const serial = ++this.diffSerial;
     this.diffRevision++;
@@ -515,18 +519,6 @@ export default class GitChanges extends View {
     return panes().some(p => p.tab === mine.tab && p.mod === 'code-search-files');
   }
 
-  toggleDiffWidth() {
-    const mine = this.myPaneInfo();
-    if (!mine) return;
-    if ((this.width ?? 1120) < 540) {
-      run('pane.resize', { direction: 'right', pane: mine.pane, px: 420 });
-    } else {
-      const targetListW = Math.min(370, Math.max(320, Math.round((this.width ?? 1120) * 0.31)));
-      const delta = Math.max(80, Math.round((this.width ?? 1120) - targetListW));
-      run('pane.resize', { direction: 'left', pane: mine.pane, px: delta });
-    }
-  }
-
   stepSelection(delta, cx) {
     const files = this.grouped.files;
     if (!files.length) return;
@@ -535,15 +527,10 @@ export default class GitChanges extends View {
       ? 0
       : Math.max(0, Math.min(files.length - 1, currentIdx + delta));
     const next = files[nextIdx];
-    if (next && next.id !== this.selectedId) {
-      this.selectFile(next, cx);
-      if ((this.width ?? 1120) < 540 && this.hasEditorSibling() && next.status !== 'D') {
-        this.openInFiles(next, cx, { focus: false });
-      }
-    }
+    if (next && next.id !== this.selectedId) this.selectFile(next, cx);
   }
 
-  openInFiles(file, cx, { focus = true } = {}) {
+  openInFiles(file, cx, { line = null, focus = true } = {}) {
     if (!file || !this.root || !this.target.space || file.status === 'D') return;
     const active = focused();
     const mine = this.myPaneInfo();
@@ -551,6 +538,7 @@ export default class GitChanges extends View {
     const tab = mine?.tab ?? active?.tab ?? this.target.tab;
     const gitPaneId = mine?.pane ?? active?.pane ?? null;
     const preSplitWidth = this.width ?? 1120;
+    const targetLine = Number.isInteger(line) && line >= 1 ? line : firstChangedLine(this.diff.rows);
     const opened = openInEditor({
       id: token(),
       action: 'open',
@@ -561,7 +549,7 @@ export default class GitChanges extends View {
       on: this.target.on,
       cwd: this.root,
       path: `${this.root}/${file.path}`,
-      line: 1,
+      line: targetLine,
       column: 1,
       focus,
     }, { spaces, panes, focused, run, setShared });
@@ -570,17 +558,14 @@ export default class GitChanges extends View {
       cx.notify();
       return;
     }
-    // Give the full-file editor the space previously used by the Diff column,
-    // keeping the left Changed Files list at its full, unsqueezed width.
-    if (opened.mode === 'split-pane' && gitPaneId && preSplitWidth >= 780) {
-      const targetListW = Math.min(370, Math.max(324, Math.round(preSplitWidth * 0.28)));
-      const deltaPx = Math.round(preSplitWidth / 2 - targetListW);
-      if (deltaPx > 20) {
-        cx.timer.after(30, () => {
-          if (panes().some(p => p.pane === gitPaneId)) {
-            run('pane.resize', { direction: 'left', pane: gitPaneId, px: deltaPx });
-          }
-        });
+    // Synchronously nudge the split divider in the same layout pass (no delayed jump)
+    // so the full-file editor gets ~58% width while git-changes keeps an unsqueezed
+    // left file list (~304px) plus a compact, clickable Diff column (~280px).
+    if (opened.mode === 'split-pane' && gitPaneId && preSplitWidth >= 1000) {
+      const targetChangesW = Math.min(620, Math.max(540, Math.round(preSplitWidth * 0.42)));
+      const deltaPx = Math.round(preSplitWidth / 2 - targetChangesW);
+      if (deltaPx > 12) {
+        run('pane.resize', { direction: 'left', pane: gitPaneId, px: deltaPx });
       }
     }
   }
@@ -653,11 +638,13 @@ export default class GitChanges extends View {
       .when(file.del > 0, el => el.child(div().flex_none().text_size(11).font_semibold().text_color(p.red).child(`−${file.del}`)));
   }
 
-  diffRow(row, t, p, fontSize, gutterW, rowH) {
+  diffRow(row, index, t, p, fontSize, gutterW, rowH) {
+    const synced = index === this.selectedDiffIdx;
     if (row.kind === '@') {
       const m = /^(@@ [^@]+ @@)(.*)$/.exec(row.text);
-      return h_flex().w_full().h(rowH).flex_none().items_center().gap(10).pr(12)
-        .bg(p.hunkBg).border_t(1).border_b(1).border_color(p.hunkBorder)
+      return h_flex().w_full().h(rowH).flex_none().items_center().gap(10).pr(12).cursor_pointer()
+        .bg(synced ? p.selectedBg : p.hunkBg).border_t(1).border_b(1).border_color(p.hunkBorder)
+        .hover(s => s.bg(p.selectedBg))
         .child(div().w(3).h_full().flex_none().bg(p.blue))
         .child(div().flex_none().font_semibold().text_color(p.blue).text_size(Math.max(10, fontSize - 1)).child(m ? m[1] : row.text))
         .when(Boolean(m?.[2]?.trim()), el => el.child(div().flex_1().min_w(0).truncate()
@@ -669,15 +656,16 @@ export default class GitChanges extends View {
     }
     const added = row.kind === '+';
     const removed = row.kind === '-';
-    const barColor = added ? p.green : removed ? p.red : null;
-    const gutterBg = added ? p.addGutterBg : removed ? p.delGutterBg : t.chrome;
-    const gutterDivider = added ? p.addBorder : removed ? p.delBorder : t.border;
-    const numColor = added ? p.green : removed ? p.red : t.muted;
-    const rowBg = added ? p.addBg : removed ? p.delBg : t.background;
+    const barColor = synced ? p.blue : (added ? p.green : removed ? p.red : null);
+    const gutterBg = synced ? alpha(p.blueFill, p.dark ? '34' : '22') : (added ? p.addGutterBg : removed ? p.delGutterBg : t.chrome);
+    const gutterDivider = synced ? alpha(p.blueFill, '77') : (added ? p.addBorder : removed ? p.delBorder : t.border);
+    const numColor = synced ? p.blue : (added ? p.green : removed ? p.red : t.muted);
+    const rowBg = synced ? p.selectedBg : (added ? p.addBg : removed ? p.delBg : t.background);
     const inlineBg = added ? p.addInlineBg : removed ? p.delInlineBg : null;
-    const codeColor = added || removed ? t.foreground : t.muted;
+    const codeColor = added || removed || synced ? t.foreground : t.muted;
 
-    return h_flex().w_full().h(rowH).flex_none().items_center().bg(rowBg)
+    return h_flex().w_full().h(rowH).flex_none().items_center().bg(rowBg).cursor_pointer()
+      .hover(s => s.when(!synced, h => h.bg(t.hover)))
       .child(h_flex().h_full().flex_none().items_center().gap(6).pr(6).bg(gutterBg)
         .border_r(1).border_color(gutterDivider)
         .child(div().w(3).h_full().flex_none().when(Boolean(barColor), el => el.bg(barColor)))
@@ -735,18 +723,13 @@ export default class GitChanges extends View {
     const gutterW = Math.ceil(this.diff.gutterChars * charW) + 6;
     const bodyH = Math.max(160, (this.height ?? 760) - 48 - 30);
     const totalW = this.width ?? 1120;
-    const editorSibling = this.hasEditorSibling();
-    // When squeezed beside the full-file editor, yield the Diff area to the editor
-    // while keeping the left Changed Files list at its full, unsqueezed width.
-    const hideDiff = totalW < 540;
     const compactTop = totalW < 820;
-    const leftW = hideDiff
-      ? totalW
-      : Math.min(390, Math.max(304, Math.round(totalW * 0.31)));
-    const rightW = hideDiff ? 0 : Math.max(200, totalW - leftW - 2);
+    // Keep the left Changed Files list unsqueezed (~304px+); only compress the middle Diff column.
+    const leftW = Math.min(390, Math.max(304, Math.min(Math.round(totalW * 0.31), Math.max(304, totalW - 200))));
+    const rightW = Math.max(180, totalW - leftW - 2);
     const showDiffSectionBadge = rightW >= 540;
     const showDiffLocalTag = rightW >= 450;
-    const showDiffStats = rightW >= 360;
+    const showDiffStats = rightW >= 340;
     const showTopBranchTag = totalW >= 780;
     const showTopPath = totalW >= 900;
     const compactFilter = leftW < 300;
@@ -797,9 +780,9 @@ export default class GitChanges extends View {
         else if (chord === '4' || chord === 'b') { this.setScope('branch', cx); cx.stop_propagation(); }
         else if (chord === 'u') { this.toggleHideUntracked(cx); cx.stop_propagation(); }
       })
-      .child(h_flex().h(48).flex_none().px(hideDiff ? 10 : 14).gap(hideDiff ? 6 : 8).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
+      .child(h_flex().h(48).flex_none().px(14).gap(8).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
         .child(svg('mods/changes/changes.svg').size(16).flex_none().text_color(p.blue))
-        .when(!hideDiff, el => el.child(div().font_semibold().text_size(14).flex_none().text_color(t.foreground).child('Git 改动')))
+        .child(div().font_semibold().text_size(14).flex_none().text_color(t.foreground).child('Git 改动'))
         .child(h_flex().flex_none().p(3).gap(3).rounded(8).bg(t.background).border_1().border_color(t.border)
           .child(div().id('scope-working').px(compactTop ? 7 : 10).h(24).flex().items_center().rounded(6).cursor_pointer()
             .bg(!isBranch ? t.solid : t.background)
@@ -821,10 +804,9 @@ export default class GitChanges extends View {
         .when(showTopBranchTag, el => el.child(div().px(6).py(2).rounded(5).flex_none().border_1().border_color(t.border).bg(t.raised)
           .text_color(t.foreground).font_semibold().text_size(10).child(this.target.on ? 'SSH' : 'LOCAL')))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).text_size(11).child(showTopPath ? (this.root || this.target.root) : ''))
-        .when(!hideDiff && activeTotalAdd > 0, el => el.child(this.statPill(`+${activeTotalAdd}`, p.green, p.greenFill, p)))
-        .when(!hideDiff && activeTotalDel > 0, el => el.child(this.statPill(`−${activeTotalDel}`, p.red, p.redFill, p)))
-        .when(hideDiff && editorSibling, el => el.child(this.actionButton('git-show-diff', '显示 Diff', false, () => this.toggleDiffWidth(), p)))
-        .child(this.actionButton('git-refresh', this.loading ? '…' : '刷新', false, cx => this.refresh(cx), p)))
+        .when(activeTotalAdd > 0, el => el.child(this.statPill(`+${activeTotalAdd}`, p.green, p.greenFill, p)))
+        .when(activeTotalDel > 0, el => el.child(this.statPill(`−${activeTotalDel}`, p.red, p.redFill, p)))
+        .child(this.actionButton('git-refresh', this.loading ? '刷新中…' : '刷新', false, cx => this.refresh(cx), p)))
       .child(h_flex().w_full().h(bodyH).flex_none().overflow_hidden()
         .child(v_flex().w(leftW).h_full().flex_none().overflow_hidden().bg(t.chrome)
           .child(h_flex().h(40).flex_none().px(8).gap(4).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
@@ -882,10 +864,8 @@ export default class GitChanges extends View {
                   if (rev !== this.listRevision) return;
                   const item = items[idx];
                   if (item?.kind === 'file') {
+                    this.selectedDiffIdx = -1;
                     this.selectFile(item.file, cx);
-                    if (hideDiff && editorSibling && item.file.status !== 'D') {
-                      this.openInFiles(item.file, cx, { focus: true });
-                    }
                   }
                 }))
               .child(Scrollbar.vertical('git-file-list').viewport_from_layout().absolute().inset_0()))
@@ -894,7 +874,6 @@ export default class GitChanges extends View {
                 .child(listError || (listLoading ? '正在扫描 Git 改动…' : isBranch ? `相对 ${this.baseRef || '基线'} 无改动` : '当前无改动文件')))
               .when(!listError && !listLoading, el => el.child(div().text_size(11).text_color(t.muted)
                 .child(isBranch ? '包含分支已提交、已暂存与未暂存改动' : '包含 git add 已暂存与工作区改动')))))))
-        .when(!hideDiff, el => el
         .child(div().w(1).h_full().flex_none().bg(t.border))
         .child(v_flex().flex_1().min_w(0).h_full().overflow_hidden().bg(t.background)
           .child(h_flex().h(42).flex_none().px(12).gap(8).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
@@ -954,16 +933,24 @@ export default class GitChanges extends View {
                 .child(div().w_full().min_w(diffContentW).h(diffH)
                   .child(v_virtual_list('git-diff-rows', this.diff.rows.length, rowH,
                     i => `${this.diffRevision}:${i}`,
-                    range => this.diff.rows.slice(range.start, range.end).map(row => this.diffRow(row, t, p, fontSize, gutterW, rowH)))
-                    .track_scroll(this.diffScroll).w_full().h(diffH))))
+                    range => this.diff.rows.slice(range.start, range.end).map((row, offset) =>
+                      this.diffRow(row, range.start + offset, t, p, fontSize, gutterW, rowH)))
+                    .track_scroll(this.diffScroll).w_full().h(diffH)
+                    .on_item_click((key, cx) => {
+                      const [rev, idx] = key.split(':').map(Number);
+                      if (rev !== this.diffRevision || !activeFile || activeFile.status === 'D') return;
+                      const line = resolveDiffRowLine(this.diff.rows, idx);
+                      if (!line) return;
+                      this.selectedDiffIdx = idx;
+                      this.openInFiles(activeFile, cx, { line, focus: true });
+                      cx.notify();
+                    }))))
               .child(Scrollbar.vertical('git-diff-rows').viewport_from_layout().absolute().inset_0()))
             .when(!this.diffLoading && !this.diffError && this.diff.rows.length === 0, el => el.child(v_flex().size_full().items_center().justify_center().gap(8)
               .child(svg('mods/changes/changes.svg').size(28).text_color(p.blue))
-              .child(div().text_size(14).font_semibold().text_color(t.foreground).child(activeFile ? '没有可显示的文本改动' : '选择左侧文件查看改动 Diff'))))))))
+              .child(div().text_size(14).font_semibold().text_color(t.foreground).child(activeFile ? '没有可显示的文本改动' : '选择左侧文件查看改动 Diff')))))))
       .child(h_flex().h(30).flex_none().px(14).gap(16).items_center().overflow_hidden().bg(t.surface).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
-        .child(div().flex_1().min_w(0).truncate().child(hideDiff
-          ? '点击文件切换右侧全文 · 关闭右侧编辑器恢复 Diff'
-          : '↑ ↓ 切换文件  ·  1/2/3 工作区（全部/暂存/未暂存）  ·  4 / B 分支全部改动  ·  U 隐藏未跟踪  ·  R 刷新'))
+        .child(div().flex_1().min_w(0).truncate().child('点击 Diff 改动行同步跳转右侧全文  ·  ↑ ↓ 切换文件  ·  1/2/3 工作区  ·  4 / B 分支  ·  U 隐未跟踪'))
         .when(!compactTop, el => el.child(div().flex_none().child(isBranch && this.baseRef ? `PR 视图 · 相对 ${this.baseRef}（U 筛掉 Untracked）` : '工作区视图 · 支持 U 一键筛掉 Untracked'))));
   }
 }
