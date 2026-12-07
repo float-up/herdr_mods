@@ -8,7 +8,7 @@
 import { View, div, svg } from 'gpui-kit';
 import {
   Editor, EditorState, Input, InputState, v_flex, h_flex,
-  v_virtual_list, Scrollbar, VirtualListScrollHandle,
+  v_virtual_list, Scrollbar, ScrollHandle, VirtualListScrollHandle,
 } from 'gpui-base';
 import {
   appHome, run, shared, setShared, spaces, panes, focused,
@@ -37,7 +37,8 @@ import {
   EDITOR_MOD, OPEN_REQUEST_KEY, editorToken, normalizeAbsPath, parentDirOf, baseNameOf,
 } from './editor-router.js';
 import {
-  PER_FOLDER_LIMIT, TOTAL_ENTRIES_LIMIT, under, relativeToRoot, sharedRepoStatus, listDirectory,
+  PER_FOLDER_LIMIT, TOTAL_ENTRIES_LIMIT, under, relativeToRoot,
+  ancestorFolders, findTreeRowIndex, sharedRepoStatus, listDirectory,
 } from './explorer.js';
 import {
   normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft,
@@ -223,6 +224,8 @@ export default class SearchFiles extends View {
     this.treeLoading = false;
     this.treeLimited = false;
     this.treeContext = null;
+    this.treeScroll = ScrollHandle.new();
+    this.revealSerial = 0;
     this.windowActive = true;
 
     // Multi-file buffers
@@ -286,7 +289,7 @@ export default class SearchFiles extends View {
         this.openBuffer(initReq, cx);
       }
     }
-    if (this.treeOpen) {
+    if (this.treeOpen && !this.treeContext) {
       this.refreshTree(cx, true);
     }
     this.syncPaneTitle();
@@ -559,6 +562,7 @@ export default class SearchFiles extends View {
     this.findDocument = null;
     this.findScroll.release();
     this.blameScroll.release();
+    this.treeScroll?.release();
 
     if (hasDirty) {
       await this.persistDraftStore();
@@ -715,7 +719,7 @@ export default class SearchFiles extends View {
     }
   }
 
-  refreshTree(cx, forceReset = false) {
+  refreshTree(cx, forceReset = false, { revealPath = null } = {}) {
     const nextKey = this.treeKey();
     const visiting = forceReset || nextKey !== this.treeContext?.key;
     if (visiting) {
@@ -729,6 +733,11 @@ export default class SearchFiles extends View {
       this.treeLimited = false;
       this.treeLoading = false;
     }
+    const revealAncestors = revealPath ? ancestorFolders(this.root, revealPath) : null;
+    if (revealAncestors) {
+      for (const folder of revealAncestors) this.treeFolders.add(folder);
+    }
+    const revealSerial = revealPath ? ++this.revealSerial : null;
     const ctx = this.treeContext;
     const now = Date.now();
     if (!ctx?.root) {
@@ -752,9 +761,15 @@ export default class SearchFiles extends View {
       try {
         this.watchTreeRoot(ctx.root, ctx, cx);
         const dirtyAtListing = ctx.dirtyAt;
-        for (const path of ['', ...this.treeFolders]) {
+        const targets = ['', ...this.treeFolders];
+        for (let i = 0; i < targets.length; i += 6) {
           if (!this.isTreeContextCurrent(ctx)) return;
-          await this.loadTreeFolder(path, ctx);
+          await Promise.all(targets.slice(i, i + 6).map(path => this.loadTreeFolder(path, ctx)));
+        }
+        if (!this.isTreeContextCurrent(ctx)) return;
+        if (revealPath) {
+          cx.notify();
+          this.scrollTreeToPath(revealPath, cx, revealSerial);
         }
         const top = await exec('git', [...GIT_READ_FLAGS, 'rev-parse', '--show-toplevel'], { cwd: ctx.root, on: ctx.on }).catch(() => null);
         if (!this.isTreeContextCurrent(ctx)) return;
@@ -792,6 +807,61 @@ export default class SearchFiles extends View {
     });
   }
 
+  scrollTreeToPath(targetPath, cx, expectedSerial = this.revealSerial) {
+    if (!this.treeOpen || !targetPath || !this.treeScroll) return;
+    const idx = findTreeRowIndex(this.treeEntries, this.treeFolders, this.root, targetPath);
+    if (idx < 0) return;
+    cx.timer.after(20, () => {
+      if (expectedSerial !== this.revealSerial || !this.treeOpen || !this.treeScroll) return;
+      const liveIdx = findTreeRowIndex(this.treeEntries, this.treeFolders, this.root, targetPath);
+      if (liveIdx >= 0) {
+        try { this.treeScroll.scroll_to_item(liveIdx); } catch { /* ignore */ }
+      }
+    });
+  }
+
+  revealFileInTree(buf, cx) {
+    if (!this.treeOpen || !buf?.path) return;
+    const sameMachine = (buf.on ?? null) === (this.on ?? null);
+    const ancestors = sameMachine ? ancestorFolders(this.root, buf.path) : null;
+    if (!sameMachine || ancestors === null) {
+      this.on = buf.on ?? null;
+      this.root = normalizeAbsPath(parentDirOf(buf.path) || '/');
+      this.refreshTree(cx, true, { revealPath: buf.path });
+      return;
+    }
+    if (!this.treeContext || this.treeKey() !== this.treeContext.key) {
+      this.refreshTree(cx, false, { revealPath: buf.path });
+      return;
+    }
+    for (const folder of ancestors) this.treeFolders.add(folder);
+    const missing = ['', ...ancestors].filter(path => !this.treeEntries.has(path));
+    const serial = ++this.revealSerial;
+    if (!missing.length) {
+      cx.notify();
+      this.scrollTreeToPath(buf.path, cx, serial);
+      return;
+    }
+    const ctx = this.treeContext;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        for (let i = 0; i < missing.length; i += 6) {
+          if (!this.isTreeContextCurrent(ctx) || serial !== this.revealSerial) return;
+          await Promise.all(missing.slice(i, i + 6).map(path => this.loadTreeFolder(path, ctx)));
+        }
+        if (!this.isTreeContextCurrent(ctx) || serial !== this.revealSerial) return;
+        cx.notify();
+        this.scrollTreeToPath(buf.path, cx, serial);
+      } catch (e) {
+        if (this.isTreeContextCurrent(ctx)) {
+          this.treeError = String(e);
+          cx.notify();
+        }
+      }
+    });
+  }
+
   toggleTreeFolder(path, cx) {
     if (this.treeFolders.has(path)) {
       for (const folder of [...this.treeFolders]) {
@@ -821,8 +891,13 @@ export default class SearchFiles extends View {
 
   toggleExplorer(cx) {
     this.treeOpen = !this.treeOpen;
-    if (this.treeOpen && (!this.treeContext || !this.treeEntries.size)) {
-      this.refreshTree(cx, false);
+    if (this.treeOpen) {
+      const active = this.activeBuffer();
+      if (active?.path) {
+        this.revealFileInTree(active, cx);
+      } else if (!this.treeContext || !this.treeEntries.size) {
+        this.refreshTree(cx, false);
+      }
     }
     cx.notify();
   }
@@ -844,7 +919,6 @@ export default class SearchFiles extends View {
     }
     if (req.showTree) {
       this.treeOpen = true;
-      this.refreshTree(cx, false);
     }
 
     const key = bufferKey(on, absolute);
@@ -870,6 +944,7 @@ export default class SearchFiles extends View {
         this.recomputeFind(cx, { text: existing.text ?? '', jump: false, skipNotify: true });
         this.findScroll.scroll_to_item(Math.max(0, existing.cursorLine - 1), 'center');
       }
+      if (this.treeOpen) this.revealFileInTree(existing, cx);
       this.syncPaneTitle();
       cx.notify();
       return;
@@ -895,6 +970,7 @@ export default class SearchFiles extends View {
       this.blameMode = false;
       this.restoreZoomAfterBlame();
     }
+    if (this.treeOpen) this.revealFileInTree(buf, cx);
     this.syncPaneTitle();
     this.loadBufferContent(buf, req, cx);
     cx.notify();
@@ -1022,6 +1098,7 @@ export default class SearchFiles extends View {
     } else {
       buf.editor?.focus();
     }
+    if (this.treeOpen) this.revealFileInTree(buf, cx);
     this.syncPaneTitle();
     cx.notify();
   }
@@ -1787,23 +1864,30 @@ export default class SearchFiles extends View {
   }
 
   explorerSidebar(t, widthPx) {
-    const activePath = this.activeBuffer()?.path ?? null;
+    const activeBuf = this.activeBuffer();
+    const activePath = activeBuf?.path ?? null;
     const rootName = baseNameOf(this.root) || this.root || 'Files';
     return v_flex().id('editor-tree').w(widthPx).h_full().flex_none().min_h(0)
       .bg(t.chrome).border_r(1).border_color(t.border)
-      .on_mouse_down('left', () => { if (!this.activeBuffer()) this.rootHandle.focus(); })
-      .child(h_flex().h(30).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .on_mouse_down('left', () => { if (!activeBuf) this.rootHandle.focus(); })
+      .child(h_flex().h(30).flex_none().px(10).gap(4).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(t.muted)
           .tooltip(this.on ? `${this.on}:${this.root}` : this.root)
           .child(rootName))
         .when(Boolean(this.on), el => el.child(div().px(4).py(1).rounded(4).bg(t.raised)
           .text_size(9.5).text_color(t.dim).child(this.on)))
+        .when(Boolean(activeBuf?.path), el => el.child(div().id('tree-reveal').w(20).h(20).flex().items_center().justify_center().rounded(4)
+          .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip('定位当前打开的文件')
+          .on_click((_e, cx) => this.revealFileInTree(activeBuf, cx))
+          .child('◎')))
         .child(div().id('tree-refresh').w(20).h(20).flex().items_center().justify_center().rounded(4)
           .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip('刷新目录')
           .on_click((_e, cx) => this.refreshTree(cx, false))
           .child('↻')))
       .child(v_flex().id('editor-tree-list').flex_1().min_h(0).overflow_y_scrollbar().p(5)
+        .track_scroll(this.treeScroll)
         .children(this.treeRows('', 0, [], t, activePath))
         .when(Boolean(this.treeError) || !this.treeEntries.get('')?.length, el =>
           el.child(div().p(8).text_size(11.5).text_color(t.dim)
