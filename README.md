@@ -73,6 +73,7 @@
 - `python3 scripts/install.py`（及 `--sync-cli`）会自动将 `hget` 安装到本机 `~/.local/bin/hget` 并同步到所有已连通的 SSH 远端机器。
 
 ### 6. Agents 会话标题侧边栏（`session-agents`）
+- Freehand 使用官方彩色图标，统一显示于 Agents 列表、标签栏与启动菜单；图标安装在本机 App 的 `assets/freehand/`，也适用于 SSH 远端会话。远端不装 hook 时，可手动执行 `(printf '\033]7501;app=freehand:state=idle\007'; exec freehand)` 启动并通知 Herdr；图标无需传到远端。
 - Freehand 最小接入：完整安装或 `python3 scripts/install.py --only freehand` 会合并本机 `programs.json` 的启动入口及 `~/.freehand/config.json` 的 `on_session_start` hook，保留已有配置与 hooks。下次在 Herdr 终端启动 `freehand` 时，即可进入 Agent 列表并使用现有关闭保护；无需重启 App。当前仅在会话启动时上报 `idle` 以识别身份，不跟踪工作中/完成状态，不读取聊天内容。非 Herdr 终端不发送上报。SSH 上的 Freehand 需要在对应机器安装同一 hook，本机配置不会自动同步过去。
 - 克隆官方 `agents` 模块，保留状态、优先级/分组排序、pin、键盘导航与子 agent 树；侧边栏条目与子 agent 采用更紧凑的 11px 字号。
 - Codex 等使用自己上报的实时终端标题；agy 使用 hook 提供的明确 conversation ID 读取真实标题（ConversationService，不可用时读取该 ID 对应的 ≤64 KiB `annotations/<id>.pbtxt`）。`report.msg` 是提示词/状态摘要，不作为 agy 会话标题。

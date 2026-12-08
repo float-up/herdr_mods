@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.freehand_installer import SESSION_HOOK, install_freehand
+from scripts.freehand_installer import ICON_STYLE, SESSION_HOOK, install_freehand
 
 
 class FreehandInstallerTests(unittest.TestCase):
@@ -51,7 +51,25 @@ class FreehandInstallerTests(unittest.TestCase):
             config.write_text(json.dumps({'hooks': {'on_session_start': user_hook}}))
             install_freehand(home / 'app', home / 'backup', home)
             self.assertEqual(json.loads(config.read_text())['hooks']['on_session_start'], [user_hook, SESSION_HOOK])
-            self.assertEqual(json.loads((home / 'app/programs.json').read_text())['programs']['freehand'], {'name': 'Freehand', 'run': ['freehand']})
+            self.assertEqual(json.loads((home / 'app/programs.json').read_text())['programs']['freehand'], {'name': 'Freehand', 'run': ['freehand'], **ICON_STYLE})
+            self.assertTrue((home / 'app' / ICON_STYLE['icon']).is_file())
+
+    def test_custom_icon_is_preserved_and_unowned_assets_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            app = home / 'app'
+            assets = app / 'assets/freehand'
+            assets.mkdir(parents=True)
+            (assets / 'freehand.svg').write_text('third-party')
+            with self.assertRaisesRegex(ValueError, 'unowned assets'):
+                install_freehand(app, home / 'backup', home)
+            self.assertFalse((home / '.freehand/config.json').exists())
+            self.assertFalse((app / 'programs.json').exists())
+            custom = {'name': 'Freehand', 'run': ['freehand'], 'icon': 'my.svg', 'tint': True}
+            (app / 'programs.json').write_text(json.dumps({'programs': {'freehand': custom}}))
+            install_freehand(app, home / 'backup', home)
+            self.assertEqual(json.loads((app / 'programs.json').read_text())['programs']['freehand'], custom)
+            self.assertEqual((assets / 'freehand.svg').read_text(), 'third-party')
 
 
 if __name__ == '__main__':

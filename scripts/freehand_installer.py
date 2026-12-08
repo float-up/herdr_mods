@@ -16,6 +16,28 @@ SESSION_HOOK = {
     'timeout_s': 2,
 }
 PROGRAM = {'name': 'Freehand', 'run': ['freehand']}
+ICON_PATH = 'assets/freehand/freehand.svg'
+ICON_STYLE = {'icon': ICON_PATH, 'tint': False, 'tile': '#1c1d21', 'color': '#ffffff'}
+ASSET_SOURCE = Path(__file__).resolve().parents[1] / 'assets/freehand'
+OWNED_MARKER = '.herdr-code-search-owned'
+
+
+def install_icon(app_home, backup):
+    destination = Path(app_home) / 'assets/freehand'
+    if destination.exists() and not (destination / OWNED_MARKER).is_file():
+        raise ValueError(f'{destination}: refusing to overwrite unowned assets')
+    files = [file for file in ASSET_SOURCE.iterdir() if file.is_file()]
+    changed = [file for file in files if not (destination / file.name).is_file()
+               or (destination / file.name).read_bytes() != file.read_bytes()]
+    if not changed:
+        return False
+    if destination.exists():
+        shutil.copytree(destination, backup / 'freehand-assets')
+    destination.mkdir(parents=True, exist_ok=True)
+    for source in changed:
+        shutil.copy2(source, destination / source.name)
+    (destination / OWNED_MARKER).write_text('herdr-code-search\n')
+    return True
 
 
 def read_object(path):
@@ -63,6 +85,10 @@ def install_freehand(app_home, backup_dir, user_home=None):
         raise ValueError('programs.freehand must be a JSON object')
     for key, value in PROGRAM.items():
         entry.setdefault(key, value)
+    # A personal icon keeps its own tint/tile settings.
+    if 'icon' not in entry or entry['icon'] == ICON_PATH:
+        for key, value in ICON_STYLE.items():
+            entry.setdefault(key, value)
     entries = hooks.get('on_session_start', [])
     if isinstance(entries, (str, dict)):
         entries = [entries]
@@ -73,6 +99,8 @@ def install_freehand(app_home, backup_dir, user_home=None):
                for item in entries):
         hooks['on_session_start'] = entries + [SESSION_HOOK]
     backup = Path(backup_dir)
-    changed = write_config(config_path, config, original_config, backup / 'freehand-config.json')
+    # Publish the image before programs.json points at it; refuse third-party files.
+    changed = install_icon(app_home, backup) if entry.get('icon') == ICON_PATH else False
+    changed |= write_config(config_path, config, original_config, backup / 'freehand-config.json')
     changed |= write_config(programs_path, programs, original_programs, backup / 'programs.json')
     return changed
