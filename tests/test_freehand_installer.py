@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.freehand_installer import ICON_STYLE, SESSION_HOOK, install_freehand
+from scripts.freehand_installer import ICON_STYLE, install_freehand
 
 
 class FreehandInstallerTests(unittest.TestCase):
@@ -18,39 +18,40 @@ class FreehandInstallerTests(unittest.TestCase):
             original = {'model': 'custom', 'hooks': {'on_session_start': 'echo user', 'post_turn': ['echo done']}}
             config.write_text(json.dumps(original))
             programs.write_text(json.dumps({'programs': {'freehand': {'name': 'My Freehand', 'run': ['my-freehand']}, 'custom': {'name': 'Custom'}}, 'shells': ['nu']}))
-            self.assertTrue(install_freehand(app, home / 'backup', home))
+            self.assertTrue(install_freehand(app, home / 'backup'))
             result = json.loads(config.read_text())
-            self.assertEqual(result['hooks']['on_session_start'], ['echo user', SESSION_HOOK])
+            self.assertEqual(result, original)
             self.assertEqual(result['hooks']['post_turn'], original['hooks']['post_turn'])
             self.assertEqual(result['model'], 'custom')
-            self.assertEqual(json.loads((home / 'backup/freehand-config.json').read_text()), original)
+            self.assertFalse((home / 'backup/freehand-config.json').exists())
             self.assertEqual(json.loads(programs.read_text())['programs']['freehand']['run'], ['my-freehand'])
             before = config.stat().st_mtime_ns, programs.stat().st_mtime_ns
-            self.assertFalse(install_freehand(app, home / 'backup2', home))
+            self.assertFalse(install_freehand(app, home / 'backup2'))
             self.assertEqual(before, (config.stat().st_mtime_ns, programs.stat().st_mtime_ns))
             self.assertFalse((home / 'backup2').exists())
 
-    def test_invalid_config_does_not_partially_install(self):
-        for value in ['[]', '{bad', '{"hooks": []}', '{"hooks":{"on_session_start":false}}']:
+    def test_invalid_programs_do_not_partially_install(self):
+        for value in ['[]', '{bad', '{"programs": []}', '{"programs":{"freehand":false}}']:
             with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
                 home = Path(temporary)
-                (home / '.freehand').mkdir()
-                config = home / '.freehand/config.json'
+                app = home / 'app'
+                app.mkdir()
+                config = app / 'programs.json'
                 config.write_text(value)
                 with self.assertRaises(ValueError):
-                    install_freehand(home / 'app', home / 'backup', home)
+                    install_freehand(app, home / 'backup')
                 self.assertEqual(config.read_text(), value)
-                self.assertFalse((home / 'app/programs.json').exists())
+                self.assertFalse((app / 'assets').exists())
 
-    def test_new_install_and_object_hook(self):
+    def test_new_install_preserves_freehand_config(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
             (home / '.freehand').mkdir()
             config = home / '.freehand/config.json'
             user_hook = {'command': 'echo user', 'timeout_s': 5}
             config.write_text(json.dumps({'hooks': {'on_session_start': user_hook}}))
-            install_freehand(home / 'app', home / 'backup', home)
-            self.assertEqual(json.loads(config.read_text())['hooks']['on_session_start'], [user_hook, SESSION_HOOK])
+            install_freehand(home / 'app', home / 'backup')
+            self.assertEqual(json.loads(config.read_text())['hooks']['on_session_start'], user_hook)
             self.assertEqual(json.loads((home / 'app/programs.json').read_text())['programs']['freehand'], {'name': 'Freehand', 'run': ['freehand'], **ICON_STYLE})
             self.assertTrue((home / 'app' / ICON_STYLE['icon']).is_file())
 
@@ -62,12 +63,12 @@ class FreehandInstallerTests(unittest.TestCase):
             assets.mkdir(parents=True)
             (assets / 'freehand.svg').write_text('third-party')
             with self.assertRaisesRegex(ValueError, 'unowned assets'):
-                install_freehand(app, home / 'backup', home)
+                install_freehand(app, home / 'backup')
             self.assertFalse((home / '.freehand/config.json').exists())
             self.assertFalse((app / 'programs.json').exists())
             custom = {'name': 'Freehand', 'run': ['freehand'], 'icon': 'my.svg', 'tint': True}
             (app / 'programs.json').write_text(json.dumps({'programs': {'freehand': custom}}))
-            install_freehand(app, home / 'backup', home)
+            install_freehand(app, home / 'backup')
             self.assertEqual(json.loads((app / 'programs.json').read_text())['programs']['freehand'], custom)
             self.assertEqual((assets / 'freehand.svg').read_text(), 'third-party')
 

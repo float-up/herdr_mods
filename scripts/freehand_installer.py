@@ -1,4 +1,4 @@
-"""Minimal Freehand recognition using its user-level session-start hook."""
+"""Register Freehand's program name and icon without changing its configuration."""
 import copy
 import json
 import os
@@ -7,14 +7,6 @@ import shutil
 import tempfile
 
 
-# Hook stdout is captured by Freehand; the report must go to its controlling TTY.
-# No status guessing, polling, wrapper process, or changes to the Freehand package.
-SESSION_HOOK = {
-    'command': 'if [ -n "${HC_TERMINAL_ID:-}" ]; then '
-               "printf '\\033]7501;app=freehand:state=idle\\007' "
-               '> /dev/tty 2>/dev/null || :; fi',
-    'timeout_s': 2,
-}
 PROGRAM = {'name': 'Freehand', 'run': ['freehand']}
 ICON_PATH = 'assets/freehand/freehand.svg'
 ICON_STYLE = {'icon': ICON_PATH, 'tint': False, 'tile': '#1c1d21', 'color': '#ffffff'}
@@ -67,19 +59,13 @@ def write_config(path, data, original, backup):
     return True
 
 
-def install_freehand(app_home, backup_dir, user_home=None):
-    user_home = Path(user_home) if user_home is not None else Path.home()
+def install_freehand(app_home, backup_dir):
     programs_path = Path(app_home) / 'programs.json'
-    config_path = user_home / '.freehand/config.json'
-    # Validate both before writing either; preserve unrelated and custom entries.
     original_programs = read_object(programs_path)
-    original_config = read_object(config_path)
     programs = copy.deepcopy(original_programs)
-    config = copy.deepcopy(original_config)
     table = programs.setdefault('programs', {})
-    hooks = config.setdefault('hooks', {})
-    if not isinstance(table, dict) or not isinstance(hooks, dict):
-        raise ValueError('programs and hooks must be JSON objects')
+    if not isinstance(table, dict):
+        raise ValueError('programs must be a JSON object')
     entry = table.setdefault('freehand', {})
     if not isinstance(entry, dict):
         raise ValueError('programs.freehand must be a JSON object')
@@ -89,18 +75,8 @@ def install_freehand(app_home, backup_dir, user_home=None):
     if 'icon' not in entry or entry['icon'] == ICON_PATH:
         for key, value in ICON_STYLE.items():
             entry.setdefault(key, value)
-    entries = hooks.get('on_session_start', [])
-    if isinstance(entries, (str, dict)):
-        entries = [entries]
-    if not isinstance(entries, list):
-        raise ValueError('hooks.on_session_start must be a string, object or list')
-    if not any(item == SESSION_HOOK['command'] or
-               isinstance(item, dict) and item.get('command') == SESSION_HOOK['command']
-               for item in entries):
-        hooks['on_session_start'] = entries + [SESSION_HOOK]
     backup = Path(backup_dir)
     # Publish the image before programs.json points at it; refuse third-party files.
     changed = install_icon(app_home, backup) if entry.get('icon') == ICON_PATH else False
-    changed |= write_config(config_path, config, original_config, backup / 'freehand-config.json')
     changed |= write_config(programs_path, programs, original_programs, backup / 'programs.json')
     return changed
