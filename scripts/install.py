@@ -12,6 +12,7 @@ from agy_hooks_installer import sync_agy_hooks
 from chrome_patch import patch_chrome
 from cli_installer import sync_cli
 from codex_copy_installer import sync_codex_copy
+from freehand_installer import install_freehand
 from keys_installer import install_keys
 from picker_patch import patch_picker
 from spaces_patch import patch_spaces
@@ -31,7 +32,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'theme'], help='Install the selected module (or theme) without touching unrelated modules or keys.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -69,6 +70,12 @@ source = repo_root / "mods" / "code-search"
 editor_source = repo_root / "mods" / "code-search-files"
 router_source = editor_source / "editor-router.js"
 home = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
+if cli_args.only == 'freehand':
+    backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    changed = install_freehand(home, backup)
+    print('Freehand recognition: ' + ('installed; backup: ' + str(backup) if changed else 'already installed'))
+    raise SystemExit(0)
+
 if cli_args.only == 'theme':
     backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     backup.mkdir(parents=True, exist_ok=True)
@@ -143,6 +150,7 @@ destination = home / "mods/code-search"
 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 backup = home / "code-search-backups" / stamp
 backup.mkdir(parents=True)
+install_freehand(home, backup)
 # Herdr rebuilds its keymap when keys.json changes, dropping cx.bind_keys.
 # Apply keys before the checked module copies; code-search-files initializes after it.
 install_keys(home, backup)
