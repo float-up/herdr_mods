@@ -21,6 +21,62 @@ export function relativeToRoot(root, absolutePath) {
   return absolutePath;
 }
 
+/**
+ * Returns relative ancestor folder paths (shallowest -> deepest) from `root` to
+ * `absolutePath`, `[]` if `absolutePath` is a direct child of `root`, or `null`
+ * if `absolutePath` is not strictly inside `root`.
+ */
+export function ancestorFolders(root, absolutePath) {
+  if (typeof root !== 'string' || typeof absolutePath !== 'string' || !root || !absolutePath) return null;
+  const normRoot = root === '/' ? '/' : root.replace(/\/+$/, '');
+  const normAbs = absolutePath === '/' ? '/' : absolutePath.replace(/\/+$/, '');
+  let rel;
+  if (normRoot === '/') {
+    if (!normAbs.startsWith('/') || normAbs === '/') return null;
+    rel = normAbs.slice(1);
+  } else {
+    if (!normAbs.startsWith(`${normRoot}/`)) return null;
+    rel = normAbs.slice(normRoot.length + 1);
+  }
+  const parts = rel.split('/').filter(Boolean);
+  if (parts.length <= 1) return [];
+  const folders = [];
+  for (let i = 0; i < parts.length - 1; i++) {
+    folders.push(i === 0 ? parts[0] : `${folders[i - 1]}/${parts[i]}`);
+  }
+  return folders;
+}
+
+/**
+ * Computes the 0-based rendered row index of `targetAbsolutePath` in the same
+ * pre-order traversal used by `treeRows()`, or `-1` if not currently visible.
+ */
+export function findTreeRowIndex(entriesMap, expandedSet, root, targetAbsolutePath) {
+  if (!entriesMap || !root || !targetAbsolutePath) return -1;
+  const normTarget = targetAbsolutePath === '/' ? '/' : targetAbsolutePath.replace(/\/+$/, '');
+  let count = 0;
+  let found = -1;
+  const walk = (prefix, depth) => {
+    if (found >= 0 || count >= TOTAL_ENTRIES_LIMIT || depth > 40) return;
+    for (const entry of entriesMap.get(prefix) ?? []) {
+      if (found >= 0 || count >= TOTAL_ENTRIES_LIMIT) break;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const abs = under(root, rel);
+      const normAbs = abs === '/' ? '/' : abs.replace(/\/+$/, '');
+      if (normAbs === normTarget) {
+        found = count;
+        return;
+      }
+      count++;
+      if (entry.dir && expandedSet?.has(rel)) {
+        walk(rel, depth + 1);
+      }
+    }
+  };
+  walk('', 0);
+  return found;
+}
+
 const scans = globalThis[Symbol.for('herdr.repoStatus.v2')] ??= new Map();
 
 export async function sharedRepoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current, { exec, window }) {
