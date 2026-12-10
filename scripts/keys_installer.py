@@ -94,7 +94,7 @@ def install_keys(home, backup):
         print('Shortcut skipped: cmd-w already customized in mod:scratch-terminal')
     else:
         scratch_mod_keys['cmd-w'] = 'scratch-terminal.close'
-    # Inside the standalone editor mod, route ⌘F / ⌘G / F3 / Esc / ⌘S / ⌘W directly to code-search-files.
+    # Inside the standalone editor mod, route ⌘F / ⌘G / F3 / Esc / ⌘S / ⌘W / ⌘L directly to code-search-files.
     files_mod_keys = keys.setdefault('mod:code-search-files', {})
     for key, value in (
         ('cmd-f', 'code-search-files.find'),
@@ -106,6 +106,7 @@ def install_keys(home, backup):
         ('cmd-s', 'code-search-files.save'),
         ('ctrl-s', 'code-search-files.save'),
         ('cmd-w', 'code-search-files.close-panel'),
+        ('cmd-l', 'code-search-files.copy-path'),
     ):
         if files_mod_keys.get(key, value) != value:
             print('Shortcut skipped:', key, 'already customized in mod:code-search-files')

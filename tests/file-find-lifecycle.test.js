@@ -15,10 +15,15 @@ const source = readFileSync(new URL('../mods/code-search-files/main.js', import.
   .replace(/^import[\s\S]*?;\n/gm, '')
   .replace('export default class SearchFiles', 'class SearchFiles');
 const actions = [];
+const notifications = [];
+const closedOverlays = [];
+let toastSeq = 0;
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
   View: class {}, ...find, ...router, ...explorer, ...drafts,
   buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
   run: (command, args) => actions.push({ command, args }),
+  notify: n => { const id = `toast-${++toastSeq}`; notifications.push({ id, ...n }); return id; },
+  closeOverlay: id => closedOverlays.push(id),
   focused: () => ({ tab: 't1', pane: 'p-ed' }),
   panes: () => [{ tab: 't1', pane: 'p1', terminal: 'term1' }, { tab: 't1', pane: 'p-ed', mod: 'code-search-files' }],
   spaces: () => [{ id: 's1', active: true, tabs: [{ id: 't1', active: true }] }],
@@ -225,4 +230,34 @@ test('native actions and mod commands share save/find/Escape guards', () => {
   f.view.file = null;
   assert.equal(f.view.handleCommand('find', f.cx), false);
   assert.deepEqual(calls, ['find', 'find', 'close', 'blame', 'save']);
+});
+
+test('copy-path copies active buffer absolute path, replaces prior toast, and ignores empty editor', () => {
+  notifications.length = 0;
+  closedOverlays.length = 0;
+  const copied = [];
+  const cx = { write_to_clipboard: text => copied.push(text) };
+  const view = new SearchFiles();
+  const b1 = { id: 'b1', path: '/repo/src/a.js', relPath: 'src/a.js', name: 'a.js', on: 'devbox' };
+  const b2 = { id: 'b2', path: '/repo/src/b.js', relPath: 'src/b.js', name: 'b.js', on: null };
+  Object.assign(view, { buffers: [b1, b2], activeBufferId: 'b1', copyToastId: null, blameMode: true });
+
+  assert.equal(view.handleCommand('code-search-files.copy-path', cx), true);
+  assert.deepEqual(copied, ['/repo/src/a.js']);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].title, '已复制路径');
+  assert.equal(notifications[0].body, '/repo/src/a.js');
+  assert.equal(notifications[0].level, 'success');
+
+  const firstToastId = notifications[0].id;
+  view.activeBufferId = 'b2';
+  assert.equal(view.handleCommand('copy-path', cx), true);
+  assert.deepEqual(copied, ['/repo/src/a.js', '/repo/src/b.js']);
+  assert.deepEqual(closedOverlays, [firstToastId]);
+  assert.equal(notifications[1].body, '/repo/src/b.js');
+
+  view.buffers = [];
+  view.activeBufferId = null;
+  assert.equal(view.handleCommand('copy-path', cx), false);
+  assert.equal(copied.length, 2);
 });

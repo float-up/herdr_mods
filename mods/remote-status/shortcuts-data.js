@@ -76,6 +76,11 @@ export function buildShortcutGroups(isMac = true) {
           desc: '支持本机与 SSH 远端原子保存、冲突检测与草稿恢复',
         },
         {
+          keys: key(mod, 'L'),
+          label: '复制当前文件路径',
+          desc: '复制当前打开文件的完整路径到剪贴板',
+        },
+        {
           keys: key(mod, 'W'),
           label: '关闭文件标签 / 窗格',
           desc: '多文件时关闭当前标签，最后一个时关闭编辑器并回终端',

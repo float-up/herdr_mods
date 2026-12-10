@@ -15,6 +15,7 @@
 | 查看 Git 改动（两栏独立 Tab） | 顶栏 **Changes** 按钮 / `⌘⇧G` / `Ctrl⇧G` | 查看 Git 改动 / Git Changes | `git-changes` + `git-tabs` |
 | 打开/切换文件浏览器 | `⌘⇧E` | 切换 Files 面板 / Toggle Files | `files-panel` |
 | 关闭文件标签 / 编辑器窗格 | 编辑器内 `⌘W`（多文件关当前标签，最后一个关窗格回终端） | — | `code-search-files` |
+| 复制当前文件路径 | 编辑器内 `⌘L`（复制完整路径到剪贴板） | — | `code-search-files` |
 | 编辑器当前文件内查找 | 正文内 `⌘F` / `Ctrl+F`；`Esc` 关闭 | 顶栏「查找」 | `code-search-files` |
 | 终端路径点击直开 | 终端内 `⌘ + Click` / `Ctrl + Click` 文件路径（含 `:行:列` 与 SSH 远端） | — | `code-search-files/link.js` |
 | 终端命令行直开编辑器 | `hopen <文件[:行[:列]]>` | — | `bin/hopen` + `git-tabs` |
@@ -48,7 +49,7 @@
 
 ### 4. 独立编辑器窗格 / 标签页、多文件编辑、逐行 Git Blame 与终端点击直开（`code-search-files` / `files-panel`）
 - **`code-search-files`**：已彻底解绑官方右侧 `files` 抽屉（不再克隆/修补 `upstream.js`，也不再强依赖特定布局节点），以 Herdr 原生 **Mod Pane（右侧分屏）** 或 **独立 Mod Tab** 运行；布局里的官方 **Files** 按钮恢复干净原版。
-  - **统一打开路由 & 多文件标签**：`⌘P`、`⌘⇧F`、`hopen`、`git-changes`「打开全文」与终端 `Cmd+Click` 统一在当前 Tab 右侧分屏打开编辑器；同一 Tab 再次打开其他文件时自动**复用已有编辑器窗格并新增文件标签**，不覆盖未保存文件。支持顶栏一键 `⤢` 原生 `pane.zoom` 放大、`↗` 弹出为独立标签页，以及可折叠的内置目录树（复用 Herdr `herdr.repoStatus.v2` 缓存，支持拖拽文件/目录路径直入终端 `drag_paths`）。
+  - **统一打开路由 & 多文件标签**：`⌘P`、`⌘⇧F`、`hopen`、`git-changes`「打开全文」与终端 `Cmd+Click` 统一在当前 Tab 右侧分屏打开编辑器；同一 Tab 再次打开其他文件时自动**复用已有编辑器窗格并新增文件标签**，不覆盖未保存文件。在编辑器内按 `⌘L` 可直接复制当前文件的完整路径并弹出提示。支持顶栏一键 `⤢` 原生 `pane.zoom` 放大、`↗` 弹出为独立标签页，以及可折叠的内置目录树（复用 Herdr `herdr.repoStatus.v2` 缓存，支持拖拽文件/目录路径直入终端 `drag_paths`）。
   - **终端 `Cmd+Click` 直开（`link.js`）**：接入 Herdr 原生 `link_handlers`，在本机与 SSH 远端终端中按住 `⌘`（Linux/Windows `Ctrl`）点击报错栈或路径（支持 `:行:列`、`#L行`、`~` 与相对路径），直接分屏打开并定位；图片、PDF、压缩包等二进制文件自动交回系统默认打开方式。
   - **当前文件内查找**：点击代码正文后按 `⌘F` / `Ctrl+F`，或点击顶栏「查找」，打开并聚焦搜索框，正文切换为保留文件语法配色的只读全文高亮视图（普通命中黄色背景/底线、当前命中橙色背景/底线）；`Esc` 回到原编辑器，保留未保存修改。焦点在终端时 `⌘F` 仍只打开终端搜索。支持大小写、全词、正则、会话内 50 条历史（`↑`/`↓`）与最多 5,000 个匹配。
   - **直接编辑、原子保存与本地草稿兜底（本机 + SSH 远端）**：打开文件即可编辑（支持软换行切换、`2 / 4` 空格缩进切换与原生 Markdown 语法着色），未保存时标签旁显示 `●` 并在顶栏出现 **`保存`**（`⌘S` / `Ctrl+S`）与 **`还原`**。本机走 `writeTextFile` CAS，SSH 远端走 `python3` 分片原子写入与 SHA-256 CAS 冲突检测；未保存修改同时自动备份到 `appHome()/data/code-editor/drafts.json`，即便误点原生窗格顶栏 `×` 也能在下次打开时一键恢复草稿。
