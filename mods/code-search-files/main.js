@@ -13,7 +13,7 @@ import {
 import {
   appHome, run, shared, setShared, spaces, panes, focused,
   readTextFile, writeTextFile, watchFolder, exec, theme, settings,
-  window, checking, nextCommand, props as modProps,
+  window, checking, nextCommand, props as modProps, notify, closeOverlay,
 } from 'herdr';
 import * as fs from 'fs/promises';
 import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
@@ -62,7 +62,7 @@ const FILES_SHORTCUTS = [
   ['cmd-f', 'find'], ['ctrl-f', 'find'],
   ['cmd-g', 'find-next'], ['f3', 'find-next'], ['shift-f3', 'find-prev'],
   ['escape', 'escape'], ['cmd-s', 'save'], ['ctrl-s', 'save'],
-  ['cmd-w', 'close-panel'],
+  ['cmd-w', 'close-panel'], ['cmd-l', 'copy-path'],
   ['alt-c', 'toggle-case'], ['alt-w', 'toggle-word'], ['alt-r', 'toggle-regex'],
 ];
 const FILES_COMMANDS = [...new Set(FILES_SHORTCUTS.map(([, command]) => command))];
@@ -232,6 +232,7 @@ export default class SearchFiles extends View {
     this.buffers = [];
     this.activeBufferId = null;
     this.pendingAction = null;
+    this.copyToastId = null;
     this.drafts = {};
     this.draftsLoaded = false;
 
@@ -457,6 +458,9 @@ export default class SearchFiles extends View {
       this.handleCloseShortcut(cx);
       return true;
     }
+    if (command === 'copy-path') {
+      return this.copyCurrentPath(cx);
+    }
     if (!this.file) return false;
     switch (command) {
       case 'find': this.openFind(cx); return true;
@@ -478,6 +482,28 @@ export default class SearchFiles extends View {
         return true;
       }
     }
+  }
+
+  copyCurrentPath(cx) {
+    const buf = this.activeBuffer();
+    const path = buf?.path || this._testFile || null;
+    if (!path || typeof cx?.write_to_clipboard !== 'function') return false;
+    cx.write_to_clipboard(path);
+    if (this.copyToastId) {
+      try { closeOverlay(this.copyToastId); } catch { /* ignore */ }
+      this.copyToastId = null;
+    }
+    try {
+      this.copyToastId = notify({
+        title: '已复制路径',
+        body: path,
+        level: 'success',
+        timeout: 1600,
+      });
+    } catch {
+      this.copyToastId = null;
+    }
+    return true;
   }
 
   handleCloseShortcut(cx) {
@@ -2320,7 +2346,7 @@ export default class SearchFiles extends View {
               .border_color(active ? alpha(p.blueFill, '77') : t.border)
               .bg(active ? t.background : t.chrome)
               .hover(s => s.when(!active, h => h.bg(t.hover)))
-              .tooltip(b.on ? `${b.on}:${b.path}` : b.path)
+              .tooltip(`${b.on ? `${b.on}:${b.path}` : b.path}\n⌘L 复制路径`)
               .on_click((_e, cx) => this.selectBuffer(b.id, cx))
               .child(div().min_w(0).truncate().text_size(11.5)
                 .text_color(active ? t.foreground : t.muted)
