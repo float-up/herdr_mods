@@ -15,6 +15,12 @@ from codex_copy_installer import sync_codex_copy
 from freehand_installer import install_freehand
 from keys_installer import install_keys
 from picker_patch import patch_picker
+from sheet_side_patch import (
+    patch_sheet_side_agents,
+    patch_sheet_side_main,
+    patch_sheet_side_menus,
+    patch_sheet_side_spaces,
+)
 from spaces_patch import patch_spaces
 from status_patch import patch_status
 from tabs_patch import patch_tabs
@@ -342,6 +348,7 @@ else:
 patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
 shutil.copy2(source.parent / 'session-agents/codex.svg', agents_mod / 'codex.svg')
+shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', agents_mod / 'machine-aliases.js')
 (agents_mod / 'main.js').write_text(patched_agents)
 subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
 
@@ -355,7 +362,7 @@ elif not (spaces_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(spaces_mod, backup / 'compact-spaces')
 patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
-for name in ('sizing.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
+for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
     shutil.copy2(source.parent / 'compact-spaces' / name, spaces_mod / name)
 (spaces_mod / 'main.js').write_text(patched_spaces)
 subprocess.run(['herdr-app', 'check', str(spaces_mod)], check=True)
@@ -385,6 +392,7 @@ else:
 patched_picker = patch_picker((picker_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', picker_mod / 'names.js')
 shutil.copy2(source.parent / 'smart-picker/tab-label.js', picker_mod / 'tab-label.js')
+shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', picker_mod / 'machine-aliases.js')
 (picker_mod / 'main.js').write_text(patched_picker)
 subprocess.run(['herdr-app', 'check', str(picker_mod)], check=True)
 
@@ -416,8 +424,28 @@ else:
 patched_status = patch_status((status_mod / 'upstream.js').read_text())
 for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg'):
     shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
+shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', status_mod / 'machine-aliases.js')
 (status_mod / 'main.js').write_text(patched_status)
 subprocess.run(['herdr-app', 'check', str(status_mod)], check=True)
+
+if (home / 'mods/sheet-side').exists():
+    sheet_side_mod = home / 'mods/sheet-side-aliases'
+    if not sheet_side_mod.exists():
+        subprocess.run(['herdr-app', 'do', 'mod.clone', json.dumps({'name': 'sheet-side', 'as': 'sheet-side-aliases'})], check=True)
+        for filename in ('main.js', 'spaces.js', 'menus.js', 'agents.js'):
+            shutil.copy2(sheet_side_mod / filename, sheet_side_mod / ('upstream-' + filename))
+        (sheet_side_mod / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+    elif not (sheet_side_mod / '.herdr-code-search-owned').exists():
+        raise SystemExit('sheet-side-aliases name already taken; refusing to overwrite')
+    else:
+        shutil.copytree(sheet_side_mod, backup / 'sheet-side-aliases')
+    for name in ('machine-aliases.js', 'machine-alias-dialog.js'):
+        shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
+    (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
+    (sheet_side_mod / 'spaces.js').write_text(patch_sheet_side_spaces((sheet_side_mod / 'upstream-spaces.js').read_text()))
+    (sheet_side_mod / 'menus.js').write_text(patch_sheet_side_menus((sheet_side_mod / 'upstream-menus.js').read_text()))
+    (sheet_side_mod / 'agents.js').write_text(patch_sheet_side_agents((sheet_side_mod / 'upstream-agents.js').read_text()))
+    subprocess.run(['herdr-app', 'check', str(sheet_side_mod)], check=True)
 
 files_mod = home / 'mods/code-search-files'
 files_source = editor_source
@@ -532,6 +560,21 @@ status_node = find(tree, 'status')
 if status_node and status_node.get('content', {}).get('mod') == 'workspace-status':
     status_node['content']['mod'] = 'remote-status'
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+
+if (home / 'mods/sheet-side-aliases').exists():
+    def replace_sheet_side(node):
+        changed = False
+        if isinstance(node, dict):
+            content = node.get('content')
+            if isinstance(content, dict) and content.get('mod') == 'sheet-side':
+                content['mod'] = 'sheet-side-aliases'
+                changed = True
+            for child in node.get('children', []):
+                if replace_sheet_side(child):
+                    changed = True
+        return changed
+    if replace_sheet_side(tree):
+        subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 panel_node = find(tree, 'panel')
 if panel_node and isinstance(panel_node.get('max'), (int, float)) and panel_node['max'] < 1200:

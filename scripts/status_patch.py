@@ -5,6 +5,7 @@ def patch_status(source):
     source = (
         'import { RemoteMetricsMonitor, renderRemoteMetrics } from "./monitor.js";\n'
         'import { renderShortcutsDialog } from "./shortcuts.js";\n'
+        'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
         + source
     )
 
@@ -13,7 +14,7 @@ def patch_status(source):
         raise ValueError('Installed workspace-status version is incompatible (herdr import missing)')
     source = source.replace(
         import_anchor,
-        'import { spaces, agents, theme, run, window, keys, openOverlay, props } from "herdr";\n',
+        'import { spaces, agents, theme, run, window, keys, openOverlay, props, shared } from "herdr";\n',
         1,
     )
 
@@ -67,7 +68,7 @@ def patch_status(source):
         raise ValueError('Installed workspace-status version is incompatible (status bar body missing)')
     source = source.replace(
         body_anchor,
-        '''      .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
+        '''      .child(label(space?.machine ? "server" : "monitor", machineDisplayName(space?.machine, shared("machine.aliases"))).tooltip(machineTooltipName(space?.machine, shared("machine.aliases"))))
       .when(Boolean(space?.machine), el => el.child(renderRemoteMetrics(this.metrics, space, t, cx)))
       .child(div().flex_1())
       .child(
