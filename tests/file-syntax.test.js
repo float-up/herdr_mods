@@ -54,3 +54,63 @@ test('search overlays keep syntax colors when a match crosses token boundaries',
   assert.ok(parts.some(p => p.kind === 'keyword'));
   assert.ok(parts.some(p => p.kind === 'number'));
 });
+
+test('markdown spans align with Herdr EditorState semantics including inline code in headings', () => {
+  const md = '# Title (`code-search`)\n\nSee [Herdr](https://herdr.dev) **bold `cmd`** *em* `inline`\n- item\n> quote\n';
+  const spans = syntaxSpans(md, 'README.md');
+  const byText = t => spans.find(s => md.slice(s.start, s.end) === t);
+  assert.equal(byText('# Title (')?.kind, 'heading');
+  assert.equal(byText('`code-search`')?.kind, 'code');
+  assert.equal(byText('`code-search`')?.bold, true);
+  assert.equal(byText('Herdr'), undefined);
+  assert.equal(byText('https://herdr.dev')?.kind, 'link');
+  assert.equal(byText('**bold ')?.kind, 'strong');
+  assert.equal(byText('`cmd`')?.kind, 'code');
+  assert.equal(byText('`cmd`')?.bold, true);
+  assert.equal(byText('*em*')?.kind, 'emphasis');
+  assert.equal(byText('`inline`')?.kind, 'code');
+  assert.equal(byText('-')?.kind, 'list');
+  assert.equal(byText('> quote')?.kind, 'quote');
+
+  const doc = buildFindDocument(md, undefined, 'README.md');
+  const headingParts = findLineParts(findDocumentLine(doc, 0), findMatches(md, 'code-search').matches, doc.syntax);
+  const codeHit = headingParts.find(p => p.text === 'code-search');
+  assert.equal(codeHit?.kind, 'code');
+  assert.equal(codeHit?.bold, true);
+  assert.equal(codeHit?.matchIndex, 0);
+});
+
+test('Python, C++, JS, JSON, and Bash token kinds match Herdr EditorState', () => {
+  const py = '"""Module docstring."""\ndef f(x: int):\n    s = """value"""\n    print(len(x))\n';
+  const pySpans = syntaxSpans(py, 'a.py');
+  assert.equal(pySpans.find(s => py.slice(s.start, s.end).startsWith('"""Module'))?.kind, 'comment');
+  assert.equal(pySpans.find(s => py.slice(s.start, s.end) === '"""value"""')?.kind, 'string');
+  assert.equal(pySpans.find(s => py.slice(s.start, s.end) === 'print')?.kind, 'function');
+  assert.equal(pySpans.find(s => py.slice(s.start, s.end) === 'int')?.kind, 'type');
+
+  const cpp = 'auto v = static_cast<float>(x);';
+  const cppSpans = syntaxSpans(cpp, 'a.cc');
+  assert.equal(cppSpans.find(s => cpp.slice(s.start, s.end) === 'static_cast')?.kind, 'keyword');
+
+  const js = 'import { View, Editor } from "gpui";\nclass Foo extends View { m() { return new Map(); } }\n';
+  const jsSpans = syntaxSpans(js, 'a.js');
+  assert.equal(jsSpans.find(s => js.slice(s.start, s.end) === 'Editor'), undefined);
+  assert.equal(jsSpans.find(s => js.slice(s.start, s.end) === 'Map'), undefined);
+  assert.equal(jsSpans.find(s => js.slice(s.start, s.end) === 'Foo')?.kind, 'type');
+  assert.equal(jsSpans.find(s => js.slice(s.start, s.end) === 'View' && s.start > 40)?.kind, 'type');
+
+  const json = '{"ok": true, "empty": null}';
+  const jsonSpans = syntaxSpans(json, 'a.json');
+  assert.equal(jsonSpans.find(s => json.slice(s.start, s.end) === 'true')?.kind, 'constant');
+  assert.equal(jsonSpans.find(s => json.slice(s.start, s.end) === 'null')?.kind, 'constant');
+
+  const sh = '#!/bin/bash\necho hi\n';
+  const shSpans = syntaxSpans(sh, 'a.sh');
+  assert.equal(shSpans.find(s => sh.slice(s.start, s.end) === '#!/bin/bash')?.kind, 'comment');
+  assert.equal(shSpans.find(s => sh.slice(s.start, s.end) === 'echo')?.kind, 'function');
+
+  const palette = editorSyntax({ foreground: '#eee', dim: '#888', ansi1: '#1', ansi2: '#2', ansi3: '#3', ansi4: '#4', ansi5: '#5', ansi6: '#6' });
+  assert.equal(palette.boolean, '#6');
+  assert.equal(palette.operator, '#eee');
+  assert.equal(palette.punctuation, '#eee');
+});

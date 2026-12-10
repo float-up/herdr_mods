@@ -1450,7 +1450,12 @@ export default class SearchFiles extends View {
     if (!buf?.editor) return;
     buf.tabSize = buf.tabSize === 2 ? 4 : 2;
     try { buf.editor.set_tab_size(buf.tabSize, false); } catch { /* ignore */ }
-    buf.editor.focus();
+    if (this.findOpen) {
+      this.findDocument = null;
+      this.recomputeFind(cx, { skipNotify: true });
+    } else {
+      buf.editor.focus();
+    }
     cx.notify();
   }
 
@@ -1780,8 +1785,10 @@ export default class SearchFiles extends View {
   recomputeFind(cx, { text, jump = false, skipNotify = false } = {}) {
     this.cancelFindSearch();
     text ??= this.findDocument?.text ?? this.currentSearchText();
-    if (this.findOpen && this.findDocument?.text !== text) {
-      this.findDocument = buildFindDocument(text, this.lineOffsets, this.file);
+    const docPath = this.activeBuffer()?.path ?? this.file;
+    const tabSize = this.activeBuffer()?.tabSize ?? 4;
+    if (this.findOpen && (this.findDocument?.text !== text || this.findDocument?.tabSize !== tabSize)) {
+      this.findDocument = buildFindDocument(text, this.lineOffsets, docPath, tabSize);
       this.findViewRevision++;
     }
     const res = findMatches(text, this.findQuery, {
@@ -2088,9 +2095,9 @@ export default class SearchFiles extends View {
   findView(t, p, font, fontSize, widthPx, heightPx) {
     const doc = this.findDocument;
     if (!doc) return div().h(heightPx).p(12).text_color(t.dim).child('正在加载文件…');
-    const rowH = Math.ceil(fontSize * 1.75);
+    const rowH = Math.ceil(fontSize * 1.58);
     const charW = fontSize * 0.64;
-    const gutterW = Math.ceil(doc.gutterChars * charW) + 18;
+    const gutterW = Math.ceil(doc.gutterChars * charW) + 20;
     const width = Math.max(widthPx - 2, gutterW + doc.longest * charW + 40);
     const syntax = editorSyntax(t);
     return div().id('files-find-view').relative().w_full().h(heightPx).flex_none().overflow_hidden()
@@ -2102,14 +2109,16 @@ export default class SearchFiles extends View {
             range => Array.from({ length: range.end - range.start }, (_, offset) => {
               const i = range.start + offset;
               const line = findDocumentLine(doc, i);
-              const parts = findLineParts(line, this.findMatches, doc.syntax);
+              const parts = findLineParts(line, this.findMatches, doc.syntax, doc.tabSize);
               const selected = parts.some(part => part.matchIndex >= 0 && part.matchIndex === this.findIndex);
               return h_flex().w_full().h(rowH).items_center().bg(selected ? p.selectedBg : t.background)
-                .child(div().w(gutterW).h_full().flex_none().flex().items_center().justify_end().pr(8)
-                  .border_r(1).border_color(t.border).text_color(selected ? p.blue : t.dim).child(String(i + 1)))
-                .child(h_flex().h_full().items_center().pl(10).whitespace_nowrap()
+                .child(div().w(gutterW).h_full().flex_none().flex().items_center().justify_end().pr(12)
+                  .text_color(selected ? p.blue : t.dim).child(String(i + 1)))
+                .child(h_flex().h_full().items_center().pl(4).whitespace_nowrap()
                   .children(parts.map(part => div().flex_none()
                     .text_color(syntax[part.kind] ?? t.foreground)
+                    .when(part.kind === 'heading' || part.kind === 'strong' || Boolean(part.bold), el => el.font_bold())
+                    .when(part.kind === 'emphasis', el => el.italic())
                     .when(part.matchIndex >= 0, el => el
                       .bg(part.matchIndex === this.findIndex ? (p.dark ? '#68421c' : '#ffd49b') : (p.dark ? '#4b461c' : '#fff0a1'))
                       .border_b(2).border_color(part.matchIndex === this.findIndex ? '#ff9e43' : '#d4af28'))

@@ -43,3 +43,10 @@ test('zero-width matches remain visible, including at EOF, and clear with query'
   assert.deepEqual(findLineParts(findDocumentLine(doc, 0), []), [{ text: '😀', matchIndex: -1 }]);
   assert.deepEqual(findLineParts(findDocumentLine(doc, 1), []), []);
 });
+
+test('buildFindDocument and findLineParts respect custom tabSize', () => {
+  const doc = buildFindDocument('a\tb', undefined, '', 2);
+  assert.equal(doc.tabSize, 2);
+  const parts = findLineParts(findDocumentLine(doc, 0), [], [], doc.tabSize);
+  assert.equal(parts.map(p => p.text).join(''), 'a b');
+});
