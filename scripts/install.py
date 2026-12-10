@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from build_syntax import install_syntax
 from agents_patch import patch_agents
 from agy_hooks_installer import sync_agy_hooks
 from chrome_patch import patch_chrome
@@ -32,7 +33,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'code-search-files', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -94,14 +95,16 @@ if cli_args.only == 'theme':
     print('Installed themes: ' + ', '.join(p.name for p in installed_themes) + '; applied to layout ' + layout_name + '. Backup: ' + str(backup))
     raise SystemExit(0)
 
-if cli_args.only in ('file-search', 'code-search'):
+if cli_args.only in ('file-search', 'code-search', 'code-search-files'):
     # Stage and check both ends of the successful-open history contract before writing.
-    names = ('file-search', 'code-search-files') + (('code-search',) if cli_args.only == 'code-search' else ())
+    names = ('code-search-files',) if cli_args.only == 'code-search-files' else (
+        ('file-search', 'code-search-files') + (('code-search',) if cli_args.only == 'code-search' else ()))
     destinations = {name: home / 'mods' / name for name in names}
     for name, destination in destinations.items():
         if not (destination / '.herdr-code-search-owned').exists():
             raise SystemExit(f'{name} must already be installed and owned; run the full installer first')
     backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    install_syntax(home, backup)
     with tempfile.TemporaryDirectory(prefix='herdr-recent-files-') as tmp:
         for name, destination in destinations.items():
             bundle = Path(tmp) / name
@@ -435,6 +438,7 @@ if files_mod.exists():
     if not (files_mod / '.herdr-code-search-owned').exists():
         raise SystemExit('code-search-files name already taken; refusing to overwrite')
     shutil.copytree(files_mod, backup / 'code-search-files')
+install_syntax(home, backup)
 with tempfile.TemporaryDirectory(prefix='herdr-code-editor-') as temporary_bundle:
     bundle = Path(temporary_bundle)
     for file in files_source.iterdir():

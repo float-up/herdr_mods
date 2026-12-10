@@ -18,7 +18,9 @@ const actions = [];
 const notifications = [];
 const closedOverlays = [];
 let toastSeq = 0;
+let loadSyntaxImpl;
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
+  loadSyntax: (...args) => loadSyntaxImpl(...args),
   View: class {}, ...find, ...router, ...explorer, ...drafts,
   buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
   run: (command, args) => actions.push({ command, args }),
@@ -81,7 +83,7 @@ function fixture(text = 'alpha beta alpha') {
   const timers = [];
   let query = 'alpha', range = { start: 0, end: 0 }, reads = 0, inputFocus = 0;
   Object.assign(view, {
-    buffers: [], activeBufferId: null,
+    buffers: [], activeBufferId: null, prepareFindSyntax() {},
     file: 'test.txt', fileText: text, lineOffsets: buildLineOffsets(text), cursorLine: 1,
     openSerial: 1, findOpen: true, findQuery: query, findViewRevision: 0,
     findScroll: { scroll_to_item() {} }, findInput: {
@@ -260,4 +262,59 @@ test('copy-path copies active buffer absolute path, replaces prior toast, and ig
   view.activeBufferId = null;
   assert.equal(view.handleCommand('copy-path', cx), false);
   assert.equal(copied.length, 2);
+});
+
+function asyncSyntaxFixture() {
+  const f = fixture('const alpha = "alpha";');
+  delete f.view.prepareFindSyntax;
+  f.view.syntaxRequest = 0;
+  const jobs = [];
+  f.cx.spawn = fn => { const job = fn(f.cx); jobs.push(job); return job; };
+  return { ...f, jobs };
+}
+
+test('late syntax results cannot repaint a closed search or another file', async () => {
+  for (const close of [false, true]) {
+    const f = asyncSyntaxFixture();
+    let resolve;
+    loadSyntaxImpl = () => new Promise(r => { resolve = r; });
+    f.view.recomputeFind(f.cx);
+    const old = f.view.findDocument;
+    assert.equal(f.view.syntaxPending, true);
+    if (close) { f.view.code.focus = () => {}; f.view.closeFind(f.cx); }
+    else { f.view.file = 'other.js'; f.view.findDocument = null; }
+    resolve([{ start:0,end:5,kind:'keyword' }]);
+    await Promise.all(f.jobs);
+    assert.equal(old.syntax.length, 0);
+    assert.equal(f.view.findDocument, null);
+  }
+});
+
+test('syntax errors keep a visible error and never substitute approximate colors', async () => {
+  const f = asyncSyntaxFixture();
+  loadSyntaxImpl = async () => { throw new Error('missing helper'); };
+  f.view.recomputeFind(f.cx);
+  await Promise.all(f.jobs);
+  assert.equal(f.view.syntaxPending, false);
+  assert.equal(f.view.syntaxError, 'missing helper');
+  assert.equal(f.view.findDocument.syntax.length, 0);
+  assert.equal(f.view.findMatches.length, 2);
+});
+
+test('query changes reuse the in-flight native parse and keep its latest match position', async () => {
+  const f = asyncSyntaxFixture();
+  let resolve, calls = 0;
+  loadSyntaxImpl = () => { calls++; return new Promise(r => { resolve = r; }); };
+  f.view.recomputeFind(f.cx);
+  const doc=f.view.findDocument;
+  f.query('const');
+  f.view.handleFindInputChange(f.cx);
+  resolve([{start:0,end:5,kind:'keyword'}]);
+  await Promise.all(f.jobs);
+  assert.equal(calls,1);
+  assert.equal(f.view.findDocument,doc);
+  assert.equal(doc.syntax[0].kind,'keyword');
+  assert.equal(f.view.syntaxPending,false);
+  assert.equal(f.view.findQuery,'const');
+  assert.equal(f.range().start,0);
 });

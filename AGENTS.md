@@ -4,7 +4,7 @@
 
 ## 开发与安装
 
-- 面向 **Herdr App** 原生模块，本机安装，支持本机及 SSH Unix 远端；不是 TUI 插件或 VS Code 扩展。搜索远端需要 Python 3 与 rg，无 pip 包；Node 仅用于开发测试/语法包构建。
+- 面向 **Herdr App** 原生模块，本机安装，支持本机及 SSH Unix 远端；不是 TUI 插件或 VS Code 扩展。搜索远端需要 Python 3 与 rg，无 pip 包；Node 仅用于开发测试；本机安装时 Rust/Cargo 构建 Syntect 查找解析器，SSH 远端无新增依赖。
 - 低内存、响应快：按需执行、有界结果、可取消、虚拟列表；不要默认引入全仓索引、常驻搜索服务或代码同步。
 - 修改接口/UI 前，读取 `HERDR_APP_HOME`（默认 `~/.config/herdr-app`）下的 `AGENTS.md`、存在时的 `AGENTS.local.md`、相关 `herdr.d.ts` / `gpui-kit.d.ts` 以及涉及的官方模块源码。
 - 官方指南、类型、模块和布局可能在启动/升级时重写；**先克隆再扩展**。先改仓库源码，再由安装器同步，不只修安装目录。
@@ -18,6 +18,7 @@ python3 scripts/install.py                         # 全量安装并同步已连
 python3 scripts/install.py --skip-remote-cli       # 跳过远端 CLI 同步
 python3 scripts/install.py --sync-cli              # 仅同步 CLI 及相关 hooks/Codex 配置
 python3 scripts/install.py --only sticky-notes     # 另支持 scratch-close、file-search
+python3 scripts/install.py --only code-search-files # 仅更新编辑器及本机语法解析器
 python3 scripts/install.py --only code-search      # 同步 code-search、file-search 与 Files 集成
 ```
 
@@ -37,7 +38,7 @@ Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.j
 | 通知、完成信箱、资源监控、下载 | [mods/system-toast/](mods/system-toast/)、[mods/done-inbox/](mods/done-inbox/)、[mods/remote-status/](mods/remote-status/)、[mods/remote-download/](mods/remote-download/) |
 | 安装、官方模块补丁、CLI、测试 | [scripts/](scripts/)、[bin/](bin/)、[tests/](tests/) |
 
-`sidebar-chrome` 等克隆模块的入口由 `scripts/*_patch.py` 生成。修改对应补丁，不手工维护安装副本。语法包通过 `scripts/build_syntax.py` 重建，保留固定版本和许可证。
+`sidebar-chrome` 等克隆模块的入口由 `scripts/*_patch.py` 生成。修改对应补丁，不手工维护安装副本。语法解析器通过 `scripts/build_syntax.py` 重建并随安装器发布到 `appHome()/bin/herdr-syntax`，保留固定版本和许可证。查找与 EditorState 共用语言映射及创建时配色；解析器须与安装版 Herdr 的 Syntect 版本、语法库及 scope 优先级一致，禁止再用另一套 tokenizer 加颜色补丁近似。
 
 便签保存流程由 `mods/sticky-notes/persistence.js` 共享：原生 `main.js` 注入 Herdr 文件/索引接口，Web `server/notes.js` 注入 Node/SHA 接口。共享层不得导入 GPUI/Node 或访问全局文件系统。原生默认保存顺序与回退语义保持不变；Web 的旧文件保留、错误分类和索引格式由适配器决定。完整安装及 `--only sticky-notes` 均须打包该文件；无需运行时跨 mod 导入。重构验证使用临时 bundle，未经本次明确安装需求不覆盖运行中的原生模块。
 
@@ -69,7 +70,7 @@ Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.j
 - 编辑器默认可编辑、支持最多 16 个多文件缓冲标签与可折叠目录树（复用 `herdr.repoStatus.v2` 并支持 `drag_paths`）；rg UTF-8 字节列号转换为编辑器 UTF-16 偏移。`⌘⇧E` 在当前 Tab 打开带目录树的编辑器或切换目录树；编辑器内 `⌘W`（绑定 `mod:code-search-files` 与 `CodeSearchFiles` 上下文）多文件时关闭当前标签，单文件/无文件时关闭编辑器窗格并回终端，绝不误关含 Agent 的标签页，脏文件先确认；`close()` 250ms 窗口内把未保存修改写入 `appHome()/data/code-editor/drafts.json`（上限 16 份）兜底原生窗格 `×`。
 - 终端链接拦截由 `mods/code-search-files/link.js` + `link-model.js` 实现：本机仅处理宿主已校验的文本路径，SSH 远端经 3s `sh` 探测存在性与文件/目录类型，二进制/媒体后缀返回 `"pass"` 交回系统默认打开。
 - 本机保存用 `writeTextFile(path, text, expected)`；远端用同目录临时文件、SHA-256 CAS、权限/软链接保留与原子替换。冲突提供重新加载/强制覆盖；离开脏文件先确认。
-- 文件内查找基于已加载且含未保存修改的文本，最多 5,000 匹配，无新 worker。查找视图复用原编辑器与行偏移，仅为可见行生成搜索高亮；失焦编辑器选区不等于持久高亮。保留语法前景色，最多 60,000 span，文本变化才分词；处理 Tab/CRLF/零宽匹配，Esc 返回编辑器或原 Blame。防抖时清旧结果，Enter 先执行待查询。
+- 文件内查找基于已加载且含未保存修改的文本，最多 5,000 匹配，无新 worker。查找视图复用原编辑器与行偏移，仅为可见行生成搜索高亮；失焦编辑器选区不等于持久高亮。保留语法前景色，最多 60,000 span，文本变化才分词；本机一次性解析进程通过带随机令牌的 loopback 内存请求获取文本，处理完即退出，启动/读写/进程均有超时，不落盘、不常驻、不在远端启动；异步结果校验文档身份，加载/失败保留原编辑器。处理 Tab/CRLF/零宽匹配，Esc 返回编辑器或原 Blame。防抖时清旧结果，Enter 先执行待查询。
 - Blame 全文件有界（3,000 行 / 512 KiB），失败降级当前行按需加载；窄分屏打开整页 Blame 使用原生 `pane.zoom`，退出自动还原。Git 读取禁 optional locks/fsmonitor，diff 另禁 autoRefreshIndex；Changes 不引入常驻轮询。Changes 使用独立 Tab，保留来源 tab；分支 Diff 基于 merge-base，Untracked 单列，MM 在暂存/未暂存各自出现。
 
 ## 其他模块不可回退的行为

@@ -1,5 +1,4 @@
 import { buildLineOffsets, displayColumns } from './git-info.js';
-import { syntaxSpans } from './syntax.js';
 
 function expandTabs(text, column = 0, tabSize = 4) {
   const width = Math.max(1, Number(tabSize) || 4);
@@ -15,12 +14,13 @@ function expandTabs(text, column = 0, tabSize = 4) {
 }
 
 // Built once per text snapshot. Queries only change the bounded match array.
-export function buildFindDocument(text, offsets = buildLineOffsets(text), path = '', tabSize = 4) {
+export function buildFindDocument(text, offsets = buildLineOffsets(text), path = '', tabSize = 4, syntax = []) {
   const width = Math.max(1, Number(tabSize) || 4);
   const document = {
     text,
     offsets,
-    syntax: syntaxSpans(text, path),
+    syntax,
+    path,
     tabSize: width,
     longest: 0,
     gutterChars: Math.max(3, String(offsets.length).length),

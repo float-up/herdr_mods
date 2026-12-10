@@ -1,44 +1,40 @@
-"""Rebuild the vendored GPUI syntax tokenizer (development only; requires npm)."""
+"""Build the local Syntect tokenizer. Rust/Cargo is needed only at install/build time."""
 from pathlib import Path
+import argparse
 import shutil
 import subprocess
-import tarfile
-import tempfile
 
-VERSION = '11.11.1'
-BUNDLER = '0.25.0'
-LANGUAGES = (
-    'c', 'cpp', 'python', 'javascript', 'typescript', 'json', 'yaml', 'bash',
-    'go', 'rust', 'java', 'sql', 'xml', 'css', 'markdown', 'diff', 'ini',
-    'makefile', 'csharp', 'swift', 'dockerfile',
-)
-DEST = Path(__file__).resolve().parents[1] / 'mods/code-search-files'
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def main():
-    with tempfile.TemporaryDirectory(prefix='herdr-syntax-') as temporary:
-        work = Path(temporary)
-        subprocess.run(['npm', 'pack', f'highlight.js@{VERSION}', '--pack-destination', str(work), '--silent'], check=True)
-        with tarfile.open(work / f'highlight.js-{VERSION}.tgz') as archive:
-            for member in archive.getmembers():
-                if not member.isfile() or not member.name.startswith('package/') or '..' in Path(member.name).parts:
-                    continue
-                target = work / member.name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.extractfile(member) as source, target.open('wb') as output:
-                    shutil.copyfileobj(source, output)
-        entry = ["import hljs from './package/lib/core.js';"]
-        for i, language in enumerate(LANGUAGES):
-            entry += [f"import lang{i} from './package/lib/languages/{language}.js';",
-                      f"hljs.registerLanguage('{language}', lang{i});"]
-        entry.append('export default hljs;')
-        (work / 'entry.js').write_text('\n'.join(entry))
-        subprocess.run(['npx', '--yes', f'esbuild@{BUNDLER}', str(work / 'entry.js'), '--bundle', '--minify',
-                        '--platform=neutral', '--format=esm', '--target=es2020',
-                        f'--banner:js=// highlight.js {VERSION}; BSD-3-Clause. See syntax-LICENSE.txt. Rebuild: python3 scripts/build_syntax.py',
-                        f'--outfile={DEST / "syntax-vendor.js"}'], check=True)
-        shutil.copy2(work / 'package/LICENSE', DEST / 'syntax-LICENSE.txt')
+def build_syntax():
+    cargo = shutil.which('cargo')
+    if not cargo:
+        raise SystemExit('Building the native file-find tokenizer requires Rust/Cargo on this computer.')
+    subprocess.run([cargo, 'build', '--release', '--locked', '--manifest-path',
+                    str(ROOT / 'tools/syntax/Cargo.toml')], check=True)
+    return ROOT / 'tools/syntax/target/release/herdr-syntax'
+
+
+def install_syntax(home, backup):
+    # Validate ownership before compiling or touching the running installation.
+    destination = home / 'bin/herdr-syntax'
+    marker = home / 'bin/.herdr-syntax-owned'
+    if destination.exists() and not marker.exists():
+        raise SystemExit('herdr-syntax name already taken; refusing to overwrite')
+    binary = build_syntax()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        (backup / 'bin').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(destination, backup / 'bin/herdr-syntax')
+    staged = destination.with_name('.herdr-syntax.install')
+    shutil.copy2(binary, staged)
+    staged.chmod(0o755)
+    staged.replace(destination)
+    marker.write_text('herdr-code-search\n')
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+    print(build_syntax())

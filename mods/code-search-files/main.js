@@ -20,7 +20,8 @@ import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
 import { buildFindDocument, findDocumentLine, findLineParts } from './find-view.js';
-import { editorSyntax } from './syntax.js';
+import { editorSyntax, editorLanguageFor } from './syntax.js';
+import { loadSyntax } from './syntax-task.js';
 import {
   findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
 } from './find.js';
@@ -49,12 +50,6 @@ const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new M
 const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v1')] ??= new Set();
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
 const MAX_BUFFERS = 16;
-const EDITOR_LANG = {
-  ts: 'js', tsx: 'js', mts: 'js', cts: 'js', jsx: 'js', mjs: 'js', cjs: 'js',
-  h: 'cpp', hh: 'cpp', hpp: 'cpp', hxx: 'cpp', cc: 'cpp', cxx: 'cpp',
-  toml: 'yaml', jsonc: 'json', svelte: 'html', vue: 'html', mdx: 'markdown',
-};
-
 // EditorState and InputState add a deeper `Input` key context. Bind at that
 // depth too so native input::Search / input::Escape does not steal Cmd+F / Esc / Cmd+W.
 const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input) || (CodeSearchFiles > SearchKeywordHistory > Input)';
@@ -118,14 +113,6 @@ function heatColor(heat, p, t) {
 
 function bufferKey(on, absolutePath) {
   return `${on ?? ''}\0${normalizeAbsPath(absolutePath)}`;
-}
-
-function editorLanguageFor(path) {
-  const name = String(path ?? '').split('/').pop() ?? '';
-  const dot = name.lastIndexOf('.');
-  if (dot <= 0) return 'txt';
-  const ext = name.slice(dot + 1).toLowerCase();
-  return EDITOR_LANG[ext] ?? ext;
 }
 
 function createBuffer(req, root) {
@@ -255,6 +242,9 @@ export default class SearchFiles extends View {
     this.findInput = null;
     this.findDocument = null;
     this.findViewRevision = 0;
+    this.syntaxRequest = 0;
+    this.syntaxPending = false;
+    this.syntaxError = null;
     this.findScroll = VirtualListScrollHandle.new();
 
     if (checking()) return;
@@ -586,6 +576,7 @@ export default class SearchFiles extends View {
     this.findInput?.release();
     this.findInput = null;
     this.findDocument = null;
+    this.syntaxRequest++;
     this.findScroll.release();
     this.blameScroll.release();
     this.treeScroll?.release();
@@ -1032,9 +1023,10 @@ export default class SearchFiles extends View {
           readonly: false,
           value: text,
           font_family: settings().font_family,
+          font_size: Math.min(14, Math.max(11, Number(settings().font_size) || 12)),
           soft_wrap: buf.softWrap,
           tab_size: buf.tabSize,
-          syntax: editorSyntax(t),
+          syntax: (buf.syntaxPalette = editorSyntax(t)),
         });
         buf.editor.on('change', (_ev, cx) => this.handleBufferEditorChange(buf, cx));
         this.rememberQuickOpen(req, buf.path, buf.on);
@@ -1716,6 +1708,8 @@ export default class SearchFiles extends View {
     if (!this.findOpen) return;
     this.findOpen = false;
     this.findDocument = null;
+    this.syntaxRequest++;
+    this.syntaxPending = false;
     if (this.blameMode) this.blameHandle.focus();
     else if (this.code) this.code.focus();
     cx.notify();
@@ -1787,9 +1781,10 @@ export default class SearchFiles extends View {
     text ??= this.findDocument?.text ?? this.currentSearchText();
     const docPath = this.activeBuffer()?.path ?? this.file;
     const tabSize = this.activeBuffer()?.tabSize ?? 4;
-    if (this.findOpen && (this.findDocument?.text !== text || this.findDocument?.tabSize !== tabSize)) {
+    if (this.findOpen && (this.findDocument?.text !== text || this.findDocument?.tabSize !== tabSize || this.findDocument?.path !== docPath)) {
       this.findDocument = buildFindDocument(text, this.lineOffsets, docPath, tabSize);
       this.findViewRevision++;
+      this.prepareFindSyntax(cx);
     }
     const res = findMatches(text, this.findQuery, {
       caseSensitive: this.findCase,
@@ -1811,6 +1806,39 @@ export default class SearchFiles extends View {
       this.jumpToFindMatch(this.findIndex, cx);
     }
     if (!skipNotify) cx.notify();
+  }
+
+  prepareFindSyntax(cx) {
+    const doc = this.findDocument;
+    const buf = this.activeBuffer();
+    const cached = buf?.findSyntax;
+    this.syntaxError = null;
+    if (cached?.text === doc.text && cached.path === doc.path) {
+      doc.syntax = cached.spans;
+      this.syntaxPending = false;
+      return;
+    }
+    this.syntaxPending = true;
+    const request = ++this.syntaxRequest;
+    cx.spawn(async cx => {
+      const current = () => this.findOpen && this.findDocument === doc && this.syntaxRequest === request;
+      try {
+        const spans = await loadSyntax(doc.text, doc.path, cx, current);
+        if (!current() || !spans) return;
+        doc.syntax = spans;
+        if (buf) buf.findSyntax = { text: doc.text, path: doc.path, spans };
+      } catch (error) {
+        if (!current()) return;
+        this.syntaxError = String(error.message ?? error);
+      }
+      if (!current()) return;
+      this.syntaxPending = false;
+      this.findViewRevision++;
+      const match = this.findMatches[this.findIndex];
+      const line = match ? offsetToLine(this.lineOffsets, match.start) : this.cursorLine;
+      this.findScroll.scroll_to_item(Math.max(0, line - 1), 'center');
+      cx.notify();
+    });
   }
 
   stepFind(delta, cx) {
@@ -2037,7 +2065,7 @@ export default class SearchFiles extends View {
 
   findBar(t, p) {
     if (!this.findOpen || !this.findInput) return null;
-    const countText = this.findDebounceTimer ? '…' : formatMatchCount(this.findMatches, this.findIndex, {
+    const countText = this.syntaxError ? '高亮加载失败' : this.syntaxPending ? '加载高亮…' : this.findDebounceTimer ? '…' : formatMatchCount(this.findMatches, this.findIndex, {
       query: this.findQuery,
       truncated: this.findTruncated,
       error: this.findError,
@@ -2067,7 +2095,7 @@ export default class SearchFiles extends View {
       .child(optBtn('files-find-word', 'ab', this.findWord, '全词匹配 (Alt+W)', 'findWord'))
       .child(optBtn('files-find-regex', '.*', this.findRegex, '正则表达式 (Alt+R)', 'findRegex'))
       .when(Boolean(countText), el => el.child(div().id('files-find-count').flex_none().px(4)
-        .text_size(11).font_semibold()
+        .text_size(11).font_semibold().tooltip(this.syntaxError ?? '')
         .text_color(this.findError ? p.red : noHit ? p.amber : t.muted)
         .when(Boolean(this.findError), e => e.tooltip(this.findError))
         .child(countText)))
@@ -2099,7 +2127,7 @@ export default class SearchFiles extends View {
     const charW = fontSize * 0.64;
     const gutterW = Math.ceil(doc.gutterChars * charW) + 20;
     const width = Math.max(widthPx - 2, gutterW + doc.longest * charW + 40);
-    const syntax = editorSyntax(t);
+    const syntax = this.activeBuffer()?.syntaxPalette ?? editorSyntax(t);
     return div().id('files-find-view').relative().w_full().h(heightPx).flex_none().overflow_hidden()
       .font_family(font).text_size(fontSize)
       .child(div().id('files-find-x').w_full().h(heightPx).overflow_x_scrollbar()
@@ -2414,11 +2442,11 @@ export default class SearchFiles extends View {
             .when(!buf, e => e.child(v_flex().flex_1().items_center().justify_center().gap(6).p(20)
               .child(div().text_size(13).font_medium().text_color(t.muted).child('未打开文件'))
               .child(div().text_size(11.5).text_color(t.dim).child('从左侧目录树选择文件，或使用 ⌘P / ⌘⇧F / hopen / 终端 Cmd+点击打开'))))
-            .when(Boolean(buf) && this.findOpen, e => e.child(this.findView(t, p, font, fontSize, editorW, bodyH)))
-            .when(Boolean(buf) && !this.findOpen && !this.blameMode, e => e.child(buf.editor
+            .when(Boolean(buf) && this.findOpen && !this.syntaxPending && !this.syntaxError, e => e.child(this.findView(t, p, font, fontSize, editorW, bodyH)))
+            .when(Boolean(buf) && (!this.findOpen || this.syntaxPending || this.syntaxError) && !this.blameMode, e => e.child(buf.editor
               ? Editor.new(buf.editor).font_family(font).text_size(fontSize).flex_1().min_h(0)
               : div().flex_1().p(12).text_color(t.muted).child(buf.error || '正在加载文件…')))
-            .when(Boolean(buf) && !this.findOpen && this.blameMode, e => e.child(
+            .when(Boolean(buf) && (!this.findOpen || this.syntaxPending || this.syntaxError) && this.blameMode, e => e.child(
               div().id('files-blame-view').relative().w_full().h(bodyH).flex_none()
                 .overflow_hidden().font_family(font).text_size(fontSize).track_focus(this.blameHandle)
                 .on_key_down((event, cx) => {
