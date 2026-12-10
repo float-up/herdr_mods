@@ -5,6 +5,7 @@ import {
   MACHINE_ALIASES_SHARED_KEY,
   loadStoredMachineAliases,
   machineAliasOf,
+  machineCopyValue,
   normalizeMachineAliases,
   persistMachineAliases,
   setMachineAlias,
@@ -36,6 +37,8 @@ export function initMachineAliasDialog(dialogProps, cx) {
   const state = {
     machine,
     rawName,
+    copyValue: machineCopyValue(machine),
+    copied: false,
     currentAlias,
     overlayId,
     handle: cx.focus_handle(),
@@ -116,12 +119,40 @@ export function renderMachineAliasDialog(state, t) {
         .py(12)
         .gap(8)
         .child(
-          div()
-            .text_size(11.5)
-            .text_color(t.dim)
-            .truncate()
-            .tooltip(state.rawName)
-            .child(`原名：${state.rawName}`),
+          h_flex()
+            .id('machine-alias-raw-copy')
+            .px(6)
+            .py(3)
+            .mx(-6)
+            .gap(8)
+            .items_center()
+            .justify_between()
+            .rounded(5)
+            .cursor_pointer()
+            .hover(s => s.bg(t.hover))
+            .tooltip(`点击复制：${state.copyValue}`)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              cx.write_to_clipboard(state.copyValue);
+              state.copied = true;
+              cx.notify();
+            })
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .text_size(11.5)
+                .text_color(t.dim)
+                .truncate()
+                .child(`原名：${state.rawName}`),
+            )
+            .child(
+              div()
+                .flex_none()
+                .text_size(11)
+                .text_color(state.copied ? t.ansi2 : t.muted)
+                .child(state.copied ? '已复制' : '复制'),
+            ),
         )
         .child(
           h_flex()

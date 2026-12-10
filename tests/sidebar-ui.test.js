@@ -18,6 +18,7 @@ import {
   MACHINE_ALIASES_STORAGE_KEY,
   loadStoredMachineAliases,
   machineAliasOf,
+  machineCopyValue,
   machineDisplayName,
   machineTooltipName,
   persistMachineAliases,
@@ -112,4 +113,9 @@ test('machine alias helpers resolve remote and local aliases with fallback and p
   persistMachineAliases(aliases, storage);
   assert.ok(bag.has(MACHINE_ALIASES_STORAGE_KEY));
   assert.deepEqual(loadStoredMachineAliases(storage), { [LOCAL_MACHINE_KEY]: 'MacBook Pro' });
+
+  assert.equal(machineCopyValue('cloudide-ws17c5b57903324621'), 'ws17c5b57903324621');
+  assert.equal(machineCopyValue('CloudIDE-ws12345'), 'ws12345');
+  assert.equal(machineCopyValue('dev-box-01'), 'dev-box-01');
+  assert.equal(machineCopyValue(null), 'This computer');
 });

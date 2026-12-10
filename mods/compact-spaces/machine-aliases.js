@@ -38,6 +38,13 @@ export function machineTooltipName(machine, aliases, fallback = 'This computer')
   return raw;
 }
 
+export function machineCopyValue(machine, fallback = 'This computer') {
+  const raw = String(machine ?? '').trim();
+  if (!raw) return fallback;
+  const match = /^cloudide-(.+)$/i.exec(raw);
+  return match ? match[1] : raw;
+}
+
 export function setMachineAlias(aliases, machine, value) {
   const next = normalizeMachineAliases(aliases);
   const key = machineAliasKey(machine);
