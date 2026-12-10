@@ -2,8 +2,27 @@
 
 
 def patch_spaces(source):
-    source = 'import { compactSpacesHeight, spaceIconSpec, spaceDisplayName } from "./sizing.js";\n' + source
+    source = (
+        'import { compactSpacesHeight, spaceIconSpec, spaceDisplayName } from "./sizing.js";\n'
+        'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
+        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog } from "./machine-alias-dialog.js";\n'
+        + source
+    )
     edits = [
+        (
+            'import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";',
+            'import { spaces, machines, panes, run, openOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";',
+        ),
+        (
+            '  init(_props, cx) {\n',
+            '''  init(_props, cx) {
+    if (props()?.renameMachineDialog) {
+      this.aliasDialog = initMachineAliasDialog(props(), cx);
+      return;
+    }
+    readMachineAliases();
+''',
+        ),
         (
             'const rowHeight = ({ tree }) => (tree ? 28 : 30);',
             'const rowHeight = ({ tree }) => (tree ? 26 : 28);',
@@ -38,9 +57,18 @@ def patch_spaces(source):
             '''      const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
         .cursor_pointer().hover(s => s.bg(t.hover))''',
-            '''      const head = h_flex().id(`machine-${m ?? "local"}`).h(24).flex_none().px(collapsed ? 0 : 6).gap(6).items_center().rounded(6).text_size(11.5).text_color(t.dim)
-        .when(collapsed, el => el.w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
-        .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.muted))''',
+            '''      const aliases = readMachineAliases();
+      const displayName = machineDisplayName(m, aliases);
+      const tooltipName = machineTooltipName(m, aliases);
+      const head = h_flex().id(`machine-${m ?? "local"}`).h(24).flex_none().px(collapsed ? 0 : 6).gap(6).items_center().rounded(6).text_size(11.5).text_color(t.dim)
+        .when(collapsed, el => el.w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${tooltipName} needs a login: run ${login}. Click for Copy.` : m ? `${tooltipName} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : tooltipName))
+        .when(!collapsed, el => el.tooltip(`${tooltipName} · 右键设置别名`))
+        .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.muted))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "compact-spaces", kind: "dialog", width: 400, height: 186, props: { renameMachineDialog: true, machine: m ?? null } }); })''',
+        ),
+        (
+            '.when(!collapsed, el => el.child(div().flex_1().truncate().child(m ?? "This computer"))',
+            '.when(!collapsed, el => el.child(div().flex_1().truncate().child(displayName))',
         ),
         (
             '''          .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -57,6 +85,10 @@ def patch_spaces(source):
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))''',
             '''      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 7).gap(7).items_center().rounded(6)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))''',
+        ),
+        (
+            '.when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)',
+            '.when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${machineDisplayName(m, aliases, "this computer")}`)',
         ),
         (
             'const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];',
@@ -123,6 +155,10 @@ def patch_spaces(source):
           .when(!tree && iconSpec.kind === "svg", el => el.child(h_flex().w(16).flex_none().items_center().justify_center().child(svg(iconSpec.path).size(iconSpec.size).flex_none().text_color(on ? t.accent : t.dim))))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_size(12.5).when(on, el => el.font_medium().text_color(t.foreground)).when(!on, el => el.text_color(t.muted)).child(spaceDisplayName(w.name)))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),''',
+        ),
+        (
+            '  render() {\n    const t = theme();\n',
+            '  render() {\n    const t = theme();\n    if (props()?.renameMachineDialog) return renderMachineAliasDialog(this.aliasDialog, t);\n',
         ),
         (
             'const list = this.grouped(t, collapsed);',

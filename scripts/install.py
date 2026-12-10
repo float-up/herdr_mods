@@ -342,6 +342,7 @@ else:
 patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
 shutil.copy2(source.parent / 'session-agents/codex.svg', agents_mod / 'codex.svg')
+shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', agents_mod / 'machine-aliases.js')
 (agents_mod / 'main.js').write_text(patched_agents)
 subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
 
@@ -355,7 +356,7 @@ elif not (spaces_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(spaces_mod, backup / 'compact-spaces')
 patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
-for name in ('sizing.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
+for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
     shutil.copy2(source.parent / 'compact-spaces' / name, spaces_mod / name)
 (spaces_mod / 'main.js').write_text(patched_spaces)
 subprocess.run(['herdr-app', 'check', str(spaces_mod)], check=True)
@@ -385,6 +386,7 @@ else:
 patched_picker = patch_picker((picker_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', picker_mod / 'names.js')
 shutil.copy2(source.parent / 'smart-picker/tab-label.js', picker_mod / 'tab-label.js')
+shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', picker_mod / 'machine-aliases.js')
 (picker_mod / 'main.js').write_text(patched_picker)
 subprocess.run(['herdr-app', 'check', str(picker_mod)], check=True)
 
@@ -416,6 +418,7 @@ else:
 patched_status = patch_status((status_mod / 'upstream.js').read_text())
 for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg'):
     shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
+shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', status_mod / 'machine-aliases.js')
 (status_mod / 'main.js').write_text(patched_status)
 subprocess.run(['herdr-app', 'check', str(status_mod)], check=True)
 

@@ -2,7 +2,11 @@
 
 
 def patch_agents(source):
-    source = 'import { sessionLabel, agentIconPath } from "./names.js";\n' + source
+    source = (
+        'import { sessionLabel, agentIconPath } from "./names.js";\n'
+        'import { machineDisplayName } from "./machine-aliases.js";\n'
+        + source
+    )
     edits = [
         (
             '''function icon(p, size, color) {
@@ -101,7 +105,7 @@ def patch_agents(source):
         ),
         (
             '.when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))',
-            '.tooltip([name, a.space_name, machine].filter(Boolean).join(" · "))',
+            '.tooltip([name, a.space_name, machine ? machineDisplayName(machine, shared("machine.aliases")) : null].filter(Boolean).join(" · "))',
         ),
         (
             '.when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))',

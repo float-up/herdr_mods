@@ -13,6 +13,16 @@ import {
   SPACES_ROW_PX,
 } from '../mods/compact-spaces/sizing.js';
 import { buildShortcutGroups } from '../mods/remote-status/shortcuts-data.js';
+import {
+  LOCAL_MACHINE_KEY,
+  MACHINE_ALIASES_STORAGE_KEY,
+  loadStoredMachineAliases,
+  machineAliasOf,
+  machineDisplayName,
+  machineTooltipName,
+  persistMachineAliases,
+  setMachineAlias,
+} from '../mods/compact-spaces/machine-aliases.js';
 
 test('compactSpacesHeight accounts for machine dividers while staying within bounds', () => {
   assert.equal(compactSpacesHeight(0, false, 0), SPACES_MIN_PX);
@@ -73,4 +83,33 @@ test('buildShortcutGroups documents all key Herdr Mods shortcuts for macOS and n
   const linuxKeys = linuxGroups.flatMap(g => g.items.map(i => i.keys.join('+')));
   assert.ok(linuxKeys.includes('Ctrl+Shift+F'));
   assert.ok(linuxKeys.includes('Alt+Ctrl+P'));
+});
+
+test('machine alias helpers resolve remote and local aliases with fallback and persistence', () => {
+  let aliases = {};
+  aliases = setMachineAlias(aliases, 'cloudide-ws17c5b57903324621', '  研发机 A  ');
+  aliases = setMachineAlias(aliases, null, 'MacBook Pro');
+  assert.deepEqual(aliases, {
+    'cloudide-ws17c5b57903324621': '研发机 A',
+    [LOCAL_MACHINE_KEY]: 'MacBook Pro',
+  });
+  assert.equal(machineAliasOf('cloudide-ws17c5b57903324621', aliases), '研发机 A');
+  assert.equal(machineDisplayName('cloudide-ws17c5b57903324621', aliases), '研发机 A');
+  assert.equal(machineTooltipName('cloudide-ws17c5b57903324621', aliases), '研发机 A (cloudide-ws17c5b57903324621)');
+  assert.equal(machineDisplayName(null, aliases), 'MacBook Pro');
+  assert.equal(machineTooltipName(null, aliases), 'MacBook Pro (This computer)');
+  assert.equal(machineDisplayName('cloudide-other', aliases), 'cloudide-other');
+  assert.equal(machineTooltipName('cloudide-other', aliases), 'cloudide-other');
+
+  aliases = setMachineAlias(aliases, 'cloudide-ws17c5b57903324621', '   ');
+  assert.equal(machineDisplayName('cloudide-ws17c5b57903324621', aliases), 'cloudide-ws17c5b57903324621');
+
+  const bag = new Map();
+  const storage = {
+    getItem: key => bag.get(key) ?? null,
+    setItem: (key, val) => bag.set(key, val),
+  };
+  persistMachineAliases(aliases, storage);
+  assert.ok(bag.has(MACHINE_ALIASES_STORAGE_KEY));
+  assert.deepEqual(loadStoredMachineAliases(storage), { [LOCAL_MACHINE_KEY]: 'MacBook Pro' });
 });
