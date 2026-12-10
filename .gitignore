@@ -14,3 +14,6 @@ web/*profiles*.json
 mods/**/gpui-kit.d.ts
 mods/**/herdr.d.ts
 mods/**/jsconfig.json
+
+# Local native syntax tokenizer build outputs
+tools/syntax/target/

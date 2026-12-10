@@ -1,12 +1,12 @@
 import { buildLineOffsets, displayColumns } from './git-info.js';
-import { syntaxSpans } from './syntax.js';
 
-function expandTabs(text, column = 0) {
+function expandTabs(text, column = 0, tabSize = 4) {
+  const width = Math.max(1, Number(tabSize) || 4);
   const chunks = text.split('\t');
   let expanded = chunks[0];
   column += displayColumns(chunks[0]);
   for (const chunk of chunks.slice(1)) {
-    const spaces = 4 - column % 4;
+    const spaces = width - column % width;
     expanded += ' '.repeat(spaces) + chunk;
     column += spaces + displayColumns(chunk);
   }
@@ -14,10 +14,19 @@ function expandTabs(text, column = 0) {
 }
 
 // Built once per text snapshot. Queries only change the bounded match array.
-export function buildFindDocument(text, offsets = buildLineOffsets(text), path = '') {
-  const document = { text, offsets, syntax: syntaxSpans(text, path), longest: 0, gutterChars: Math.max(3, String(offsets.length).length) };
+export function buildFindDocument(text, offsets = buildLineOffsets(text), path = '', tabSize = 4, syntax = []) {
+  const width = Math.max(1, Number(tabSize) || 4);
+  const document = {
+    text,
+    offsets,
+    syntax,
+    path,
+    tabSize: width,
+    longest: 0,
+    gutterChars: Math.max(3, String(offsets.length).length),
+  };
   for (let i = 0; i < offsets.length; i++) {
-    document.longest = Math.max(document.longest, expandTabs(findDocumentLine(document, i).text).column);
+    document.longest = Math.max(document.longest, expandTabs(findDocumentLine(document, i).text, 0, width).column);
   }
   return document;
 }
@@ -32,7 +41,7 @@ export function findDocumentLine({ text, offsets }, index) {
 
 // Only visible lines are segmented. Binary search avoids rescanning all 5,000
 // matches for every virtual row; offsets stay in the original UTF-16 text.
-export function findLineParts(line, matches, syntax = []) {
+export function findLineParts(line, matches, syntax = [], tabSize = 4) {
   let lo = 0, hi = matches.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1, m = matches[mid];
@@ -47,11 +56,11 @@ export function findLineParts(line, matches, syntax = []) {
   }
   const parts = [];
   let cursor = line.start, column = 0;
-  const append = (text, matchIndex = -1, kind = null) => {
+  const append = (text, matchIndex = -1, kind = null, bold = false) => {
     if (!text) return;
-    const expanded = expandTabs(text, column);
+    const expanded = expandTabs(text, column, tabSize);
     column = expanded.column;
-    parts.push({ text: expanded.text, matchIndex, ...(kind ? { kind } : {}) });
+    parts.push({ text: expanded.text, matchIndex, ...(kind ? { kind } : {}), ...(bold ? { bold: true } : {}) });
   };
   const appendRange = (start, end, matchIndex = -1) => {
     while (start < end) {
@@ -59,7 +68,12 @@ export function findLineParts(line, matches, syntax = []) {
       const span = syntax[syntaxLo];
       const inside = span && span.start <= start;
       const next = Math.min(end, span ? inside ? span.end : span.start : end);
-      append(line.text.slice(start - line.start, next - line.start), matchIndex, inside ? span.kind : null);
+      append(
+        line.text.slice(start - line.start, next - line.start),
+        matchIndex,
+        inside ? span.kind : null,
+        Boolean(inside && span.bold),
+      );
       start = next;
     }
   };
