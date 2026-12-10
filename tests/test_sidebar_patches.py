@@ -8,6 +8,13 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from agents_patch import patch_agents
 from chrome_patch import patch_chrome
+from picker_patch import patch_picker
+from sheet_side_patch import (
+    patch_sheet_side_agents,
+    patch_sheet_side_main,
+    patch_sheet_side_menus,
+    patch_sheet_side_spaces,
+)
 from spaces_patch import patch_spaces
 from status_patch import patch_status
 
@@ -29,6 +36,9 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertNotIn("g.ahead > 0", patched)
         self.assertNotIn("g.behind > 0", patched)
         self.assertIn("compactSpacesHeight(list.length, collapsed, this.machineDividers ?? 0)", patched)
+        self.assertIn("renameMachineDialog", patched)
+        self.assertIn("machineDisplayName(m, aliases)", patched)
+        self.assertIn("machineTooltipName(m, aliases)", patched)
 
     def test_patch_agents_adds_space_group_dividers_and_aligns_font_size(self):
         upstream = HERDR_HOME / "mods/session-agents/upstream.js"
@@ -44,6 +54,7 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn('bg(t.dim + "48")', patched)
         self.assertIn(".text_size(12.5)", patched)
         self.assertIn("icon(a.program, 15, t.foreground)", patched)
+        self.assertIn('machineDisplayName(machine, shared("machine.aliases"))', patched)
 
     def test_patch_chrome_refines_sidebar_brand_and_footer(self):
         upstream = HERDR_HOME / "mods/workspace-chrome/main.js"
@@ -81,6 +92,48 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         with self.assertRaises(ValueError):
             patch_chrome(legacy.replace("const ready = div().size(6)", "const unknown = div().size(6)"))
 
+    def test_patch_chrome_supports_legacy_and_0_1_21_footer_variants(self):
+        button_line = 'return div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))'
+        header_block = '''    return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
+      .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed, el => el.pl(76))
+      .when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center().child(image("frame/welcome/herdr.png").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child("Herdr"))))
+      .when(!collapsed, el => el.child(this.button("search", svg("mods/sidebar-chrome/search.svg").size(15), () => run("mod.open", { name: "picker" }))))
+      // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.
+      .when(!(collapsed && window()?.platform === "macos"), el => el.child(this.button("sidebar-toggle", svg("mods/sidebar-chrome/sidebar.svg").size(15), toggleSidebar)));'''
+        row_block = '''      const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(8)
+        .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))
+        .text_color(dim ? t.dim : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+        .on_click(action).child(svg(`mods/sidebar-chrome/${icon}.svg`).size(14))
+        .when(!collapsed, el => el.child(label));'''
+        footer_tail = '      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(8).pt(4).pb(8).text_size(13)'
+
+        legacy_source = "\n".join([
+            button_line,
+            row_block,
+            "      const ready = div().size(6).rounded_full().bg(t.accent);",
+            footer_tail,
+            header_block,
+        ])
+        patched_legacy = patch_chrome(legacy_source)
+        self.assertIn("const ready = div().size(5.5).rounded_full().bg(t.accent);", patched_legacy)
+        self.assertIn(".py(5).gap(2).text_size(12.5)", patched_legacy)
+
+        v0121_source = "\n".join([
+            button_line,
+            row_block,
+            "      const { app, mode } = updates();",
+            "      const dot = div().size(6).rounded_full().bg(t.accent);",
+            footer_tail,
+            header_block,
+        ])
+        patched_v0121 = patch_chrome(v0121_source)
+        self.assertIn("const { app, mode } = updates();", patched_v0121)
+        self.assertIn("const dot = div().size(5.5).rounded_full().bg(t.accent);", patched_v0121)
+        self.assertIn(".py(5).gap(2).text_size(12.5)", patched_v0121)
+
+        with self.assertRaises(ValueError):
+            patch_chrome(button_line + "\n" + header_block)
+
     def test_patch_status_removes_branch_agents_and_adds_shortcuts_button(self):
         upstream = HERDR_HOME / "mods/workspace-status/main.js"
         if not upstream.is_file():
@@ -93,6 +146,30 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn('.child("Shortcuts")', patched)
         self.assertIn("shortcutsHelp: true", patched)
         self.assertIn("renderShortcutsDialog", patched)
+        self.assertIn('machineDisplayName(space?.machine, shared("machine.aliases"))', patched)
+
+    def test_patch_picker_displays_machine_aliases(self):
+        upstream = HERDR_HOME / "mods/picker/main.js"
+        if not upstream.is_file():
+            self.skipTest("Installed Herdr picker mod not found")
+        patched = patch_picker(upstream.read_text())
+        self.assertIn('machineDisplayName(r.machine, shared("machine.aliases"))', patched)
+
+    def test_patch_sheet_side_supports_machine_aliases(self):
+        sheet_side = HERDR_HOME / "mods/sheet-side"
+        if not (sheet_side / "main.js").is_file():
+            self.skipTest("Installed Herdr sheet-side mod not found")
+        patched_main = patch_sheet_side_main((sheet_side / "main.js").read_text())
+        patched_spaces = patch_sheet_side_spaces((sheet_side / "spaces.js").read_text())
+        patched_menus = patch_sheet_side_menus((sheet_side / "menus.js").read_text())
+        patched_agents = patch_sheet_side_agents((sheet_side / "agents.js").read_text())
+        self.assertIn("renameMachineDialog", patched_main)
+        self.assertIn("renderMachineAliasDialog", patched_main)
+        self.assertIn('mod: "sheet-side-aliases"', patched_main)
+        self.assertIn("renameMachineDialog", patched_spaces)
+        self.assertIn("machineDisplayName(m, aliases)", patched_spaces)
+        self.assertIn("machineDisplayName(name, readMachineAliases())", patched_menus)
+        self.assertIn("machineDisplayName(machine, readMachineAliases())", patched_agents)
 
 
 if __name__ == "__main__":

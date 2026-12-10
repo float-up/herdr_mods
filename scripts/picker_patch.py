@@ -2,7 +2,12 @@
 
 
 def patch_picker(source):
-    source = 'import { sessionLabel } from "./names.js";\nimport { describeTab } from "./tab-label.js";\n' + source
+    source = (
+        'import { sessionLabel } from "./names.js";\n'
+        'import { describeTab } from "./tab-label.js";\n'
+        'import { machineDisplayName } from "./machine-aliases.js";\n'
+        + source
+    )
     edits = [
         (
             'import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";',
@@ -57,6 +62,10 @@ def patch_picker(source):
         .filter((c) => !f || c.meta.searchText.includes(f));
       return { w, ctxs };
     });''',
+        ),
+        (
+            'const label = r.kind === "new" ? "new tab" : r.machine ? `new space on ${r.machine}` : "new space";',
+            'const label = r.kind === "new" ? "new tab" : r.machine ? `new space on ${machineDisplayName(r.machine, shared("machine.aliases"))}` : "new space";',
         ),
         (
             '''      const who = r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
