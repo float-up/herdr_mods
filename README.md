@@ -2,7 +2,7 @@
 
 原生 [Herdr App](https://herdr.dev/guide/) 增强模块集合，面向 SSH 远端机器和本机目录，提供代码文本搜索、快速打开文件、Files 面板联动与快捷键切换，以及支持实时会话标题的 Agents 侧边栏。
 
-已在 Herdr App 0.1.18、远端 core 0.1.22、Linux ripgrep 0.10.0 上验证。
+已在 Herdr App 0.1.21（兼容 0.1.18+）、远端 core 0.1.22、Linux ripgrep 0.10.0 上验证。
 
 新增独立 [Herdr Web 子项目](web/README.md)：Node.js 服务提供密钥登录，网页支持桌面 Chromium **全屏 + Keyboard Lock** 与普通窗口/手机受限模式，支持加密连接档案和独立远端部署，连接同一批本机/SSH 终端和 Agent。已包含现有 Spaces、Tabs、分屏、会话切换、断线重连，以及 Files 编辑/CAS 保存、代码/文件搜索、Git Changes、当前行 Blame 和按 Space 的便签；具体迁移边界见子项目说明。它不修改 App 的布局或焦点，不由 mod 安装器部署。
 

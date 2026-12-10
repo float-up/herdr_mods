@@ -369,6 +369,11 @@ elif not (chrome_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('sidebar-chrome name already taken; refusing to overwrite')
 else:
     shutil.copytree(chrome_mod, backup / 'sidebar-chrome')
+    shipped_chrome = home / 'mods/workspace-chrome/main.js'
+    if shipped_chrome.is_file():
+        refreshed_chrome = shipped_chrome.read_text().replace('mods/workspace-chrome/', 'mods/sidebar-chrome/')
+        patch_chrome(refreshed_chrome)
+        (chrome_mod / 'upstream.js').write_text(refreshed_chrome)
 patched_chrome = patch_chrome((chrome_mod / 'upstream.js').read_text())
 (chrome_mod / 'main.js').write_text(patched_chrome)
 subprocess.run(['herdr-app', 'check', str(chrome_mod)], check=True)
@@ -413,6 +418,11 @@ elif not (status_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('remote-status name already taken; refusing to overwrite')
 else:
     shutil.copytree(status_mod, backup / 'remote-status')
+    shipped_status = home / 'mods/workspace-status/main.js'
+    if shipped_status.is_file():
+        refreshed_status = shipped_status.read_text().replace('mods/workspace-status/', 'mods/remote-status/')
+        patch_status(refreshed_status)
+        (status_mod / 'upstream.js').write_text(refreshed_status)
 patched_status = patch_status((status_mod / 'upstream.js').read_text())
 for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg'):
     shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
