@@ -9,6 +9,12 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from agents_patch import patch_agents
 from chrome_patch import patch_chrome
 from picker_patch import patch_picker
+from sheet_side_patch import (
+    patch_sheet_side_agents,
+    patch_sheet_side_main,
+    patch_sheet_side_menus,
+    patch_sheet_side_spaces,
+)
 from spaces_patch import patch_spaces
 from status_patch import patch_status
 
@@ -122,6 +128,22 @@ class SidebarPatchTests(unittest.TestCase):
             self.skipTest("Installed Herdr picker mod not found")
         patched = patch_picker(upstream.read_text())
         self.assertIn('machineDisplayName(r.machine, shared("machine.aliases"))', patched)
+
+    def test_patch_sheet_side_supports_machine_aliases(self):
+        sheet_side = HERDR_HOME / "mods/sheet-side"
+        if not (sheet_side / "main.js").is_file():
+            self.skipTest("Installed Herdr sheet-side mod not found")
+        patched_main = patch_sheet_side_main((sheet_side / "main.js").read_text())
+        patched_spaces = patch_sheet_side_spaces((sheet_side / "spaces.js").read_text())
+        patched_menus = patch_sheet_side_menus((sheet_side / "menus.js").read_text())
+        patched_agents = patch_sheet_side_agents((sheet_side / "agents.js").read_text())
+        self.assertIn("renameMachineDialog", patched_main)
+        self.assertIn("renderMachineAliasDialog", patched_main)
+        self.assertIn('mod: "sheet-side-aliases"', patched_main)
+        self.assertIn("renameMachineDialog", patched_spaces)
+        self.assertIn("machineDisplayName(m, aliases)", patched_spaces)
+        self.assertIn("machineDisplayName(name, readMachineAliases())", patched_menus)
+        self.assertIn("machineDisplayName(machine, readMachineAliases())", patched_agents)
 
 
 if __name__ == "__main__":
