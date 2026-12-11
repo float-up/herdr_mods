@@ -164,3 +164,20 @@ test('downloadItem remote chunked transfer does not truncate growing files', asy
   assert.equal(res.size, 30);
   assert.deepEqual(partBuf, fullData);
 });
+
+test('concurrent downloads publish distinct complete files and preserve dangling symlinks', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-dl-concurrent-'));
+  try {
+    const destDir = path.join(tmp, 'out'); fs.mkdirSync(destDir);
+    fs.symlinkSync(path.join(tmp, 'missing'), path.join(destDir, 'same.txt'));
+    const results = await Promise.all(['first', 'second', 'third'].map(async (text, i) => {
+      const source = path.join(tmp, `${i}.txt`); fs.writeFileSync(source, text);
+      const result = await downloadItem({ item: { path: source, name: 'same.txt', kind: 'file' }, destDir, machine: null, exec: realExec });
+      assert.equal(fs.readFileSync(result.path, 'utf8'), text);
+      return result.path;
+    }));
+    assert.equal(new Set(results).size, 3);
+    assert.equal(fs.lstatSync(path.join(destDir, 'same.txt')).isSymbolicLink(), true);
+    assert.equal(fs.readdirSync(destDir).some(name => name.endsWith('.part')), false);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
