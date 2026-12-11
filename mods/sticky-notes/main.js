@@ -71,8 +71,13 @@ export default class StickyNotes extends View {
     this.indexText = await readTextFile(`${this.stateDir}/index.json`);
     const entries = parseIndex(this.indexText);
     const migrated = assignLegacySpace(entries, this.space);
-    const texts = await Promise.all(entries.map(entry => readTextFile(entry.path).catch(() => null)));
-    this.notes = entries.map((entry, i) => texts[i] == null ? null : { ...entry, text: texts[i], saved: texts[i] })
+    const texts = await Promise.all(entries.map(async entry => {
+      try { return { text: await readTextFile(entry.path) }; }
+      catch (error) { return { error: String(error) }; }
+    }));
+    this.notes = entries.map((entry, i) => texts[i].error
+      ? { ...entry, text: '', saved: null, unavailable: texts[i].error }
+      : texts[i].text == null ? null : { ...entry, text: texts[i].text, saved: texts[i].text })
       .filter(Boolean);
     const missing = entries.length - this.notes.length;
     // A draft survives a crash or forced quit while a note was open.
@@ -86,11 +91,13 @@ export default class StickyNotes extends View {
         assignLegacySpace([note], this.space);
         this.notes.push(note);
       }
-      if (note && draft.text !== note.text) { note.text = draft.text; await this.save(note); }
+      if (note && !note.unavailable && draft.text !== note.text) { note.text = draft.text; await this.save(note); }
     }
-    await this.clearDraft();
+    if (!this.notes.some(n => n.id === draft?.id && n.unavailable)) await this.clearDraft();
     if (missing || migrated) await this.writeIndex();
     if (missing) this.message = `${missing} 个便签文件已不在原位置，已从列表移除`;
+    const unavailable = this.notes.filter(n => n.unavailable).length;
+    if (unavailable) this.message = `${unavailable} 个便签暂不可读，已保留卡片；打开卡片可重试`;
   }
 
   newId() {
@@ -167,6 +174,26 @@ export default class StickyNotes extends View {
 
   openEditor(note, cx) {
     if (this.confirmDeleteId || this.deletingId) return;
+    if (note.unavailable) {
+      if (note.retrying) return;
+      note.retrying = true;
+      cx.spawn(async cx => {
+        try {
+          const text = await readTextFile(note.path);
+          if (text === null) throw new Error('文件仍不在原位置');
+          if (!this.notes.includes(note)) return;
+          note.text = note.saved = text;
+          let draft;
+          try { draft = JSON.parse(this.draftText); } catch { /* No draft. */ }
+          if (draft?.id === note.id && typeof draft.text === 'string') note.text = draft.text;
+          note.unavailable = null;
+          this.message = '';
+          this.openEditor(note, cx);
+        } catch (error) { this.message = `便签读取失败，可再次打开重试：${error}`; }
+        finally { note.retrying = false; cx.notify(); }
+      });
+      return;
+    }
     if (this.editing === note) return;
     if (this.editing) this.closeEditor(cx);
     this.editing = note;
@@ -340,8 +367,8 @@ export default class StickyNotes extends View {
 
   card(note, width, t, active, selected) {
     const color = COLORS[note.color % COLORS.length];
-    const title = firstLine(note.text) || '（空白便签）';
-    const body = previewBody(note.text);
+    const title = note.unavailable ? baseName(note.path) : firstLine(note.text) || '（空白便签）';
+    const body = note.unavailable ? '暂不可读 · 打开卡片重试' : previewBody(note.text);
     const highlighted = active || selected;
     const confirming = this.confirmDeleteId === note.id;
     return v_flex().id(`note-${note.id}`).w(width).h(CARD_HEIGHT).flex_none().overflow_hidden().rounded(10)
