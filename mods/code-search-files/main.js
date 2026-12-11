@@ -41,7 +41,7 @@ import {
   ancestorFolders, findTreeRowIndex, sharedRepoStatus, listDirectory,
 } from './explorer.js';
 import {
-  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey, readDraftFiles, persistDraftFiles,
+  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey, readDraftFiles, persistDraftFiles, MIGRATE_DRAFTS_PY,
 } from './drafts.js';
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
@@ -543,10 +543,23 @@ export default class SearchFiles extends View {
     return `${appHome()}/data/code-editor/drafts.json`;
   }
 
+  async readDraftManifest() {
+    const path = this.draftFilePath();
+    if (!await fs.exists(path)) return null;
+    let raw = await fs.readFile(path, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed.version !== 2 || Object.values(parsed.entries ?? {}).some(entry => entry?.draftText !== undefined)) {
+      const result = await exec('python3', ['-c', MIGRATE_DRAFTS_PY, `${appHome()}/data/code-editor`], { timeout: 5000 });
+      if (result.code !== 0) throw new Error(result.stderr || '无法迁移恢复草稿');
+      raw = await fs.readFile(path, 'utf8');
+    }
+    return raw;
+  }
+
   loadDraftStore(cx) {
     cx.spawn(async cx => {
       try {
-        const raw = await fs.readFile(this.draftFilePath(), 'utf8');
+        const raw = await this.readDraftManifest();
         const loaded = await readDraftFiles(JSON.parse(raw), file => fs.readFile(`${appHome()}/data/code-editor/entries/${file}`, 'utf8'));
         for (const [key, value] of this.draftChanges ?? []) {
           if (value === null) delete loaded[key]; else loaded[key] = value;
@@ -585,11 +598,12 @@ export default class SearchFiles extends View {
       const dir = `${appHome()}/data/code-editor`;
       await fs.mkdir(`${dir}/entries`, { recursive: true });
       await persistDraftFiles(this.draftChanges, {
-        read: async () => await fs.exists(this.draftFilePath()) ? fs.readFile(this.draftFilePath(), 'utf8') : null,
+        read: () => this.readDraftManifest(),
         write: (text, expected) => writeTextFile(this.draftFilePath(), text, expected),
         conflict: isLocalConflictError,
         token: () => editorToken(),
-        writeEntry: (file, text) => writeTextFile(`${dir}/entries/${file}`, text, null),
+        // Unique immutable payload: publish its name only after the write ends.
+        writeEntry: (file, text) => fs.writeFile(`${dir}/entries/${file}`, text),
         removeEntry: file => fs.unlink(`${dir}/entries/${file}`),
       });
     } catch { /* Keep pending edits for the next flush / close. */ }

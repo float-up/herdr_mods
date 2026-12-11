@@ -80,3 +80,20 @@ test('payload storage migrates legacy entries and writes only the changed large 
   const restored = await readDraftFiles(JSON.parse(disk), async file => files.get(file));
   assert.equal(restored[changed].draftText, 'latest');
 });
+
+test('native migration turns a large legacy store into a bounded manifest without losing payloads', async () => {
+  const { MIGRATE_DRAFTS_PY, readDraftFiles } = await import('../mods/code-search-files/drafts.js');
+  const fs = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const dir = await fs.mkdtemp(tmpdir() + '/herdr-draft-migrate-');
+  try {
+    const legacy = upsertDraft({}, null, '/large', 'a'.repeat(1024 * 1024), 'b'.repeat(1024 * 1024));
+    await fs.writeFile(dir + '/drafts.json', JSON.stringify(legacy));
+    execFileSync('python3', ['-c', MIGRATE_DRAFTS_PY, dir]);
+    const manifest = await fs.readFile(dir + '/drafts.json', 'utf8');
+    assert.ok(manifest.length < 1024);
+    const restored = await readDraftFiles(JSON.parse(manifest), file => fs.readFile(dir + '/entries/' + file, 'utf8'));
+    assert.deepEqual(restored, legacy);
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
