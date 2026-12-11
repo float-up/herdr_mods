@@ -4,7 +4,6 @@ export const POLL_INTERVAL_MS = 3000;
 export const COLD_FOLLOWUP_MS = 450;
 export const BACKOFF_INTERVAL_MS = 10000;
 export const EXEC_TIMEOUT_MS = 1800;
-const SHARED_OVERLAY_MIN_BYTES = 1024 ** 4; // 1 TiB
 
 export function shouldPollRemote(space, focusedInfo, win) {
   if (!space?.active || !space?.machine) return false;
@@ -107,11 +106,7 @@ export const PROBE_SCRIPT = [
   '[ -r /proc/stat ] && read -r pstat < /proc/stat 2>/dev/null && printf "pstat=%s\\n" "$pstat"',
   '[ -r /proc/meminfo ] && awk \'$1=="MemTotal:"||$1=="MemAvailable:"||$1=="MemFree:"||$1=="Buffers:"||$1=="Cached:"{gsub(":","",$1);printf "pm_%s=%s\\n",$1,$2}\' /proc/meminfo 2>/dev/null',
   'printf "ncpu=%s\\n" "$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"',
-  'if df_out=$(df -kPT "$dir" 2>/dev/null); then',
-  '  printf "%s\\n" "$df_out" | awk \'NR==2{m=$7; for(i=8;i<=NF;i++) m=m " " $i; printf "dftype=%s\\ndf=%s\\t%s\\t%s\\t%s\\t%s\\n",$2,$3,$4,$5,$6,m}\'',
-  'else',
-  '  df -kP "$dir" 2>/dev/null | awk \'NR==2{m=$6; for(i=7;i<=NF;i++) m=m " " $i; printf "df=%s\\t%s\\t%s\\t%s\\t%s\\n",$2,$3,$4,$5,m}\'',
-  'fi',
+  'df -kP "$dir" 2>/dev/null | awk \'NR==2{m=$6; for(i=7;i<=NF;i++) m=m " " $i; printf "df=%s\\t%s\\t%s\\t%s\\t%s\\n",$2,$3,$4,$5,m}\'',
 ].join('\n');
 
 function toNum(v) {
@@ -237,7 +232,7 @@ export function parseProbeOutput(stdout, fallbackNowMs = Date.now()) {
     };
   }
 
-  // Disk (from df -kPT / df -kP)
+  // Disk (from df -kP)
   let disk = null;
   if (kv.df) {
     const parts = kv.df.split('\t');
@@ -249,17 +244,12 @@ export function parseProbeOutput(stdout, fallbackNowMs = Date.now()) {
       const mount = parts[4];
       if (totalK && totalK > 0 && usedK !== null && availK !== null) {
         const pct = pctNum !== null ? pctNum : (usedK / totalK) * 100;
-        const total = totalK * 1024;
-        const fstype = kv.dftype || null;
-        const sharedOverlay = (fstype === 'overlay' || fstype === 'overlayfs') && total >= SHARED_OVERLAY_MIN_BYTES;
         disk = {
-          total,
+          total: totalK * 1024,
           used: usedK * 1024,
           avail: availK * 1024,
           pct: Math.min(100, Math.max(0, pct)),
           mount,
-          fstype,
-          sharedOverlay,
         };
       }
     }
@@ -320,12 +310,11 @@ export function formatMetricsSummary(snapshot, machine) {
   const cpuPct = snapshot?.cpuPct ?? null;
   const memPct = snapshot?.mem?.pct ?? null;
   const diskPct = snapshot?.disk?.pct ?? null;
-  const showDiskAvail = Boolean(snapshot?.disk?.sharedOverlay);
 
   const fmtPct = v => (v === null || v === undefined || !Number.isFinite(v) ? '—' : `${Math.round(v)}%`);
-  const availText = showDiskAvail ? formatBytes(snapshot.disk.avail) : null;
-  const diskText = showDiskAvail ? (availText === '—' ? '—' : `remain ${availText}`) : fmtPct(diskPct);
-  const diskLevel = showDiskAvail ? diskAvailLevel(snapshot.disk.avail) : metricLevel(diskPct);
+  const availText = snapshot?.disk ? formatBytes(snapshot.disk.avail) : '—';
+  const diskText = availText === '—' ? '—' : `remain ${availText}`;
+  const diskLevel = snapshot?.disk ? diskAvailLevel(snapshot.disk.avail) : 'normal';
   const items = [
     { key: 'cpu', label: 'CPU', text: fmtPct(cpuPct), level: metricLevel(cpuPct) },
     { key: 'mem', label: 'MEM', text: fmtPct(memPct), level: metricLevel(memPct) },
@@ -347,14 +336,7 @@ export function formatMetricsSummary(snapshot, machine) {
   }
   if (snapshot?.disk) {
     const d = snapshot.disk;
-    const fsNote = d.fstype === 'overlay' || d.fstype === 'overlayfs'
-      ? ` · ${d.fstype}，可能为宿主机共享盘`
-      : '';
-    if (showDiskAvail) {
-      lines.push(`磁盘：剩余 ${formatBytes(d.avail)}（已用 ${formatBytes(d.used)} / ${formatBytes(d.total)}，${fmtPct(diskPct)}，挂载 ${d.mount}${fsNote}）`);
-    } else {
-      lines.push(`磁盘：${fmtPct(diskPct)}（已用 ${formatBytes(d.used)} / ${formatBytes(d.total)}，剩余 ${formatBytes(d.avail)}，挂载 ${d.mount}${fsNote}）`);
-    }
+    lines.push(`磁盘：剩余 ${formatBytes(d.avail)}（已用 ${formatBytes(d.used)} / ${formatBytes(d.total)}，${fmtPct(diskPct)}，挂载 ${d.mount}）`);
   }
   if (snapshot?.error) {
     lines.push(`状态：${snapshot.error}`);

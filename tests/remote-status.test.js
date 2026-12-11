@@ -73,10 +73,11 @@ test('parseProbeOutput and computeCpuPercent handle cgroup v1 containers accurat
   assert.deepEqual(summary.items, [
     { key: 'cpu', label: 'CPU', text: '15%', level: 'normal' },
     { key: 'mem', label: 'MEM', text: '19%', level: 'normal' },
-    { key: 'disk', label: 'DISK', text: '83%', level: 'warn' },
+    { key: 'disk', label: 'DISK', text: 'remain 85.9G', level: 'warn' },
   ]);
   assert.match(summary.tooltip, /容器配额 48 核/);
   assert.match(summary.tooltip, /Working Set 24\.1G \/ 128G/);
+  assert.match(summary.tooltip, /磁盘：剩余 85\.9G/);
   assert.match(summary.tooltip, /\/workspace\/project/);
 });
 
@@ -162,7 +163,7 @@ test('parseProbeOutput prefers monotonic /proc/uptime over wall-clock ts', () =>
   assert.equal(s.timeNs, 1234560000000);
 });
 
-test('shared-host cgroup v2 sample, large overlay disk remaining display, and 3s refresh interval are formatted accurately', () => {
+test('shared-host cgroup v2 sample, remaining disk display, and 3s refresh interval are formatted accurately', () => {
   assert.equal(POLL_INTERVAL_MS, 3000);
   const s1 = parseProbeOutput([
     'up=27834190.00',
@@ -177,7 +178,6 @@ test('shared-host cgroup v2 sample, large overlay disk remaining display, and 3s
     'pm_MemTotal=2376812484',
     'pm_MemAvailable=1185623120',
     'ncpu=48',
-    'dftype=overlay',
     'df=3574859848\t2745421740\t647770476\t81%\t/',
   ].join('\n'));
   const s2 = parseProbeOutput([
@@ -194,7 +194,6 @@ test('shared-host cgroup v2 sample, large overlay disk remaining display, and 3s
     'pm_MemTotal=2376812484',
     'pm_MemAvailable=1185623120',
     'ncpu=48',
-    'dftype=overlay',
     'df=3574859848\t2745421740\t647770476\t81%\t/',
   ].join('\n'));
 
@@ -202,8 +201,6 @@ test('shared-host cgroup v2 sample, large overlay disk remaining display, and 3s
   assert.equal(s2.cpu.cores, 48);
   assert.equal(s2.mem.source, 'cgroup2');
   assert.equal(s2.mem.limit, 206158430208);
-  assert.equal(s2.disk.fstype, 'overlay');
-  assert.equal(s2.disk.sharedOverlay, true);
   assert.ok(Math.abs(computeCpuPercent(s1, s2) - 10) < 0.001);
 
   const summary = formatMetricsSummary(
@@ -217,19 +214,15 @@ test('shared-host cgroup v2 sample, large overlay disk remaining display, and 3s
   assert.match(summary.tooltip, /容器配额 48 核/);
   assert.match(summary.tooltip, /\/ 192G/);
   assert.match(summary.tooltip, /磁盘：剩余 618G/);
-  assert.match(summary.tooltip, /overlay，可能为宿主机共享盘/);
   assert.match(summary.tooltip, /每 3 秒刷新/);
   assert.match(PROBE_SCRIPT, /\/proc\/1\/cgroup/);
   assert.match(PROBE_SCRIPT, /\/proc\/self\/cgroup/);
 
-  // Smaller dedicated overlay volumes (< 1 TiB) keep percentage display.
-  const dedicatedOverlay = parseProbeOutput([
+  const smallDisk = parseProbeOutput([
     'cg=1',
     'ncpu=16',
-    'dftype=overlay',
     'df=263113732\t243599096\t19498252\t93%\t/',
   ].join('\n'));
-  assert.equal(dedicatedOverlay.disk.sharedOverlay, false);
-  const dedicatedSummary = formatMetricsSummary({ disk: dedicatedOverlay.disk }, 'devbox');
-  assert.deepEqual(dedicatedSummary.items[2], { key: 'disk', label: 'DISK', text: '93%', level: 'crit' });
+  const smallSummary = formatMetricsSummary({ disk: smallDisk.disk }, 'devbox');
+  assert.deepEqual(smallSummary.items[2], { key: 'disk', label: 'DISK', text: 'remain 18.6G', level: 'crit' });
 });
