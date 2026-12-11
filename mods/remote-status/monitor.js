@@ -10,6 +10,16 @@ function alpha(hex, aa) {
   return typeof hex === 'string' && hex.length === 7 ? hex + aa : hex;
 }
 
+function dimColor(hex, factor = 0.72) {
+  if (typeof hex !== 'string' || !hex.startsWith('#')) return hex;
+  if (hex.length === 7) return hex + Math.round(255 * factor).toString(16).padStart(2, '0');
+  if (hex.length === 9) {
+    const a = parseInt(hex.slice(7, 9), 16);
+    if (Number.isFinite(a)) return hex.slice(0, 7) + Math.round(a * factor).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
 function levelColor(level, t) {
   if (level === 'crit') return alpha(t.ansi1, 'e0');
   if (level === 'warn') return alpha(t.blocked ?? t.ansi3, 'd8');
@@ -178,5 +188,8 @@ export function renderRemoteMetrics(monitor, space, t, cx) {
     .children(items.map(item => h_flex().gap(4).items_center()
       .child(div().text_size(11).text_color(t.muted).child(item.label))
       .child(div().text_color(item.text === '—' ? t.muted : levelColor(item.level, t))
-        .child(item.text))));
+        .child(item.text))
+      .when(Boolean(item.suffix), d => d.child(
+        div().text_size(10.5).text_color(dimColor(t.muted, 0.72)).child(item.suffix),
+      ))));
 }
