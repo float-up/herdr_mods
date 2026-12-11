@@ -43,3 +43,44 @@ test('web empty query never starts a worker', async () => {
   assert.deepEqual(await features.call('search.start', { target: { root: '/repo' }, query: '  ' }), { token: null });
   features.close();
 });
+
+test('search polls reuse one control connection and release both connections on completion', async () => {
+  const cores = []; let polls = 0;
+  const features = new Features(() => {
+    let finish;
+    const core = { ready: Promise.resolve(), call: async (_method, params) => {
+      if (params.argv[3] === 'run') return new Promise(resolve => { finish = resolve; });
+      assert.equal(params.argv.at(-1), 'poll');
+      return { code: 0, stdout: Buffer.from(JSON.stringify({ done: ++polls === 3, rows: [] })).toString('base64'), stderr: '' };
+    }, close() { this.closed = true; finish?.({ code: 0, stdout: '', stderr: '' }); } };
+    cores.push(core); return core;
+  });
+  const target = { root: '/repo' };
+  try {
+    const { token } = await features.call('search.start', { target, query: 'needle' });
+    for (let i = 0; i < 3; i++) await features.call('search.poll', { target, token });
+    assert.equal(cores.length, 2);
+    assert.ok(cores.every(core => core.closed));
+    assert.equal(features.search, null);
+  } finally { features.close(); }
+});
+
+test('failed control transport is replaced for bounded stop cleanup', async () => {
+  const cores = [];
+  const features = new Features(() => {
+    let finish;
+    const core = { ready: Promise.resolve(), call: async (_method, params) => {
+      if (params.argv[3] === 'run') return new Promise(resolve => { finish = resolve; });
+      if (params.argv.at(-1) === 'poll') { core.closed = true; throw new Error('connection lost'); }
+      return { code: 0, stdout: Buffer.from('{"done":true}').toString('base64'), stderr: '' };
+    }, close() { this.closed = true; finish?.({ code: 0, stdout: '', stderr: '' }); } };
+    cores.push(core); return core;
+  });
+  const target = { root: '/repo' };
+  const { token } = await features.call('search.start', { target, query: 'needle' });
+  await assert.rejects(features.call('search.poll', { target, token }), /connection lost/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cores.length, 3);
+  assert.ok(cores.every(core => core.closed));
+  features.close();
+});

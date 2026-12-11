@@ -127,6 +127,11 @@ export class Features {
     const core = this.coreFactory(); this.connections.add(core);
     try { await core.ready; return await action(core); } finally { this.connections.delete(core); core.close(); }
   }
+  async searchRpc(task, command) {
+    const control = task.control ??= this.coreFactory();
+    await control.ready;
+    return parseRpc(await execute(control, ['python3', ...rpcArgs(rpcSource, task.id, command)], task.context, undefined, 3));
+  }
   async call(op, params) {
     if (this.closed) throw new Error('连接已关闭');
     if (op === 'terminal.end') {
@@ -160,11 +165,10 @@ export class Features {
       let value;
       try { value = await pollSearch(task, {
         current: () => this.search === task, sleep, elapsed: true,
-        call: async (job, command) => parseRpc(await this.withCore(core =>
-          execute(core, ['python3', ...rpcArgs(rpcSource, job.id, command)], job.context))),
+        call: (job, command) => this.searchRpc(job, command),
       }); } catch (error) { if (this.search === task) this.stopSearch(); throw error; }
       if (!value) return { done: true, rows: [], reason: 'cancelled' };
-      if (value.done && this.search === task) { clearTimeout(task.timer); this.search = null; task.core.close(); }
+      if (value.done && this.search === task) { clearTimeout(task.timer); this.search = null; task.control?.close(); task.core.close(); }
       return value;
     }
     return this.withCore(async core => {
@@ -180,14 +184,11 @@ export class Features {
     clearTimeout(task.timer); this.search = null;
     // Ask the worker to kill/wait rg and unlink its socket, then close its exec connection.
     // The worker can still be booting when cancellation arrives.
-    const cleanup = this.coreFactory();
+    if (task.control?.closed) task.control = null;
     void cancelSearch(task, {
-      call: async (job, command) => {
-        await cleanup.ready;
-        return parseRpc(await execute(cleanup, ['python3', ...rpcArgs(rpcSource, job.id, command)], job.context, undefined, 3));
-      },
+      call: (job, command) => this.searchRpc(job, command),
       sleep, attempts: 4, delay: 180,
-      release: () => { cleanup.close(); task.core.close(); },
+      release: () => { task.control?.close(); task.core.close(); },
     });
   }
   close() { this.closed = true; this.stopSearch(); for (const core of this.connections) core.close(); }

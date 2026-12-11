@@ -201,3 +201,33 @@ test('native bounded name collisions leave the old file and never publish an unw
   await assert.rejects(Object.getPrototypeOf(f.view).saveNow.call(f.view, note), /创建便签文件/);
   assert.equal(note.path, '/a.txt'); assert.deepEqual(f.writes, []);
 });
+
+test('temporary note read failures retain index and draft; retry restores content', async () => {
+  const entry = { id: 'a', path: '/a.txt', space: 'a', created: 1, updated: 1, color: 0 };
+  let readable = false, cleared = false;
+  const f = fixture({
+    exec: async () => ({ code: 0 }),
+    readTextFile: async path => {
+      if (path.endsWith('index.json')) return model.serializeIndex([entry]);
+      if (path.endsWith('draft.json')) return JSON.stringify({ id: 'a', text: 'recovered draft' });
+      if (!readable) throw new Error('permission denied');
+      return 'disk text';
+    },
+  });
+  f.view.stateDir = '/state';
+  f.view.clearDraft = async () => { cleared = true; };
+  await f.view.load();
+  assert.equal(f.view.notes.length, 1);
+  assert.match(f.view.notes[0].unavailable, /permission denied/);
+  assert.deepEqual(f.writes, []);
+  assert.equal(cleared, false);
+  const retry = f.view.openEditor.bind(f.view);
+  let opened;
+  f.view.openEditor = note => { opened = note; };
+  readable = true;
+  retry(f.view.notes[0], f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(opened.text, 'recovered draft');
+  assert.equal(opened.saved, 'disk text');
+  assert.equal(opened.unavailable, null);
+});

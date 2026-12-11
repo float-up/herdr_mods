@@ -18,7 +18,7 @@ import {
 import * as fs from 'fs/promises';
 import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
 import { matchRange } from './selection.js';
-import { saveTextFile } from './file-save.js';
+import { saveTextFile, isLocalConflictError } from './file-save.js';
 import { editorSyntax, editorLanguageFor, findSpotlightMutedColor } from './syntax.js';
 import {
   findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
@@ -41,7 +41,7 @@ import {
   ancestorFolders, findTreeRowIndex, sharedRepoStatus, listDirectory,
 } from './explorer.js';
 import {
-  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft,
+  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey, readDraftFiles, persistDraftFiles, MIGRATE_DRAFTS_PY,
 } from './drafts.js';
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
@@ -543,13 +543,30 @@ export default class SearchFiles extends View {
     return `${appHome()}/data/code-editor/drafts.json`;
   }
 
+  async readDraftManifest() {
+    const path = this.draftFilePath();
+    if (!await fs.exists(path)) return null;
+    let raw = await fs.readFile(path, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed.version !== 2 || Object.values(parsed.entries ?? {}).some(entry => entry?.draftText !== undefined)) {
+      const result = await exec('python3', ['-c', MIGRATE_DRAFTS_PY, `${appHome()}/data/code-editor`], { timeout: 5000 });
+      if (result.code !== 0) throw new Error(result.stderr || '无法迁移恢复草稿');
+      raw = await fs.readFile(path, 'utf8');
+    }
+    return raw;
+  }
+
   loadDraftStore(cx) {
     cx.spawn(async cx => {
       try {
-        const raw = await fs.readFile(this.draftFilePath(), 'utf8');
-        this.drafts = normalizeDraftStore(JSON.parse(raw));
+        const raw = await this.readDraftManifest();
+        const loaded = await readDraftFiles(JSON.parse(raw), file => fs.readFile(`${appHome()}/data/code-editor/entries/${file}`, 'utf8'));
+        for (const [key, value] of this.draftChanges ?? []) {
+          if (value === null) delete loaded[key]; else loaded[key] = value;
+        }
+        this.drafts = normalizeDraftStore(loaded);
       } catch {
-        this.drafts = {};
+        this.drafts ??= {};
       } finally {
         this.draftsLoaded = true;
         // Attach recoverable draft to any buffer that finished loading before drafts.json did.
@@ -568,25 +585,47 @@ export default class SearchFiles extends View {
     });
   }
 
-  async persistDraftStore() {
-    try {
-      const dir = `${appHome()}/data/code-editor`;
-      await fs.mkdir(dir, { recursive: true });
-      const data = JSON.stringify(normalizeDraftStore(this.drafts));
-      await fs.writeFile(this.draftFilePath(), data, 'utf8');
-    } catch { /* Best-effort local recovery draft. */ }
+  stageDraft(on, path, savedText, text) {
+    this.drafts = text === null ? removeDraft(this.drafts, on, path)
+      : upsertDraft(this.drafts, on, path, savedText, text);
+    const key = draftKey(on, path);
+    (this.draftChanges ??= new Map()).set(key, this.drafts[key] ?? null);
   }
 
-  updateDraftFor(buf, cx) {
+  async persistDraftStore() {
+    if (!this.draftChanges?.size) return;
+    try {
+      const dir = `${appHome()}/data/code-editor`;
+      await fs.mkdir(`${dir}/entries`, { recursive: true });
+      await persistDraftFiles(this.draftChanges, {
+        read: () => this.readDraftManifest(),
+        write: (text, expected) => writeTextFile(this.draftFilePath(), text, expected),
+        conflict: isLocalConflictError,
+        token: () => editorToken(),
+        // Unique immutable payload: publish its name only after the write ends.
+        writeEntry: (file, text) => fs.writeFile(`${dir}/entries/${file}`, text),
+        removeEntry: file => fs.unlink(`${dir}/entries/${file}`),
+      });
+    } catch { /* Keep pending edits for the next flush / close. */ }
+  }
+
+  scheduleDraftFlush(cx) {
+    this.draftFlushTimer?.cancel();
+    this.draftFlushTimer = cx?.timer?.after(900, cx => {
+      this.draftFlushTimer = null;
+      cx.spawn(async () => this.persistDraftStore());
+    });
+  }
+
+  updateDraftFor(buf, cx, text = undefined) {
     if (!buf || buf.savedText === null) return;
-    let text = buf.text;
-    if (buf.editor) {
-      try { text = buf.editor.value(); } catch { /* ignore */ }
+    if (text === undefined) {
+      text = buf.text;
+      try { if (buf.editor) text = buf.editor.value(); } catch { /* ignore */ }
     }
-    this.drafts = buf.dirty && text !== null && text !== buf.savedText
-      ? upsertDraft(this.drafts, buf.on, buf.path, buf.savedText, text)
-      : removeDraft(this.drafts, buf.on, buf.path);
-    cx?.spawn(async () => this.persistDraftStore());
+    this.stageDraft(buf.on, buf.path, buf.savedText,
+      buf.dirty && text !== null && text !== buf.savedText ? text : null);
+    this.scheduleDraftFlush(cx);
   }
 
   syncPaneTitle() {
@@ -838,6 +877,7 @@ export default class SearchFiles extends View {
 
   async close() {
     this._closed = true;
+    this.draftFlushTimer?.cancel();
     releaseFindSpotlight(this);
     if (!this.skipSessionSave && this.buffers.length > 0) {
       if (this.targetTab) this.saveTabSession(this.targetTab);
@@ -856,7 +896,7 @@ export default class SearchFiles extends View {
         let text = buf.text;
         try { if (buf.editor) text = buf.editor.value(); } catch { /* ignore */ }
         if (text !== null && text !== buf.savedText) {
-          this.drafts = upsertDraft(this.drafts, buf.on, buf.path, buf.savedText, text);
+          this.stageDraft(buf.on, buf.path, buf.savedText, text);
           hasDirty = true;
         }
       }
@@ -869,7 +909,7 @@ export default class SearchFiles extends View {
     this.blameScroll.release();
     this.treeScroll?.release();
 
-    if (hasDirty) {
+    if (hasDirty || this.draftChanges?.size) {
       await this.persistDraftStore();
     }
   }
@@ -1447,8 +1487,8 @@ export default class SearchFiles extends View {
     const idx = this.buffers.findIndex(b => b.id === bufId);
     if (idx < 0) return;
     const [removed] = this.buffers.splice(idx, 1);
-    this.drafts = removeDraft(this.drafts, removed.on, removed.path);
-    cx?.spawn?.(async () => this.persistDraftStore());
+    this.stageDraft(removed.on, removed.path, null, null);
+    this.scheduleDraftFlush(cx);
     this.releaseBuffer(removed);
 
     if (this.activeBufferId === bufId) {
@@ -1810,7 +1850,7 @@ export default class SearchFiles extends View {
       const wasDirty = buf.dirty;
       const nextDirty = buf.savedText !== null && value !== buf.savedText;
       buf.dirty = nextDirty;
-      this.updateDraftFor(buf, cx);
+      this.updateDraftFor(buf, cx, value);
       let notify = wasDirty !== nextDirty;
       if (this.pendingAction?.bufferId === buf.id && !nextDirty) {
         this.pendingAction = null;
@@ -1929,7 +1969,7 @@ export default class SearchFiles extends View {
   reloadBufferFromDisk(buf, cx) {
     if (!buf || buf.saving) return;
     buf.recoverableDraft = null;
-    this.drafts = removeDraft(this.drafts, buf.on, buf.path);
+    this.stageDraft(buf.on, buf.path, null, null);
     cx.spawn(async () => this.persistDraftStore());
     this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: true }, cx);
     cx.notify();
@@ -1951,7 +1991,7 @@ export default class SearchFiles extends View {
   discardDraft(buf, cx) {
     if (!buf) return;
     buf.recoverableDraft = null;
-    this.drafts = removeDraft(this.drafts, buf.on, buf.path);
+    this.stageDraft(buf.on, buf.path, null, null);
     cx.spawn(async () => this.persistDraftStore());
     cx.notify();
   }

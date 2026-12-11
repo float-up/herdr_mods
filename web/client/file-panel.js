@@ -59,6 +59,9 @@ export class FilePanel {
       const { basicSetup, EditorState, EditorView, keymap, javascript, python, cpp, json, markdown, oneDark } = tools;
       this.tools = tools;
       if (rev !== this.revision) return;
+      // The previous document stays editable while remote IO is pending.
+      // Recheck it at commit time; a request generation alone cannot detect typing.
+      if (!this.guard(() => this.open(context, path, line, column))) { this.update(); return; }
       this.show(context);
       this.editor?.destroy(); this.mount.replaceChildren(); this.file = data; this.saved = data.text;
       const ext = path.split('.').at(-1).toLowerCase();

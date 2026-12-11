@@ -185,3 +185,34 @@ test('remote chunked commit detects a concurrent external edit and cleans the te
     assert.deepEqual(fs.readdirSync(dir), ['source.txt']);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('remote save rechecks external writes during fsync before publishing', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-save-race-'));
+  try {
+    const file = path.join(dir, 'source.txt'); fs.writeFileSync(file, 'original');
+    await assert.rejects(saveTextFile({ path: file, text: 'mine', expected: 'original', on: 'ssh',
+      exec: async (cmd, args) => {
+        const prelude = 'import os\nreal_fsync = os.fsync\ndef race(fd):\n    real_fsync(fd)\n    with open(' + JSON.stringify(file) + ', "w") as f: f.write("external")\nos.fsync = race\n';
+        return realExec(cmd, ['-c', prelude + args[1], ...args.slice(2)]);
+      },
+    }), error => error.code === 'CONFLICT');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'external');
+    assert.deepEqual(fs.readdirSync(dir), ['source.txt']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('two remote writers that both pass initial CAS cannot both publish', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-save-parallel-'));
+  try {
+    const file = path.join(dir, 'source.txt'); fs.writeFileSync(file, 'original');
+    const jobs = ['one', 'two'].map((text, index) => saveTextFile({ path: file, text, expected: 'original', on: 'ssh',
+      exec: (cmd, args) => {
+        const prelude = `import os, time\nreal_fsync = os.fsync\ndef barrier(fd):\n    real_fsync(fd)\n    open(${JSON.stringify(path.join(dir, String(index)))}, 'w').close()\n    deadline = time.monotonic() + 5\n    while not os.path.exists(${JSON.stringify(path.join(dir, String(1 - index)))}):\n        if time.monotonic() > deadline: raise RuntimeError('barrier timeout')\n        time.sleep(0.01)\nos.fsync = barrier\n`;
+        return realExec(cmd, ['-c', prelude + args[1], ...args.slice(2)]);
+      },
+    }));
+    const results = await Promise.allSettled(jobs);
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    assert.equal(results.find(r => r.status === 'rejected').reason.code, 'CONFLICT');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

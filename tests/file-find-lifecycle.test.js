@@ -628,3 +628,17 @@ test('standalone Files tab never renames excluded/unregistered pane and restores
   ]);
   assert.deepEqual(loaded, [{ path: '/repo/b.js', line: 42 }]);
 });
+
+test('draft debounce merges rapid changes and reuses the supplied document snapshot', () => {
+  const view = new SearchFiles(); view.drafts = {};
+  const timers = [], tasks = [];
+  const cx = { timer: { after(ms, fn) { const timer = { ms, fn, cancel() { this.cancelled = true; } }; timers.push(timer); return timer; } }, spawn(fn) { tasks.push(fn); } };
+  const buf = { on: null, path: '/a', savedText: 'base', dirty: true, editor: { value() { assert.fail('duplicate full-text read'); } } };
+  view.updateDraftFor(buf, cx, 'first'); view.updateDraftFor(buf, cx, 'second');
+  assert.equal(timers[0].cancelled, true);
+  assert.equal(timers[1].ms, 900);
+  assert.equal(tasks.length, 0);
+  timers[1].fn(cx);
+  assert.equal(tasks.length, 1);
+  assert.equal([...view.draftChanges.values()][0].draftText, 'second');
+});
