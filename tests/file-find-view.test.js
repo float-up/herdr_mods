@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildFindDocument, findDocumentLine, findLineParts,
+  buildFindDocument, findDocumentLine, findLineParts, buildFindLineRender,
   columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
 } from '../mods/code-search-files/find-view.js';
 import { findMatches } from '../mods/code-search-files/find.js';
@@ -129,4 +129,40 @@ test('computeCloseFindAlignment keeps Esc exit visually aligned when moving down
   assert.equal(scrolledAway.alignedTopLine, 198);
   assert.equal(scrolledAway.finalRange.start, doc.offsets[209]);
   assert.equal(scrolledAway.finalRange.end, doc.offsets[209]);
+});
+
+test('buildFindLineRender groups ASCII tokens into single-ShapedLine layers and merges flex parts for CJK', () => {
+  const doc = buildFindDocument('if (foo === 1) { return foo; }');
+  const line = findDocumentLine(doc, 0);
+  const matches = findMatches(doc.text, 'foo').matches;
+  const syntax = [
+    { start: 0, end: 2, kind: 'keyword' },
+    { start: 12, end: 13, kind: 'number' },
+    { start: 17, end: 23, kind: 'keyword' },
+  ];
+  const parts = findLineParts(line, matches, syntax, 2);
+  const rendered = buildFindLineRender(parts, {
+    syntax: { keyword: '#c678dd', number: '#d19a66' },
+    defaultColor: '#abb2bf',
+    activeMatchIndex: 0,
+  });
+  assert.equal(rendered.mode, 'layered');
+  assert.equal(rendered.totalCols, doc.text.length);
+  assert.deepEqual(rendered.highlights, [
+    { col: 4, len: 3, kind: 'current' },
+    { col: 24, len: 3, kind: 'match' },
+  ]);
+  const kwLayer = rendered.layers.find(l => l.color === '#c678dd');
+  assert.equal(kwLayer.text, 'if               return');
+
+  // CJK lines stay in flex mode while collapsing redundant unhighlighted whitespace boxes
+  const cjkDoc = buildFindDocument('const x = "中文"; // 注释');
+  const cjkParts = findLineParts(findDocumentLine(cjkDoc, 0), [], [{ start: 0, end: 5, kind: 'keyword' }], 2);
+  const cjkRendered = buildFindLineRender(cjkParts, {
+    syntax: { keyword: '#c678dd' },
+    defaultColor: '#abb2bf',
+  });
+  assert.equal(cjkRendered.mode, 'flex');
+  assert.equal(cjkRendered.parts.map(p => p.text).join(''), cjkDoc.text);
+  assert.equal(cjkRendered.parts.length, 2);
 });

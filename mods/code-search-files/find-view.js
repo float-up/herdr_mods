@@ -232,3 +232,89 @@ export function findLineParts(line, matches, syntax = [], tabSize = 4, selection
   appendRange(cursor, line.end);
   return parts;
 }
+
+function isPureAsciiPrintable(text) {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return true;
+}
+
+// Build either zero-stretch single-ShapedLine monospace layers (for pure ASCII lines,
+// eliminating Taffy per-div integer width rounding) or minimally merged flex parts
+// (for lines containing CJK/emoji wide glyphs).
+export function buildFindLineRender(parts, { syntax = {}, defaultColor = '#ffffff', activeMatchIndex = -1 } = {}) {
+  const styled = [];
+  for (const part of parts) {
+    if (!part?.text) continue;
+    const color = syntax[part.kind] ?? defaultColor;
+    const bold = part.kind === 'heading' || part.kind === 'strong' || Boolean(part.bold);
+    const italic = part.kind === 'emphasis';
+    const highlight = part.selected
+      ? 'selection'
+      : part.matchIndex >= 0
+        ? (part.matchIndex === activeMatchIndex ? 'current' : 'match')
+        : null;
+    const prev = styled[styled.length - 1];
+    // Whitespace has no ink, so merge unhighlighted spaces into an unhighlighted neighbor
+    // to minimize separate flex boxes on non-ASCII lines too.
+    const pureSpaces = !highlight && /^ +$/.test(part.text);
+    if (prev && prev.highlight === highlight && (
+      pureSpaces || (prev.color === color && prev.bold === bold && prev.italic === italic)
+    )) {
+      prev.text += part.text;
+    } else {
+      styled.push({ text: part.text, color, bold, italic, highlight, matchIndex: part.matchIndex });
+    }
+  }
+
+  let totalLen = 0;
+  let ascii = true;
+  for (const item of styled) {
+    totalLen += item.text.length;
+    if (ascii && !isPureAsciiPrintable(item.text)) ascii = false;
+  }
+
+  if (!ascii || totalLen === 0) {
+    return { mode: 'flex', parts: styled };
+  }
+
+  const highlights = [];
+  const layerMap = new Map();
+  let col = 0;
+  for (const item of styled) {
+    const len = item.text.length;
+    if (item.highlight) {
+      const prevHl = highlights[highlights.length - 1];
+      if (prevHl && prevHl.kind === item.highlight && prevHl.col + prevHl.len === col) {
+        prevHl.len += len;
+      } else {
+        highlights.push({ col, len, kind: item.highlight });
+      }
+    }
+    if (item.text.trim().length > 0) {
+      const key = `${item.color}|${item.bold ? 1 : 0}|${item.italic ? 1 : 0}`;
+      let layer = layerMap.get(key);
+      if (!layer) {
+        layer = { color: item.color, bold: item.bold, italic: item.italic, chunks: [], len: 0 };
+        layerMap.set(key, layer);
+      }
+      if (col > layer.len) layer.chunks.push(' '.repeat(col - layer.len));
+      layer.chunks.push(item.text);
+      layer.len = col + len;
+    }
+    col += len;
+  }
+
+  const layers = [];
+  for (const layer of layerMap.values()) {
+    layers.push({
+      color: layer.color,
+      bold: layer.bold,
+      italic: layer.italic,
+      text: layer.chunks.join('').replace(/ +$/, ''),
+    });
+  }
+  return { mode: 'layered', totalCols: totalLen, highlights, layers };
+}

@@ -20,7 +20,7 @@ import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
 import {
-  buildFindDocument, findDocumentLine, findLineParts,
+  buildFindDocument, findDocumentLine, findLineParts, buildFindLineRender,
   columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
 } from './find-view.js';
 import { editorSyntax, editorLanguageFor } from './syntax.js';
@@ -2654,20 +2654,42 @@ export default class SearchFiles extends View {
               const line = findDocumentLine(doc, i);
               const parts = findLineParts(line, this.findMatches, doc.syntax, doc.tabSize, this.findSelection);
               const selected = parts.some(part => part.matchIndex >= 0 && part.matchIndex === this.findIndex);
+              const rendered = buildFindLineRender(parts, {
+                syntax,
+                defaultColor: t.foreground,
+                activeMatchIndex: this.findIndex,
+              });
+              const highlightBg = kind => (kind === 'selection'
+                ? selectionBg
+                : kind === 'current'
+                  ? (p.dark ? '#68421c' : '#ffd49b')
+                  : (p.dark ? '#4b461c' : '#fff0a1'));
               return h_flex().w_full().h(rowH).items_center().bg(selected ? p.selectedBg : t.background)
                 .child(div().w(gutterW).h_full().flex_none().flex().items_center().justify_end().pr(gutterRightPad)
                   .bg(selected ? p.selectedBg : t.surface)
                   .text_color(selected ? p.blue : t.dim).child(String(i + 1)))
-                .child(h_flex().h_full().items_center().whitespace_nowrap()
-                  .children(parts.map(part => div().flex_none()
-                    .text_color(syntax[part.kind] ?? t.foreground)
-                    .when(part.kind === 'heading' || part.kind === 'strong' || Boolean(part.bold), el => el.font_bold())
-                    .when(part.kind === 'emphasis', el => el.italic())
-                    .when(Boolean(part.selected), el => el.bg(selectionBg))
-                    .when(!part.selected && part.matchIndex >= 0, el => el
-                      .bg(part.matchIndex === this.findIndex ? (p.dark ? '#68421c' : '#ffd49b') : (p.dark ? '#4b461c' : '#fff0a1'))
-                      .border_b(2).border_color(part.matchIndex === this.findIndex ? '#ff9e43' : '#d4af28'))
-                    .child(part.text || ' '))));
+                .child(rendered.mode === 'layered'
+                  ? div().relative().flex_1().h_full().overflow_hidden()
+                    .children(rendered.highlights.map(hl => div().absolute().top(0).h_full()
+                      .left(hl.col * charW).w(hl.len * charW)
+                      .bg(highlightBg(hl.kind))
+                      .when(hl.kind !== 'selection', el => el.border_b(2)
+                        .border_color(hl.kind === 'current' ? '#ff9e43' : '#d4af28'))))
+                    .children(rendered.layers.map(layer => div().absolute().top(0).left(0).h_full()
+                      .flex().items_center().whitespace_nowrap().text_color(layer.color)
+                      .when(layer.bold, el => el.font_bold())
+                      .when(layer.italic, el => el.italic())
+                      .child(layer.text)))
+                  : h_flex().h_full().items_center().whitespace_nowrap()
+                    .children(rendered.parts.map(part => div().flex_none()
+                      .text_color(part.color)
+                      .when(part.bold, el => el.font_bold())
+                      .when(part.italic, el => el.italic())
+                      .when(Boolean(part.highlight), el => el
+                        .bg(highlightBg(part.highlight))
+                        .when(part.highlight !== 'selection', h => h.border_b(2)
+                          .border_color(part.highlight === 'current' ? '#ff9e43' : '#d4af28')))
+                      .child(part.text || ' '))));
             }))
             .track_scroll(this.findScroll).w_full().h(snapListH))))
       .child(Scrollbar.vertical('files-find-lines').viewport_from_layout().absolute().inset_0());

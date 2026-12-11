@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
 import {
-  buildFindDocument, findDocumentLine, findLineParts,
+  buildFindDocument, findDocumentLine, findLineParts, buildFindLineRender,
   columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
 } from '../mods/code-search-files/find-view.js';
 import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-search-files/git-info.js';
@@ -25,7 +25,7 @@ let loadSyntaxImpl;
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
   loadSyntax: (...args) => loadSyntaxImpl(...args),
   View: class {}, ...find, ...router, ...explorer, ...drafts,
-  buildLineOffsets, offsetToLine, splitFilePath, buildFindDocument, findDocumentLine, findLineParts,
+  buildLineOffsets, offsetToLine, splitFilePath, buildFindDocument, findDocumentLine, findLineParts, buildFindLineRender,
   columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
   run: (command, args) => actions.push({ command, args }),
   notify: n => { const id = `toast-${++toastSeq}`; notifications.push({ id, ...n }); return id; },
