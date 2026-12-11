@@ -9,7 +9,8 @@
         "name": "Editor",
         "mod": "code-search-files",
         "props": {
-          "showTree": true
+          "showTree": true,
+          "standaloneTab": true
         }
       },
       "words": "editor files code explorer tab 编辑器 文件 标签页"
