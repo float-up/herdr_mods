@@ -52,15 +52,20 @@ export class SearchPanel {
       while (generation === this.generation && this.node.open) {
         const data = await this.rpc('search.poll', { target: context, token }); if (generation !== this.generation) return;
         if (data.pending) { await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS)); continue; }
-        const selectedPath = this.rows[this.selection]?.path;
-        this.rows = data.replace ? data.rows : [...this.rows, ...(data.rows || [])].slice(0, 2000);
-        this.selection = selectedPath ? this.rows.findIndex(r => r.path === selectedPath) : this.rows.length ? 0 : -1;
+        this.acceptResults(data);
         this.rebuild(false);
         this.message.textContent = data.error || `${this.rows.length} 条结果${data.done ? ' · 完成' : ' · 搜索中…'}${data.reason && data.reason !== 'complete' ? ` · ${data.reason}（结果可能不完整）` : ''}${data.limited ? ' · 仅显示最佳 200 项' : ''}`;
         if (data.done) return;
         await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
       }
     } catch (error) { if (generation === this.generation) this.message.textContent = error.message; }
+  }
+  acceptResults(data) {
+    const selected = this.rows[this.selection];
+    this.rows = data.replace ? data.rows : [...this.rows, ...(data.rows || [])].slice(0, 2000);
+    this.selection = selected ? this.rows.findIndex(row => row.path === selected.path &&
+      (this.mode === 'files' || (row.line === selected.line && row.column === selected.column))) : -1;
+    if (this.selection < 0 && this.rows.length) this.selection = 0;
   }
   rebuild(reset) {
     if (this.mode === 'files') { this.virtual.set(this.rows.map(result => ({ result })), reset); return; }
