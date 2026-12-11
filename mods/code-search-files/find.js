@@ -158,3 +158,48 @@ export function formatMatchCount(matches, currentIndex, { query = '', truncated 
   const current = currentIndex >= 0 && currentIndex < matches.length ? currentIndex + 1 : 1;
   return `${current} / ${total}`;
 }
+
+/**
+ * Plan viewport centering for a find jump to 1-based `line`.
+ * Only returns a single peek line when `line` falls outside the comfortable
+ * visible band of `viewport` (`{ top, bottom }`); matches already on screen
+ * return `peekLine: null` so stepping through same-screen hits never scrolls
+ * or flickers.
+ */
+export function planFindViewport(line, totalLines, visibleLines, viewport = null) {
+  const total = Math.max(1, Math.floor(Number(totalLines) || 1));
+  const target = Math.max(1, Math.min(total, Math.floor(Number(line) || 1)));
+  const visible = Math.max(6, Math.floor(Number(visibleLines) || 24));
+  if (total <= visible) {
+    return { peekLine: null, viewport: { top: 1, bottom: total } };
+  }
+  const half = Math.max(2, Math.floor(visible / 2));
+  const curTop = viewport ? Math.max(1, Math.min(total, Math.floor(viewport.top))) : 1;
+  const curBottom = viewport
+    ? Math.max(curTop, Math.min(total, Math.floor(viewport.bottom)))
+    : Math.min(total, curTop + visible - 1);
+
+  const topGuard = curTop > 1 ? Math.min(3, Math.floor(visible / 6)) : 0;
+  const botGuard = curBottom < total ? Math.min(2, Math.floor(visible / 8)) : 0;
+  if (target >= curTop + topGuard && target <= curBottom - botGuard) {
+    return { peekLine: null, viewport: { top: curTop, bottom: curBottom } };
+  }
+
+  if (target > curBottom - botGuard) {
+    const peekLine = Math.min(total, target + half);
+    const nextBottom = peekLine;
+    const nextTop = Math.max(1, nextBottom - visible + 1);
+    return {
+      peekLine: peekLine > target ? peekLine : null,
+      viewport: { top: nextTop, bottom: nextBottom },
+    };
+  }
+
+  const peekLine = Math.max(1, target - half);
+  const nextTop = peekLine;
+  const nextBottom = Math.min(total, nextTop + visible - 1);
+  return {
+    peekLine: peekLine < target ? peekLine : null,
+    viewport: { top: nextTop, bottom: nextBottom },
+  };
+}

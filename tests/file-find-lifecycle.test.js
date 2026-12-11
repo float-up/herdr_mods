@@ -497,3 +497,74 @@ test('openFind activates line-number spotlight via set_theme and closeFind/close
   assert.equal(setThemeCalls.length, 5);
   assert.equal(setThemeCalls[4].tokens.colors.muted_foreground, '#495060');
 });
+
+test('planFindViewport stays stationary for on-screen matches and centers only off-screen jumps', () => {
+  // Short file: never peeks
+  assert.deepEqual(find.planFindViewport(10, 20, 40, { top: 1, bottom: 20 }), {
+    peekLine: null, viewport: { top: 1, bottom: 20 },
+  });
+  // Already comfortably inside [138..183] (visible=46): zero peek, zero viewport shift
+  assert.deepEqual(find.planFindViewport(162, 300, 46, { top: 138, bottom: 183 }), {
+    peekLine: null, viewport: { top: 138, bottom: 183 },
+  });
+  // Jumping off-screen DOWN from [1..46] to line 160: single bottom peek to 183 -> viewport [138..183]
+  assert.deepEqual(find.planFindViewport(160, 300, 46, { top: 1, bottom: 46 }), {
+    peekLine: 183, viewport: { top: 138, bottom: 183 },
+  });
+  // Jumping off-screen UP from [218..263] to line 100: single top peek to 77 -> viewport [77..122]
+  assert.deepEqual(find.planFindViewport(100, 300, 46, { top: 218, bottom: 263 }), {
+    peekLine: 77, viewport: { top: 77, bottom: 122 },
+  });
+});
+
+test('jumpToFindMatch centers off-screen match once, then steps through same-screen matches without peeking', () => {
+  const hitLines = new Set([120, 124, 128, 190]);
+  const lines = Array.from({ length: 240 }, (_, i) => `line_${i + 1} ${hitLines.has(i + 1) ? 'dark' : 'filler'}`);
+  const text = lines.join('\n') + '\n';
+  const f = fixture(text);
+  f.view.height = 500;
+  f.view.editorBodyH = 430; // visibleLines = floor(430 / 19) = 22
+  f.view.estViewport = { top: 1, bottom: 22 };
+  f.view.code.focus = () => {};
+  const ranges = [];
+  const origSet = f.view.code.set_selected_range;
+  f.view.code.set_selected_range = r => { ranges.push(r); origSet(r); };
+
+  f.query('dark');
+  f.view.findQuery = 'dark';
+  f.view.recomputeFind(f.cx, { text, jump: true });
+
+  // First match (line 120) is off-screen from [1..22]: single peek down to 131, then exact match
+  const m0 = f.view.findMatches[0];
+  assert.equal(f.view.cursorLine, 120);
+  assert.equal(ranges.length, 1);
+  assert.equal(offsetToLine(f.view.lineOffsets, ranges[0].start), 131);
+  assert.equal(f.timers.length, 1);
+  f.timers[0].fn(f.cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m0.start, end: m0.end });
+  assert.equal(f.view.findCenterTimer, null);
+
+  // Second match (line 124) & third match (line 128) are ALREADY inside [110..131]: zero peek, zero timer!
+  ranges.length = 0;
+  f.view.stepFind(1, f.cx);
+  const m1 = f.view.findMatches[1];
+  assert.equal(f.timers.length, 1);
+  assert.equal(ranges.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m1.start, end: m1.end });
+
+  ranges.length = 0;
+  f.view.stepFind(1, f.cx);
+  const m2 = f.view.findMatches[2];
+  assert.equal(f.timers.length, 1);
+  assert.equal(ranges.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m2.start, end: m2.end });
+
+  // Fourth match (line 190) is off-screen: peeks once, and Esc mid-peek commits exact match immediately
+  f.view.stepFind(1, f.cx);
+  const m3 = f.view.findMatches[3];
+  assert.equal(f.timers.length, 2);
+  assert.ok(f.view.findCenterTimer);
+  f.view.closeFind(f.cx);
+  assert.equal(f.view.findCenterTimer, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m3.start, end: m3.end });
+});

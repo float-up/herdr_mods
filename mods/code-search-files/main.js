@@ -22,6 +22,7 @@ import { saveTextFile } from './file-save.js';
 import { editorSyntax, editorLanguageFor, findSpotlightMutedColor } from './syntax.js';
 import {
   findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
+  planFindViewport,
 } from './find.js';
 import {
   GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES, ZERO_SHA,
@@ -1167,6 +1168,7 @@ export default class SearchFiles extends View {
         const text = existing.text ?? '';
         existing.cursorLine = Math.max(1, Math.min(existing.lineOffsets.length, Number(req.line)));
         existing.editor.set_selected_range(matchRange(text, Number(req.line), Number(req.column ?? req.col) || 1));
+        this.syncEstViewportForLine(existing, existing.cursorLine);
         this.onCursorLineChanged(existing, cx);
       }
       if (req.blame && !this.blameMode) {
@@ -1251,8 +1253,12 @@ export default class SearchFiles extends View {
 
         if (req?.line != null && Number(req.line) >= 1) {
           buf.editor.set_selected_range(matchRange(text, Number(req.line), Number(req.column ?? req.col) || 1));
+          buf.estViewport = null;
+          this.syncEstViewportForLine(buf, Number(req.line));
         } else {
           buf.editor.set_selected_range({ start: 0, end: 0 });
+          buf.estViewport = null;
+          this.syncEstViewportForLine(buf, 1);
         }
 
         if (this.activeBufferId === buf.id) {
@@ -1586,6 +1592,7 @@ export default class SearchFiles extends View {
   syncCursorLine(cx) {
     if (window()?.visible === false) return;
     if (!this.isPaneFocused()) return;
+    if (this.findCenterTimer) return;
     const buf = this.activeBuffer();
     if (!buf || !buf.editor || this.blameMode) return;
     let range;
@@ -1598,6 +1605,7 @@ export default class SearchFiles extends View {
     if (!lineChanged && !selChanged) return;
     if (lineChanged) {
       buf.cursorLine = line;
+      this.syncEstViewportForLine(buf, line);
       this.onCursorLineChanged(buf, cx);
     }
     cx.notify();
@@ -1956,6 +1964,7 @@ export default class SearchFiles extends View {
   closeFind(cx) {
     this.findHistory?.remember(this.findQuery);
     this.findHistoryTimer?.cancel();
+    this.cancelFindCenter(true);
     this.cancelFindSearch();
     if (!this.findOpen) return;
     this.findOpen = false;
@@ -2007,9 +2016,21 @@ export default class SearchFiles extends View {
     }
   }
 
+  cancelFindCenter(commitPending = false) {
+    this.findCenterTimer?.cancel();
+    this.findCenterTimer = null;
+    this.findCenterSerial = (this.findCenterSerial ?? 0) + 1;
+    const pending = this.findCenterPending;
+    this.findCenterPending = null;
+    if (commitPending && pending && !this.blameMode && this.code && pending.openSerial === this.openSerial) {
+      try { this.code.set_selected_range({ start: pending.start, end: pending.end }); } catch { /* ignore */ }
+    }
+  }
+
   cancelFindSearch() {
     this.findDebounceTimer?.cancel();
     this.findDebounceTimer = null;
+    this.cancelFindCenter(false);
   }
 
   resetFindResults() {
@@ -2072,12 +2093,63 @@ export default class SearchFiles extends View {
     cx.notify();
   }
 
+  editorVisibleLines() {
+    const fontSize = Math.max(9, Math.min(28, Number((typeof settings === 'function' ? settings()?.font_size : null) ?? 12)));
+    const rowH = Math.max(14, Math.round(fontSize * 1.58));
+    const bodyH = this.editorBodyH ?? Math.max(120, (this.height ?? 720) - 70);
+    return Math.max(6, Math.floor(bodyH / rowH));
+  }
+
+  syncEstViewportForLine(buf, line) {
+    const target = buf ?? this;
+    const total = target.lineOffsets?.length ?? this.lineOffsets?.length ?? 1;
+    const visible = this.editorVisibleLines();
+    const clamped = Math.max(1, Math.min(total, Number(line) || 1));
+    const cur = target.estViewport;
+    if (!cur) {
+      if (clamped <= visible) {
+        target.estViewport = { top: 1, bottom: Math.min(total, visible) };
+      } else {
+        target.estViewport = { top: Math.max(1, clamped - visible + 1), bottom: clamped };
+      }
+      return;
+    }
+    if (clamped < cur.top) {
+      target.estViewport = { top: clamped, bottom: Math.min(total, clamped + visible - 1) };
+    } else if (clamped > cur.bottom) {
+      target.estViewport = { top: Math.max(1, clamped - visible + 1), bottom: clamped };
+    }
+  }
+
   jumpToFindMatch(index, cx) {
     const match = this.findMatches[index];
     if (!match) return;
     const line = offsetToLine(this.lineOffsets, match.start);
     if (!this.blameMode && this.code) {
-      try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
+      this.cancelFindCenter(false);
+      const totalLines = this.lineOffsets?.length ?? 1;
+      const target = this.activeBuffer() ?? this;
+      if (!target.estViewport) this.syncEstViewportForLine(target, this.cursorLine);
+      const plan = planFindViewport(line, totalLines, this.editorVisibleLines(), target.estViewport);
+      target.estViewport = plan.viewport;
+      if (!plan.peekLine || !cx?.timer?.after) {
+        try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
+      } else {
+        const serial = this.findCenterSerial;
+        const openSerial = this.openSerial;
+        const peekPos = this.lineOffsets[Math.max(0, Math.min(totalLines - 1, plan.peekLine - 1))] ?? 0;
+        this.findCenterPending = { start: match.start, end: match.end, openSerial };
+        try { this.code.set_selected_range({ start: peekPos, end: peekPos }); } catch { /* ignore */ }
+        this.findCenterTimer = cx.timer.after(32, nextCx => {
+          this.findCenterTimer = null;
+          if (serial !== this.findCenterSerial || openSerial !== this.openSerial || !this.findOpen || this.blameMode || !this.code) {
+            return;
+          }
+          this.findCenterPending = null;
+          try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
+          nextCx?.notify?.();
+        });
+      }
       if (line !== this.cursorLine) {
         this.cursorLine = line;
         this.onCursorLineChanged(this.activeBuffer(), cx);
@@ -2287,7 +2359,7 @@ export default class SearchFiles extends View {
     const noHit = Boolean(this.findQuery && !this.findDebounceTimer && !this.findError && this.findMatches.length === 0);
     const hasMatches = this.findMatches.length > 0;
     let selectedSeed = null;
-    if (!this.blameMode && this.code && typeof this.fileText === 'string') {
+    if (!this.blameMode && this.code && !this.findCenterTimer && typeof this.fileText === 'string') {
       try {
         selectedSeed = extractSeedQuery(this.fileText, this.code.selected_range());
       } catch { /* ignore */ }
@@ -2500,6 +2572,7 @@ export default class SearchFiles extends View {
     const bar = buf ? this.commitBar(buf, t, p) : null;
     const barH = bar ? 32 : 0;
     const bodyH = Math.max(120, totalH - headerH - bannerH - barH);
+    this.editorBodyH = bodyH;
 
     const rowH = Math.ceil(fontSize * 1.75);
     const charW = fontSize * 0.64;
