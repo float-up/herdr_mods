@@ -318,3 +318,28 @@ test('query changes reuse the in-flight native parse and keep its latest match p
   assert.equal(f.view.findQuery,'const');
   assert.equal(f.range().start,0);
 });
+
+test('Pinned editor tabs group at the front and ignore close shortcut', () => {
+  actions.length = 0;
+  notifications.length = 0;
+  const mk = id => ({ id, key: id, path: `/${id}.js`, name: `${id}.js`, on: null, dirty: false, editor: { focus() {}, release() {} } });
+  const [b1, b2, b3] = ['b1', 'b2', 'b3'].map(mk);
+  const view = new SearchFiles();
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1',
+    buffers: [b1, b2, b3], activeBufferId: 'b3', drafts: {}, treeOpen: false,
+    syncPaneTitle() {}, restoreZoomAfterBlame() {},
+  });
+  const cx = { notify() {}, spawn() {} };
+  assert.equal(view.handleCommand('toggle-pin', cx), true);
+  assert.deepEqual(view.buffers.map(b => b.id), ['b3', 'b1', 'b2']);
+  view.togglePinBuffer('b2', cx);
+  assert.deepEqual(view.buffers.map(b => b.id), ['b3', 'b2', 'b1']);
+  assert.equal(view.handleCommand('close-panel', cx), true);
+  assert.equal(view.buffers.length, 3);
+  assert.equal(notifications.at(-1).title, '标签已固定');
+  assert.equal(actions.length, 0);
+  view.togglePinBuffer('b3', cx);
+  assert.deepEqual(view.buffers.map(b => b.id), ['b2', 'b3', 'b1']);
+  assert.equal(b3.pinned, false);
+});

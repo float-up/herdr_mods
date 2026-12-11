@@ -132,6 +132,7 @@ function createBuffer(req, root) {
     text: null,
     savedText: null,
     dirty: false,
+    pinned: false,
     saving: false,
     saveError: null,
     saveConflict: false,
@@ -451,6 +452,9 @@ export default class SearchFiles extends View {
     if (command === 'copy-path') {
       return this.copyCurrentPath(cx);
     }
+    if (command === 'toggle-pin') {
+      return this.activeBufferId ? this.togglePinBuffer(this.activeBufferId, cx) : false;
+    }
     if (!this.file) return false;
     switch (command) {
       case 'find': this.openFind(cx); return true;
@@ -498,6 +502,13 @@ export default class SearchFiles extends View {
 
   handleCloseShortcut(cx) {
     const active = this.activeBuffer();
+    // Like VS Code: keyboard close never drops a pinned tab; unpin first.
+    if (active?.pinned) {
+      try {
+        notify({ title: '标签已固定', body: `${active.name} 已固定，点击标签上的图钉取消固定后再关闭`, level: 'info', timeout: 1800 });
+      } catch { /* ignore */ }
+      return;
+    }
     if (active && this.buffers.length > 1) {
       this.requestCloseBuffer(active.id, cx);
       return;
@@ -967,9 +978,9 @@ export default class SearchFiles extends View {
       return;
     }
 
-    // Evict oldest clean non-active buffer if at cap.
+    // Evict oldest clean, unpinned, non-active buffer if at cap.
     if (this.buffers.length >= MAX_BUFFERS) {
-      const victimIdx = this.buffers.findIndex(b => !b.dirty && b.id !== this.activeBufferId);
+      const victimIdx = this.buffers.findIndex(b => !b.dirty && !b.pinned && b.id !== this.activeBufferId);
       if (victimIdx >= 0) {
         const [victim] = this.buffers.splice(victimIdx, 1);
         this.releaseBuffer(victim);
@@ -1119,6 +1130,19 @@ export default class SearchFiles extends View {
     if (this.treeOpen) this.revealFileInTree(buf, cx);
     this.syncPaneTitle();
     cx.notify();
+  }
+
+  // Pinned tabs stay grouped at the front in pin order; unpinning moves the tab
+  // to the head of the unpinned group (VS Code ordering).
+  togglePinBuffer(bufId, cx) {
+    const idx = this.buffers.findIndex(b => b.id === bufId);
+    if (idx < 0) return false;
+    const [buf] = this.buffers.splice(idx, 1);
+    buf.pinned = !buf.pinned;
+    const firstUnpinned = this.buffers.findIndex(b => !b.pinned);
+    this.buffers.splice(firstUnpinned < 0 ? this.buffers.length : firstUnpinned, 0, buf);
+    cx?.notify?.();
+    return true;
   }
 
   requestCloseBuffer(bufId, cx) {
@@ -2383,8 +2407,9 @@ export default class SearchFiles extends View {
               .border_color(active ? alpha(p.blueFill, '77') : t.border)
               .bg(active ? t.background : t.chrome)
               .hover(s => s.when(!active, h => h.bg(t.hover)))
-              .tooltip(`${b.on ? `${b.on}:${b.path}` : b.path}\n⌘L 复制路径`)
+              .tooltip(`${b.on ? `${b.on}:${b.path}` : b.path}\n⌘L 复制路径 · 右键${b.pinned ? '取消固定' : '固定标签'}`)
               .on_click((_e, cx) => this.selectBuffer(b.id, cx))
+              .on_mouse_down('right', (_e, cx) => { cx.stop_propagation(); this.togglePinBuffer(b.id, cx); })
               .child(div().min_w(0).truncate().text_size(11.5)
                 .text_color(active ? t.foreground : t.muted)
                 .when(active, e => e.font_semibold())
@@ -2394,12 +2419,24 @@ export default class SearchFiles extends View {
               .when(Boolean(b.saveNotice && !b.dirty && !b.saving), e => e.child(div().flex_none()
                 .px(4).rounded(3).bg(alpha(p.greenFill, p.dark ? '26' : '18'))
                 .text_size(9.5).font_semibold().text_color(p.green).child(b.saveNotice)))
-              .child(div().id(`buf-close-${b.id}`).w(16).h(16).flex_none().flex().items_center().justify_center()
-                .rounded(4).text_size(10).text_color(t.dim)
+              .when(!b.pinned && active, e => e.child(div().id(`buf-pin-${b.id}`).w(16).h(16).flex_none()
+                .flex().items_center().justify_center().rounded(4).text_color(t.dim)
                 .hover(s => s.bg(t.hover).text_color(t.foreground))
-                .tooltip('关闭标签 (⌘W)')
-                .on_click((_e, cx) => { cx.stop_propagation(); this.requestCloseBuffer(b.id, cx); })
-                .child('×'));
+                .tooltip('固定标签（固定后置前、不被自动回收、⌘W 不关闭）')
+                .on_click((_e, cx) => { cx.stop_propagation(); this.togglePinBuffer(b.id, cx); })
+                .child(svg('mods/code-search-files/pin.svg').size(11).text_color(t.dim))))
+              .child(b.pinned
+                ? div().id(`buf-unpin-${b.id}`).w(16).h(16).flex_none().flex().items_center().justify_center()
+                  .rounded(4).hover(s => s.bg(t.hover))
+                  .tooltip('取消固定')
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.togglePinBuffer(b.id, cx); })
+                  .child(svg('mods/code-search-files/pin.svg').size(11).text_color(p.blue))
+                : div().id(`buf-close-${b.id}`).w(16).h(16).flex_none().flex().items_center().justify_center()
+                  .rounded(4).text_size(10).text_color(t.dim)
+                  .hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .tooltip('关闭标签 (⌘W)')
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.requestCloseBuffer(b.id, cx); })
+                  .child('×'));
           })))
         // Right action group
         .when(Boolean(buf && (buf.dirty || buf.saving)), el => el
