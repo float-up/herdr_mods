@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  shouldPollRemote, parseProbeOutput, computeCpuPercent, formatBytes, formatMetricsSummary, metricLevel,
+  POLL_INTERVAL_MS, PROBE_SCRIPT,
+  shouldPollRemote, parseProbeOutput, computeCpuPercent, formatBytes, formatMetricsSummary, metricLevel, diskAvailLevel,
 } from '../mods/remote-status/metrics.js';
 
 test('shouldPollRemote enforces lazy polling only when an SSH space is active and focused', () => {
@@ -159,4 +160,76 @@ test('parseProbeOutput prefers monotonic /proc/uptime over wall-clock ts', () =>
     'ncpu=4',
   ].join('\n'));
   assert.equal(s.timeNs, 1234560000000);
+});
+
+test('shared-host cgroup v2 sample, large overlay disk remaining display, and 3s refresh interval are formatted accurately', () => {
+  assert.equal(POLL_INTERVAL_MS, 3000);
+  const s1 = parseProbeOutput([
+    'up=27834190.00',
+    'cg=2',
+    'c2_us=6029000000',
+    'c2_max=4800000 100000',
+    'm2_cur=492904448',
+    'm2_max=206158430208',
+    'm2_anon=196186112',
+    'm2_file=46100480',
+    'm2_inactive_file=13328384',
+    'pm_MemTotal=2376812484',
+    'pm_MemAvailable=1185623120',
+    'ncpu=48',
+    'dftype=overlay',
+    'df=3574859848\t2745421740\t647770476\t81%\t/',
+  ].join('\n'));
+  const s2 = parseProbeOutput([
+    'up=27834193.00',
+    'cg=2',
+    // +14.4s CPU over 3s across 48 cores => 14.4 / 144 = 10%
+    'c2_us=6043400000',
+    'c2_max=4800000 100000',
+    'm2_cur=492904448',
+    'm2_max=206158430208',
+    'm2_anon=196186112',
+    'm2_file=46100480',
+    'm2_inactive_file=13328384',
+    'pm_MemTotal=2376812484',
+    'pm_MemAvailable=1185623120',
+    'ncpu=48',
+    'dftype=overlay',
+    'df=3574859848\t2745421740\t647770476\t81%\t/',
+  ].join('\n'));
+
+  assert.equal(s2.cpu.source, 'cgroup2');
+  assert.equal(s2.cpu.cores, 48);
+  assert.equal(s2.mem.source, 'cgroup2');
+  assert.equal(s2.mem.limit, 206158430208);
+  assert.equal(s2.disk.fstype, 'overlay');
+  assert.equal(s2.disk.sharedOverlay, true);
+  assert.ok(Math.abs(computeCpuPercent(s1, s2) - 10) < 0.001);
+
+  const summary = formatMetricsSummary(
+    { cpu: s2.cpu, mem: s2.mem, disk: s2.disk, cpuPct: computeCpuPercent(s1, s2) },
+    'dev-container',
+  );
+  assert.deepEqual(summary.items[2], { key: 'disk', label: 'DISK', text: 'remain 618G', level: 'normal' });
+  assert.equal(diskAvailLevel(110 * 1024 ** 3), 'normal');
+  assert.equal(diskAvailLevel(80 * 1024 ** 3), 'warn');
+  assert.equal(diskAvailLevel(60 * 1024 ** 3), 'crit');
+  assert.match(summary.tooltip, /容器配额 48 核/);
+  assert.match(summary.tooltip, /\/ 192G/);
+  assert.match(summary.tooltip, /磁盘：剩余 618G/);
+  assert.match(summary.tooltip, /overlay，可能为宿主机共享盘/);
+  assert.match(summary.tooltip, /每 3 秒刷新/);
+  assert.match(PROBE_SCRIPT, /\/proc\/1\/cgroup/);
+  assert.match(PROBE_SCRIPT, /\/proc\/self\/cgroup/);
+
+  // Smaller dedicated overlay volumes (< 1 TiB) keep percentage display.
+  const dedicatedOverlay = parseProbeOutput([
+    'cg=1',
+    'ncpu=16',
+    'dftype=overlay',
+    'df=263113732\t243599096\t19498252\t93%\t/',
+  ].join('\n'));
+  assert.equal(dedicatedOverlay.disk.sharedOverlay, false);
+  const dedicatedSummary = formatMetricsSummary({ disk: dedicatedOverlay.disk }, 'devbox');
+  assert.deepEqual(dedicatedSummary.items[2], { key: 'disk', label: 'DISK', text: '93%', level: 'crit' });
 });
