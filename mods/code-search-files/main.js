@@ -48,6 +48,7 @@ const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new M
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
 const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v2')] ??= new Map();
 const TAB_SESSIONS = globalThis[Symbol.for('herdr.codeEditor.tabSessions.v1')] ??= new Map();
+const SPACE_SESSIONS = globalThis[Symbol.for('herdr.codeEditor.spaceSessions.v1')] ??= new Map();
 const FIND_SPOTLIGHT = globalThis[Symbol.for('herdr.codeEditor.findSpotlight.v1')] ??= {
   owners: new Set(),
   baseTheme: null,
@@ -277,27 +278,34 @@ export default class SearchFiles extends View {
     this.width = 760;
     this.height = 720;
     this.paneId = p.pane ?? null;
+    this.excludePane = p.excludePane ?? null;
+    this.sourceTab = p.sourceTab ?? null;
     this.lastPaneTitle = null;
     this.lastRequest = null;
 
     // Resolve space/tab/root context
     const initReq = p.initialRequest ?? null;
+    this.standaloneTab = Boolean(p.standaloneTab || p.sessionSnapshot || p.sourceTab || (!initReq && p.showTree));
     const allSpaces = spaces();
     const allPanes = panes();
     const active = focused();
     const activeSpace = (initReq?.space ? allSpaces.find(s => s.id === initReq.space) : null)
+      ?? (p.targetSpace ? allSpaces.find(s => s.id === p.targetSpace) : null)
       ?? (active?.space ? allSpaces.find(s => s.id === active.space) : null)
       ?? allSpaces.find(s => s.active)
       ?? allSpaces[0]
       ?? null;
-    const activeTabId = initReq?.tab
+    const rawTabId = initReq?.tab
       ?? active?.tab
       ?? activeSpace?.tabs?.find(t => t.active)?.id
       ?? activeSpace?.tabs?.[0]?.id
       ?? null;
-    const refPane = allPanes.find(x => x.tab === activeTabId && x.cwd) ?? null;
+    const activeTabId = (this.standaloneTab || (this.sourceTab && rawTabId === this.sourceTab))
+      ? null
+      : rawTabId;
+    const refPane = allPanes.find(x => x.tab === rawTabId && x.cwd) ?? null;
 
-    this.targetSpace = initReq?.space ?? activeSpace?.id ?? null;
+    this.targetSpace = initReq?.space ?? p.targetSpace ?? activeSpace?.id ?? null;
     this.targetTab = activeTabId;
     this.on = initReq ? (initReq.on ?? null) : (activeSpace?.machine ?? null);
     this.root = normalizeAbsPath(
@@ -378,16 +386,27 @@ export default class SearchFiles extends View {
     this.loadDraftStore(cx);
 
     const explicitSnapshot = normalizeSessionSnapshot(p.sessionSnapshot);
-    const savedTabSession = !explicitSnapshot && this.targetTab ? TAB_SESSIONS.get(this.targetTab) ?? null : null;
+    const savedTabSession = !explicitSnapshot && !this.standaloneTab && this.targetTab
+      ? TAB_SESSIONS.get(this.targetTab) ?? null
+      : null;
+    const rawSpaceSession = !explicitSnapshot && !savedTabSession && this.targetSpace
+      ? SPACE_SESSIONS.get(this.targetSpace) ?? null
+      : null;
+    const savedSpaceSession = rawSpaceSession && (rawSpaceSession.on ?? null) === (this.on ?? null)
+      ? rawSpaceSession
+      : null;
+    const savedSession = savedTabSession ?? savedSpaceSession;
 
     if (explicitSnapshot) {
       this.restoreSessionSnapshot(explicitSnapshot, cx, { activate: true, focus: true });
+      this.saveSpaceSession();
     } else if (initReq) {
       this.lastRequest = initReq.id ?? null;
       if (initReq.kind === 'dir') {
-        if (initReq.restoreSession && savedTabSession) {
-          TAB_SESSIONS.delete(this.targetTab);
-          this.restoreSessionSnapshot(savedTabSession, cx, { activate: true, focus: initReq.focus !== false });
+        if (initReq.restoreSession && savedSession) {
+          if (savedTabSession && this.targetTab) TAB_SESSIONS.delete(this.targetTab);
+          this.restoreSessionSnapshot(savedSession, cx, { activate: true, focus: initReq.focus !== false });
+          this.saveSpaceSession();
         } else {
           if (savedTabSession?.buffers?.length) {
             TAB_SESSIONS.delete(this.targetTab);
@@ -403,14 +422,21 @@ export default class SearchFiles extends View {
         }
         this.openBuffer(initReq, cx);
       }
-    } else if (savedTabSession) {
-      TAB_SESSIONS.delete(this.targetTab);
-      this.restoreSessionSnapshot(savedTabSession, cx, { activate: true, focus: true });
+    } else if (savedSession) {
+      if (savedTabSession && this.targetTab) TAB_SESSIONS.delete(this.targetTab);
+      this.restoreSessionSnapshot(savedSession, cx, { activate: true, focus: true });
+      this.saveSpaceSession();
     }
     if (this.treeOpen && !this.treeContext) {
       this.refreshTree(cx, true);
     }
     this.syncPaneTitle();
+    if (!this.paneId) {
+      cx.timer.after(80, () => {
+        if (this._closed) return;
+        if (this.claimPaneId()) this.syncPaneTitle();
+      });
+    }
   }
 
   claimPaneId() {
@@ -419,18 +445,24 @@ export default class SearchFiles extends View {
     for (const [id, owner] of [...CLAIMED_PANES.entries()]) {
       if (!liveIds.has(id) || owner?._closed) CLAIMED_PANES.delete(id);
     }
-    if (this.paneId && liveIds.has(this.paneId)) {
+    if (this.paneId && this.paneId !== this.excludePane && liveIds.has(this.paneId)) {
       CLAIMED_PANES.set(this.paneId, this);
       const live = all.find(p => p.pane === this.paneId);
       if (live?.tab) this.targetTab = live.tab;
       return this.paneId;
     }
     this.paneId = null;
-    const unclaimed = all.filter(p => p.mod === EDITOR_MOD && (!CLAIMED_PANES.has(p.pane) || CLAIMED_PANES.get(p.pane) === this));
-    // On mod hot-reload the old view may not have run close() yet; allow reclaiming a same-tab pane.
+    const isEligible = p => p.mod === EDITOR_MOD
+      && (!this.excludePane || p.pane !== this.excludePane)
+      && (!this.sourceTab || p.tab !== this.sourceTab);
+    const unclaimed = all.filter(p => isEligible(p) && (!CLAIMED_PANES.has(p.pane) || CLAIMED_PANES.get(p.pane) === this));
+    // On mod hot-reload the old view may not have run close() yet; allow reclaiming a same-tab pane
+    // only for non-standalone panes bound to an explicit targetTab.
     const candidates = unclaimed.length
       ? unclaimed
-      : all.filter(p => p.mod === EDITOR_MOD && (!this.targetTab || p.tab === this.targetTab));
+      : (!this.standaloneTab && this.targetTab
+        ? all.filter(p => isEligible(p) && p.tab === this.targetTab)
+        : []);
     const match = candidates.find(p => this.targetTab && p.tab === this.targetTab && p.focused)
       ?? candidates.find(p => this.targetTab && p.tab === this.targetTab)
       ?? candidates.find(p => p.focused)
@@ -558,11 +590,15 @@ export default class SearchFiles extends View {
   }
 
   syncPaneTitle() {
-    const pane = this.paneId;
-    if (!pane) return;
+    const live = this.livePane();
+    if (!live || live.pane === this.excludePane) return;
+    const pane = live.pane;
     const buf = this.activeBuffer();
     const title = buf ? buf.name : (baseNameOf(this.root) || 'Files');
-    if (title === this.lastPaneTitle) return;
+    if (title === this.lastPaneTitle || live.name === title) {
+      this.lastPaneTitle = title;
+      return;
+    }
     this.lastPaneTitle = title;
     try {
       run('pane.rename', { pane, name: title });
@@ -660,6 +696,7 @@ export default class SearchFiles extends View {
       }
       this.skipSessionSave = true;
       this.clearTabSession();
+      this.clearSpaceSession();
       this.closeSelfPane(cx);
       return;
     }
@@ -670,6 +707,7 @@ export default class SearchFiles extends View {
     }
     this.skipSessionSave = true;
     this.clearTabSession();
+    this.clearSpaceSession();
     this.closeSelfPane(cx);
   }
 
@@ -693,8 +731,23 @@ export default class SearchFiles extends View {
     };
   }
 
+  saveSpaceSession(spaceId = this.targetSpace) {
+    if (!spaceId) return false;
+    if (!this.buffers.length) {
+      SPACE_SESSIONS.delete(spaceId);
+      return false;
+    }
+    putBounded(SPACE_SESSIONS, spaceId, this.buildSessionSnapshot(), MAX_TAB_SESSIONS);
+    return true;
+  }
+
+  clearSpaceSession(spaceId = this.targetSpace) {
+    if (spaceId) SPACE_SESSIONS.delete(spaceId);
+  }
+
   saveTabSession(tabId = this.targetTab) {
-    if (!tabId) return false;
+    const savedSpace = this.saveSpaceSession(this.targetSpace);
+    if (!tabId) return savedSpace;
     if (!this.buffers.length) {
       TAB_SESSIONS.delete(tabId);
       return false;
@@ -764,6 +817,9 @@ export default class SearchFiles extends View {
       const space = spaces().find(s => (s.tabs ?? []).some(t => t.id === tabId));
       const otherTabs = (space?.tabs ?? []).filter(t => t.id !== tabId);
       if (otherTabs.length > 0) {
+        if (!this.skipSessionSave && this.buffers.length > 0) {
+          this.saveSpaceSession(this.targetSpace);
+        }
         this.skipSessionSave = true;
         this.clearTabSession(tabId);
         run('tab.close', { id: tabId });
@@ -772,6 +828,7 @@ export default class SearchFiles extends View {
     }
     // Fallback for lone pane in lone tab: clear buffers & show explorer
     this.clearTabSession(tabId);
+    this.clearSpaceSession(this.targetSpace);
     for (const buf of [...this.buffers]) this.releaseBuffer(buf);
     this.buffers = [];
     this.activeBufferId = null;
@@ -782,8 +839,9 @@ export default class SearchFiles extends View {
   async close() {
     this._closed = true;
     releaseFindSpotlight(this);
-    if (!this.skipSessionSave && this.targetTab && this.buffers.length > 0) {
-      this.saveTabSession(this.targetTab);
+    if (!this.skipSessionSave && this.buffers.length > 0) {
+      if (this.targetTab) this.saveTabSession(this.targetTab);
+      else this.saveSpaceSession(this.targetSpace);
     }
     if (this.paneId && CLAIMED_PANES.get(this.paneId) === this) CLAIMED_PANES.delete(this.paneId);
     this.findHistory?.remember(this.findQuery);
@@ -867,6 +925,7 @@ export default class SearchFiles extends View {
     const snapshot = this.buildSessionSnapshot();
     const p = this.livePane();
     const siblingCount = p ? panes().filter(x => x.tab === p.tab).length : 0;
+    if (this.buffers.length > 0) this.saveSpaceSession(this.targetSpace);
     this.skipSessionSave = true;
     this.clearTabSession();
     run('tab.new', {
@@ -876,6 +935,10 @@ export default class SearchFiles extends View {
       props: {
         sessionSnapshot: snapshot,
         showTree: snapshot.treeOpen,
+        standaloneTab: true,
+        targetSpace: this.targetSpace,
+        excludePane: p?.pane ?? null,
+        sourceTab: p?.tab ?? null,
       },
     });
     if (p && siblingCount > 1) {
@@ -1182,6 +1245,7 @@ export default class SearchFiles extends View {
         this.recomputeFind(cx, { text: existing.text ?? '', jump: false, skipNotify: true });
       }
       if (this.treeOpen) this.revealFileInTree(existing, cx);
+      this.saveSpaceSession();
       this.syncPaneTitle();
       cx.notify();
       return;
@@ -1208,6 +1272,7 @@ export default class SearchFiles extends View {
       this.restoreZoomAfterBlame();
     }
     if (this.treeOpen) this.revealFileInTree(buf, cx);
+    this.saveSpaceSession();
     this.syncPaneTitle();
     this.loadBufferContent(buf, req, cx);
     cx.notify();
@@ -1347,6 +1412,7 @@ export default class SearchFiles extends View {
       buf.editor?.focus();
     }
     if (this.treeOpen) this.revealFileInTree(buf, cx);
+    this.saveSpaceSession();
     this.syncPaneTitle();
     cx.notify();
   }
@@ -1360,6 +1426,7 @@ export default class SearchFiles extends View {
     buf.pinned = !buf.pinned;
     const firstUnpinned = this.buffers.findIndex(b => !b.pinned);
     this.buffers.splice(firstUnpinned < 0 ? this.buffers.length : firstUnpinned, 0, buf);
+    this.saveSpaceSession();
     cx?.notify?.();
     return true;
   }
@@ -1393,6 +1460,7 @@ export default class SearchFiles extends View {
         this.blameMode = false;
         this.restoreZoomAfterBlame();
         this.clearTabSession();
+        this.clearSpaceSession();
         if (!this.treeOpen) {
           this.skipSessionSave = true;
           this.closeSelfPane(cx);
@@ -1407,6 +1475,7 @@ export default class SearchFiles extends View {
         next.editor?.focus();
       }
     }
+    if (this.buffers.length > 0) this.saveSpaceSession();
     this.syncPaneTitle();
     cx?.notify?.();
   }

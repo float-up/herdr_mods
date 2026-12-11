@@ -27,7 +27,7 @@ let mockGpuiTheme = {
   radius: { md: 6 },
 };
 const setThemeCalls = [];
-const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
+const vmSandbox = {
   View: class {}, ...find, ...router, ...explorer, ...drafts, findSpotlightMutedColor,
   buildLineOffsets, offsetToLine, splitFilePath,
   checking: () => false,
@@ -48,7 +48,8 @@ const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
   focused: () => ({ tab: 't1', pane: 'p-ed' }),
   panes: () => [{ tab: 't1', pane: 'p1', terminal: 'term1' }, { tab: 't1', pane: 'p-ed', mod: 'code-search-files' }],
   spaces: () => [{ id: 's1', active: true, tabs: [{ id: 't1', active: true }] }],
-});
+};
+const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', vmSandbox);
 
 test('Editor close command closes split pane and focuses sibling terminal without closing tabs', () => {
   for (const file of [null, 'test.txt']) {
@@ -586,4 +587,44 @@ test('nonScrollingMatchRange anchors off-right long-line matches at column 0 whe
   });
   // With softWrap enabled: no horizontal scroll exists, so exact match is preserved
   assert.deepEqual(find.nonScrollingMatchRange(text, offsets, mLong, { softWrap: true, safeCols: 60 }), mLong);
+});
+
+test('standalone Files tab never renames excluded/unregistered pane and restores saved space session', async () => {
+  actions.length = 0;
+  // Save a session from a standalone tab closing via Files toggle / tab close
+  const first = new SearchFiles();
+  const b1 = { id: 'b1', key: '\0/repo/a.js', path: '/repo/a.js', name: 'a.js', on: null, dirty: false, pinned: true, cursorLine: 15, softWrap: false, tabSize: 2, editor: { blur() {}, release() {} } };
+  const b2 = { id: 'b2', key: '\0/repo/b.js', path: '/repo/b.js', name: 'b.js', on: null, dirty: false, pinned: false, cursorLine: 42, softWrap: true, tabSize: 4, editor: { blur() {}, release() {} } };
+  Object.assign(first, {
+    paneId: 'p-standalone-1', targetTab: 't-standalone', targetSpace: 's1', root: '/repo', on: null,
+    treeOpen: true, blameMode: false, skipSessionSave: false, standaloneTab: true,
+    buffers: [b1, b2], activeBufferId: 'b2',
+    findInput: { release() {} }, blameScroll: { release() {} }, treeScroll: { release() {} },
+    restoreZoomAfterBlame() {},
+  });
+  await first.close();
+
+  // Newly opened standalone tab with excludePane='p-ed' must NOT claim p-ed or call pane.rename on it
+  const next = new SearchFiles();
+  Object.assign(next, {
+    paneId: null, excludePane: 'p-ed', sourceTab: 't1', standaloneTab: true,
+    targetTab: null, targetSpace: 's1', root: '/repo', on: null, buffers: [], activeBufferId: null,
+  });
+  assert.equal(next.claimPaneId(), null);
+  next.syncPaneTitle();
+  assert.equal(actions.some(a => a.command === 'pane.rename'), false);
+
+  // Verify close() saved the standalone tab's buffers into SPACE_SESSIONS for s1, and next restores them
+  const loaded = [];
+  next.loadBufferContent = (buf, req) => loaded.push({ path: buf.path, line: req.line });
+  const spaceSessions = vmSandbox.globalThis?.[Symbol.for('herdr.codeEditor.spaceSessions.v1')]
+    ?? vm.runInContext('SPACE_SESSIONS', vmSandbox);
+  const savedForSpace = spaceSessions.get('s1');
+  assert.ok(savedForSpace);
+  next.restoreSessionSnapshot(savedForSpace, { notify() {}, spawn() {} });
+  assert.deepEqual(next.buffers.map(b => [b.path, b.pinned, b.cursorLine]), [
+    ['/repo/a.js', true, 15],
+    ['/repo/b.js', false, 42],
+  ]);
+  assert.deepEqual(loaded, [{ path: '/repo/b.js', line: 42 }]);
 });
