@@ -313,12 +313,11 @@ export function formatMetricsSummary(snapshot, machine) {
 
   const fmtPct = v => (v === null || v === undefined || !Number.isFinite(v) ? '—' : `${Math.round(v)}%`);
   const availText = snapshot?.disk ? formatBytes(snapshot.disk.avail) : '—';
-  const diskText = availText === '—' ? '—' : `remain ${availText}`;
   const diskLevel = snapshot?.disk ? diskAvailLevel(snapshot.disk.avail) : 'normal';
   const items = [
     { key: 'cpu', label: 'CPU', text: fmtPct(cpuPct), level: metricLevel(cpuPct) },
     { key: 'mem', label: 'MEM', text: fmtPct(memPct), level: metricLevel(memPct) },
-    { key: 'disk', label: 'DISK', text: diskText, level: diskLevel },
+    { key: 'disk', label: 'DISK', text: availText, suffix: availText === '—' ? null : 'remain', level: diskLevel },
   ];
 
   const lines = [`远端空间：${machine}`];
