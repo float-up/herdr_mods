@@ -56,3 +56,26 @@ export function lookupRecoverableDraft(store, on, absolutePath, diskText) {
     updatedAt: entry.updatedAt,
   };
 }
+
+// Apply only this copy's edits to the latest disk snapshot. Native CAS makes
+// overlapping copies retry instead of replacing one another's recovery data.
+export async function persistDraftChanges(changes, { read, write, conflict }) {
+  const edits = new Map(changes);
+  for (let attempt = 0; ; attempt++) {
+    const expected = await read();
+    const store = normalizeDraftStore(expected === null ? {} : JSON.parse(expected));
+    for (const [key, value] of edits) {
+      if (changes.get(key) !== value) continue;
+      if (value === null) delete store[key];
+      else store[key] = value;
+    }
+    const next = normalizeDraftStore(store);
+    try {
+      await write(JSON.stringify(next), expected);
+      for (const [key, value] of edits) if (changes.get(key) === value) changes.delete(key);
+      return next;
+    } catch (error) {
+      if (attempt >= 3 || !conflict(error)) throw error;
+    }
+  }
+}

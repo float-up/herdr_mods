@@ -32,3 +32,25 @@ test('draft store saves, recovers, detects external changes, removes, and bounds
   assert.equal(lookupRecoverableDraft(store, null, '/f0.txt', 's'), null);
   assert.equal(lookupRecoverableDraft(store, null, `/f${MAX_DRAFTS + 4}.txt`, 's')?.draftText, `d${MAX_DRAFTS + 4}`);
 });
+
+test('independent draft writers merge and retry CAS without resurrecting deleted drafts', async () => {
+  const { persistDraftChanges, draftKey } = await import('../mods/code-search-files/drafts.js');
+  let disk = null;
+  let first = true;
+  const keyA = draftKey(null, '/a'), keyB = draftKey(null, '/b');
+  const value = path => upsertDraft({}, null, path, 'saved', 'edited')[draftKey(null, path)];
+  const changesA = new Map([[keyA, value('/a')]]), changesB = new Map([[keyB, value('/b')]]);
+  const io = { read: async () => disk, conflict: e => e.message === 'stale', write: async (text, expected) => {
+    if (first) { first = false; await persistDraftChanges(changesB, io); }
+    if (disk !== expected) throw new Error('stale');
+    disk = text;
+  } };
+  await persistDraftChanges(changesA, io);
+  assert.deepEqual(Object.keys(JSON.parse(disk)).sort(), [keyA, keyB]);
+  changesA.set(keyA, null);
+  await persistDraftChanges(changesA, io);
+  changesB.set(keyB, value('/b'));
+  await persistDraftChanges(changesB, io);
+  assert.deepEqual(Object.keys(JSON.parse(disk)), [keyB]);
+  assert.equal(changesA.size + changesB.size, 0);
+});

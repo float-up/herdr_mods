@@ -18,7 +18,7 @@ import {
 import * as fs from 'fs/promises';
 import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
 import { matchRange } from './selection.js';
-import { saveTextFile } from './file-save.js';
+import { saveTextFile, isLocalConflictError } from './file-save.js';
 import { editorSyntax, editorLanguageFor, findSpotlightMutedColor } from './syntax.js';
 import {
   findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
@@ -41,7 +41,7 @@ import {
   ancestorFolders, findTreeRowIndex, sharedRepoStatus, listDirectory,
 } from './explorer.js';
 import {
-  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft,
+  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey, persistDraftChanges,
 } from './drafts.js';
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
@@ -547,9 +547,13 @@ export default class SearchFiles extends View {
     cx.spawn(async cx => {
       try {
         const raw = await fs.readFile(this.draftFilePath(), 'utf8');
-        this.drafts = normalizeDraftStore(JSON.parse(raw));
+        const loaded = normalizeDraftStore(JSON.parse(raw));
+        for (const [key, value] of this.draftChanges ?? []) {
+          if (value === null) delete loaded[key]; else loaded[key] = value;
+        }
+        this.drafts = normalizeDraftStore(loaded);
       } catch {
-        this.drafts = {};
+        this.drafts ??= {};
       } finally {
         this.draftsLoaded = true;
         // Attach recoverable draft to any buffer that finished loading before drafts.json did.
@@ -568,13 +572,24 @@ export default class SearchFiles extends View {
     });
   }
 
+  stageDraft(on, path, savedText, text) {
+    this.drafts = text === null ? removeDraft(this.drafts, on, path)
+      : upsertDraft(this.drafts, on, path, savedText, text);
+    const key = draftKey(on, path);
+    (this.draftChanges ??= new Map()).set(key, this.drafts[key] ?? null);
+  }
+
   async persistDraftStore() {
+    if (!this.draftChanges?.size) return;
     try {
       const dir = `${appHome()}/data/code-editor`;
       await fs.mkdir(dir, { recursive: true });
-      const data = JSON.stringify(normalizeDraftStore(this.drafts));
-      await fs.writeFile(this.draftFilePath(), data, 'utf8');
-    } catch { /* Best-effort local recovery draft. */ }
+      await persistDraftChanges(this.draftChanges, {
+        read: async () => await fs.exists(this.draftFilePath()) ? fs.readFile(this.draftFilePath(), 'utf8') : null,
+        write: (text, expected) => writeTextFile(this.draftFilePath(), text, expected),
+        conflict: isLocalConflictError,
+      });
+    } catch { /* Keep pending edits for the next flush / close. */ }
   }
 
   updateDraftFor(buf, cx) {
@@ -583,9 +598,8 @@ export default class SearchFiles extends View {
     if (buf.editor) {
       try { text = buf.editor.value(); } catch { /* ignore */ }
     }
-    this.drafts = buf.dirty && text !== null && text !== buf.savedText
-      ? upsertDraft(this.drafts, buf.on, buf.path, buf.savedText, text)
-      : removeDraft(this.drafts, buf.on, buf.path);
+    this.stageDraft(buf.on, buf.path, buf.savedText,
+      buf.dirty && text !== null && text !== buf.savedText ? text : null);
     cx?.spawn(async () => this.persistDraftStore());
   }
 
@@ -856,7 +870,7 @@ export default class SearchFiles extends View {
         let text = buf.text;
         try { if (buf.editor) text = buf.editor.value(); } catch { /* ignore */ }
         if (text !== null && text !== buf.savedText) {
-          this.drafts = upsertDraft(this.drafts, buf.on, buf.path, buf.savedText, text);
+          this.stageDraft(buf.on, buf.path, buf.savedText, text);
           hasDirty = true;
         }
       }
@@ -1447,7 +1461,7 @@ export default class SearchFiles extends View {
     const idx = this.buffers.findIndex(b => b.id === bufId);
     if (idx < 0) return;
     const [removed] = this.buffers.splice(idx, 1);
-    this.drafts = removeDraft(this.drafts, removed.on, removed.path);
+    this.stageDraft(removed.on, removed.path, null, null);
     cx?.spawn?.(async () => this.persistDraftStore());
     this.releaseBuffer(removed);
 
@@ -1929,7 +1943,7 @@ export default class SearchFiles extends View {
   reloadBufferFromDisk(buf, cx) {
     if (!buf || buf.saving) return;
     buf.recoverableDraft = null;
-    this.drafts = removeDraft(this.drafts, buf.on, buf.path);
+    this.stageDraft(buf.on, buf.path, null, null);
     cx.spawn(async () => this.persistDraftStore());
     this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: true }, cx);
     cx.notify();
@@ -1951,7 +1965,7 @@ export default class SearchFiles extends View {
   discardDraft(buf, cx) {
     if (!buf) return;
     buf.recoverableDraft = null;
-    this.drafts = removeDraft(this.drafts, buf.on, buf.path);
+    this.stageDraft(buf.on, buf.path, null, null);
     cx.spawn(async () => this.persistDraftStore());
     cx.notify();
   }
