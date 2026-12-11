@@ -568,3 +568,22 @@ test('jumpToFindMatch centers off-screen match once, then steps through same-scr
   assert.equal(f.view.findCenterTimer, null);
   assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m3.start, end: m3.end });
 });
+
+test('nonScrollingMatchRange anchors off-right long-line matches at column 0 when softWrap is off', () => {
+  const shortLine = 'const dark = 1;\n';
+  const longLine = 'const prefix = "' + 'a'.repeat(120) + '"; const dark = 2;\n';
+  const text = shortLine + longLine;
+  const offsets = buildLineOffsets(text);
+  const mShort = { start: shortLine.indexOf('dark'), end: shortLine.indexOf('dark') + 4 };
+  const mLongStart = text.indexOf('dark', shortLine.length);
+  const mLong = { start: mLongStart, end: mLongStart + 4 };
+
+  // Within visible width: selects exact match
+  assert.deepEqual(find.nonScrollingMatchRange(text, offsets, mShort, { softWrap: false, safeCols: 60 }), mShort);
+  // Past visible width: anchors at column 0 of line 2 so horizontal scroll never moves
+  assert.deepEqual(find.nonScrollingMatchRange(text, offsets, mLong, { softWrap: false, safeCols: 60 }), {
+    start: shortLine.length, end: shortLine.length,
+  });
+  // With softWrap enabled: no horizontal scroll exists, so exact match is preserved
+  assert.deepEqual(find.nonScrollingMatchRange(text, offsets, mLong, { softWrap: true, safeCols: 60 }), mLong);
+});

@@ -22,7 +22,7 @@ import { saveTextFile } from './file-save.js';
 import { editorSyntax, editorLanguageFor, findSpotlightMutedColor } from './syntax.js';
 import {
   findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
-  planFindViewport,
+  planFindViewport, nonScrollingMatchRange,
 } from './find.js';
 import {
   GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES, ZERO_SHA,
@@ -2100,6 +2100,14 @@ export default class SearchFiles extends View {
     return Math.max(6, Math.floor(bodyH / rowH));
   }
 
+  editorSafeCols() {
+    const fontSize = Math.max(9, Math.min(28, Number((typeof settings === 'function' ? settings()?.font_size : null) ?? 12)));
+    const width = this.editorContentW ?? this.width ?? 760;
+    const textPx = Math.max(120, width - 96);
+    const charW = fontSize * 0.65;
+    return Math.max(16, Math.floor(textPx / charW) - 4);
+  }
+
   syncEstViewportForLine(buf, line) {
     const target = buf ?? this;
     const total = target.lineOffsets?.length ?? this.lineOffsets?.length ?? 1;
@@ -2128,17 +2136,23 @@ export default class SearchFiles extends View {
     if (!this.blameMode && this.code) {
       this.cancelFindCenter(false);
       const totalLines = this.lineOffsets?.length ?? 1;
-      const target = this.activeBuffer() ?? this;
+      const buf = this.activeBuffer();
+      const target = buf ?? this;
+      const targetRange = nonScrollingMatchRange(this.fileText, this.lineOffsets, match, {
+        softWrap: Boolean(buf?.softWrap),
+        safeCols: this.editorSafeCols(),
+        tabSize: buf?.tabSize ?? 2,
+      });
       if (!target.estViewport) this.syncEstViewportForLine(target, this.cursorLine);
       const plan = planFindViewport(line, totalLines, this.editorVisibleLines(), target.estViewport);
       target.estViewport = plan.viewport;
       if (!plan.peekLine || !cx?.timer?.after) {
-        try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
+        try { this.code.set_selected_range(targetRange); } catch { /* ignore */ }
       } else {
         const serial = this.findCenterSerial;
         const openSerial = this.openSerial;
         const peekPos = this.lineOffsets[Math.max(0, Math.min(totalLines - 1, plan.peekLine - 1))] ?? 0;
-        this.findCenterPending = { start: match.start, end: match.end, openSerial };
+        this.findCenterPending = { start: targetRange.start, end: targetRange.end, openSerial };
         try { this.code.set_selected_range({ start: peekPos, end: peekPos }); } catch { /* ignore */ }
         this.findCenterTimer = cx.timer.after(32, nextCx => {
           this.findCenterTimer = null;
@@ -2146,7 +2160,7 @@ export default class SearchFiles extends View {
             return;
           }
           this.findCenterPending = null;
-          try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
+          try { this.code.set_selected_range(targetRange); } catch { /* ignore */ }
           nextCx?.notify?.();
         });
       }
@@ -2573,6 +2587,7 @@ export default class SearchFiles extends View {
     const barH = bar ? 32 : 0;
     const bodyH = Math.max(120, totalH - headerH - bannerH - barH);
     this.editorBodyH = bodyH;
+    this.editorContentW = editorW;
 
     const rowH = Math.ceil(fontSize * 1.75);
     const charW = fontSize * 0.64;
