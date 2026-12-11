@@ -29,6 +29,7 @@ class KeysInstallerTests(unittest.TestCase):
         self.assertEqual(keys['mod:code-search-files']['escape'], 'code-search-files.escape')
         self.assertEqual(keys['mod:code-search-files']['cmd-w'], 'code-search-files.close-panel')
         self.assertEqual(keys['mod:code-search-files']['cmd-l'], 'code-search-files.copy-path')
+        self.assertEqual(keys['mod:code-search-files']['cmd-e'], 'code-search-files.toggle-explorer')
         self.assertEqual((self.backup / 'keys.json').read_text(), original)
 
     def test_migrates_old_router_to_focus_scoped_search(self):
@@ -54,6 +55,7 @@ class KeysInstallerTests(unittest.TestCase):
             self.assertNotIn('cmd-f', keys[section])
             self.assertNotIn('ctrl-f', keys[section])
             self.assertNotIn('cmd-l', keys[section])
+            self.assertNotIn('cmd-e', keys[section])
 
     def test_reinstall_does_not_replace_keys_or_trigger_native_keymap_reset(self):
         install_keys(self.home, self.backup)

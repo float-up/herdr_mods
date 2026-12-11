@@ -57,7 +57,7 @@ const FILES_SHORTCUTS = [
   ['cmd-f', 'find'], ['ctrl-f', 'find'],
   ['cmd-g', 'find-next'], ['f3', 'find-next'], ['shift-f3', 'find-prev'],
   ['escape', 'escape'], ['cmd-s', 'save'], ['ctrl-s', 'save'],
-  ['cmd-w', 'close-panel'], ['cmd-l', 'copy-path'],
+  ['cmd-w', 'close-panel'], ['cmd-l', 'copy-path'], ['cmd-e', 'toggle-explorer'],
   ['alt-c', 'toggle-case'], ['alt-w', 'toggle-word'], ['alt-r', 'toggle-regex'],
 ];
 const FILES_COMMANDS = [...new Set(FILES_SHORTCUTS.map(([, command]) => command))];
@@ -454,6 +454,10 @@ export default class SearchFiles extends View {
     }
     if (command === 'toggle-pin') {
       return this.activeBufferId ? this.togglePinBuffer(this.activeBufferId, cx) : false;
+    }
+    if (command === 'toggle-explorer') {
+      this.toggleExplorer(cx);
+      return true;
     }
     if (!this.file) return false;
     switch (command) {
@@ -2288,6 +2292,9 @@ export default class SearchFiles extends View {
       setShared(OPEN_REQUEST_KEY, null);
       if (req.action === 'close') {
         this.requestAction({ type: 'close-pane' }, cx);
+        if (this.pendingAction && this.paneId) {
+          try { run('pane.focus', { pane: this.paneId }); } catch { /* ignore */ }
+        }
         return;
       }
       if (req.action === 'toggle-explorer') {
@@ -2392,7 +2399,7 @@ export default class SearchFiles extends View {
           .border_color(this.treeOpen ? alpha(p.blueFill, '99') : t.border)
           .bg(this.treeOpen ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
           .hover(s => s.bg(t.hover))
-          .tooltip(this.treeOpen ? '收起文件目录树 (⌘⇧E)' : '展开文件目录树 (⌘⇧E)')
+          .tooltip(this.treeOpen ? '收起文件目录树 (⌘E)' : '展开文件目录树 (⌘E)')
           .on_click((_e, cx) => this.toggleExplorer(cx))
           .child(svg('mods/code-search-files/folder.svg').size(13)
             .text_color(this.treeOpen ? p.blue : t.muted)))

@@ -343,3 +343,22 @@ test('Pinned editor tabs group at the front and ignore close shortcut', () => {
   assert.deepEqual(view.buffers.map(b => b.id), ['b2', 'b3', 'b1']);
   assert.equal(b3.pinned, false);
 });
+
+test('toggle-explorer command works via Cmd+E with or without an open file', () => {
+  let refreshed = 0;
+  let notified = 0;
+  const view = new SearchFiles();
+  Object.assign(view, {
+    buffers: [], activeBufferId: null, file: null,
+    treeOpen: true, treeContext: null, treeEntries: new Map(),
+    refreshTree() { refreshed++; },
+    revealFileInTree() {},
+  });
+  const cx = { notify() { notified++; } };
+  assert.equal(view.handleCommand('toggle-explorer', cx), true);
+  assert.equal(view.treeOpen, false);
+  assert.equal(view.handleCommand('code-search-files.toggle-explorer', cx), true);
+  assert.equal(view.treeOpen, true);
+  assert.equal(refreshed, 1);
+  assert.equal(notified, 2);
+});

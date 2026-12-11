@@ -77,7 +77,7 @@ test('spaceDisplayName trims leading emoji when icon already renders it', () => 
 test('buildShortcutGroups documents all key Herdr Mods shortcuts for macOS and non-macOS', () => {
   const macGroups = buildShortcutGroups(true);
   const macKeys = macGroups.flatMap(g => g.items.map(i => i.keys.join('')));
-  for (const expected of ['⌘⇧F', '⌘P', '⌥⌘P', '⌘⇧E', '⌘⇧N', '⌘⇧G', '⌘⇧\\', '⌘F', '⌘S', '⌘L', 'hopen', 'hget']) {
+  for (const expected of ['⌘⇧F', '⌘P', '⌥⌘P', '⌘⇧E', '⌘⇧N', '⌘⇧G', '⌘⇧\\', '⌘F', '⌘S', '⌘L', '⌘E', 'hopen', 'hget']) {
     assert.ok(macKeys.includes(expected), `missing mac shortcut ${expected}`);
   }
   const linuxGroups = buildShortcutGroups(false);

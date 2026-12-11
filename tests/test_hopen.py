@@ -143,11 +143,13 @@ class HopenCliTests(unittest.TestCase):
             '    return div()\n'
             '      .on_mouse_up("left", () => { this.pressed = null; })\n'
             '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))'
+            '.when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))'
             '.when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")));\n'
             '  }\n'
             '}\n'
         )
         patched = patch_tabs(sample)
+        self.assertIn('import { toggleFilesPane, isFilesPaneActive } from "./files-tab.js";', patched)
         self.assertIn('import { consumeTerminalOpenRequests, startTerminalOpenWatcher } from "./open-file-listener.js";', patched)
         self.assertIn('import { createCopyToastWatcher } from "./copy-toast-watcher.js";', patched)
         self.assertIn('  init(_props, cx) {\n    startTerminalOpenWatcher(cx);\n    this.copyToast = createCopyToastWatcher();\n', patched)
@@ -155,6 +157,8 @@ class HopenCliTests(unittest.TestCase):
         self.assertIn('.on_mouse_down_out((e, cx) => this.copyToast?.onMouseDownOut(e, cx))', patched)
         self.assertIn('.on_window_mouse_move((e, cx) => this.copyToast?.onWindowMouseMove(e, cx))', patched)
         self.assertIn('.on_window_mouse_up("left", (e, cx) => this.copyToast?.onWindowMouseUp(e, cx))', patched)
+        self.assertIn('toggleFilesPane()', patched)
+        self.assertIn('isFilesPaneActive()', patched)
         self.assertIn('openChangesTab()', patched)
         self.assertIn('mods/session-agents/codex.svg', patched)
 

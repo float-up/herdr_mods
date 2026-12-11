@@ -4,6 +4,7 @@
 def patch_tabs(source):
     source = (
         'import { openChangesTab, isChangesTabActive } from "./changes-tab.js";\n'
+        'import { toggleFilesPane, isFilesPaneActive } from "./files-tab.js";\n'
         'import { consumeTerminalOpenRequests, startTerminalOpenWatcher } from "./open-file-listener.js";\n'
         'import { createCopyToastWatcher } from "./copy-toast-watcher.js";\n'
         + source
@@ -23,6 +24,20 @@ def patch_tabs(source):
     if source.count(render_before) != 1:
         raise ValueError('Installed Tabs version is incompatible with terminal open-file listener: ' + render_before.strip())
     source = source.replace(render_before, render_after, 1)
+
+    files_before = '.when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))'
+    files_after = (
+        '.when(enabled.includes("files"), el => el.child('
+        'h_flex().id("panel-files").h(28).px(8).gap(5).flex_none().items_center().rounded(6)'
+        '.text_size(12).bg(isFilesPaneActive() ? t.selected : t.chrome)'
+        '.text_color(isFilesPaneActive() ? t.foreground : t.muted)'
+        '.hover(s => s.bg(t.hover)).on_mouse_down("left", stop)'
+        '.on_click(() => toggleFilesPane())'
+        '.child(svg("mods/files/file.svg").size(14)).child("Files")))'
+    )
+    if source.count(files_before) != 1:
+        raise ValueError('Installed Tabs version is incompatible with Files panel button: ' + files_before)
+    source = source.replace(files_before, files_after, 1)
 
     before = '.when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))'
     after = (

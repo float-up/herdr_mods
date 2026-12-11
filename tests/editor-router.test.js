@@ -5,6 +5,8 @@ import {
   OPEN_REQUEST_KEY,
   openInEditor,
   closeEditorInTab,
+  isEditorOpenInTab,
+  toggleFilesPanelInTab,
   toggleExplorerInTab,
 } from '../mods/code-search-files/editor-router.js';
 
@@ -141,16 +143,23 @@ test('closeEditorInTab routes close to existing editor pane and falls back to le
   assert.deepEqual(apiLegacy.calls, [{ name: 'layout.hide', args: { id: 'panel' } }]);
 });
 
-test('toggleExplorerInTab opens split explorer when absent and toggles when present', () => {
+test('toggleFilesPanelInTab opens split explorer when absent, closes pane when present, and hides legacy drawer', () => {
   const api = makeApi({
     spaces: [{ id: 'sp1', machine: null, folder: '/proj', active: true, tabs: [{ id: 't1', active: true }] }],
     panes: [{ pane: 'p1', tab: 't1', terminal: 'term1', cwd: '/proj', focused: true }],
     focused: { space: 'sp1', tab: 't1', pane: 'p1', cwd: '/proj' },
+    layout: {
+      id: 'root',
+      children: [{ id: 'panel', hidden: false, children: [{ id: 'panel-body', active: 'files' }] }],
+    },
   });
-  const openRes = toggleExplorerInTab(api);
+  assert.equal(isEditorOpenInTab(api), false);
+  const openRes = toggleFilesPanelInTab(api);
   assert.equal(openRes.mode, 'split-pane');
-  assert.equal(api.calls[0].args.props.initialRequest.kind, 'dir');
-  assert.equal(api.calls[0].args.props.showTree, true);
+  assert.deepEqual(api.calls[0], { name: 'layout.hide', args: { id: 'panel' } });
+  assert.equal(api.calls[1].name, 'pane.split');
+  assert.equal(api.calls[1].args.props.initialRequest.kind, 'dir');
+  assert.equal(api.calls[1].args.props.showTree, true);
 
   const api2 = makeApi({
     spaces: [{ id: 'sp1', machine: null, folder: '/proj', active: true, tabs: [{ id: 't1', active: true }] }],
@@ -160,8 +169,13 @@ test('toggleExplorerInTab opens split explorer when absent and toggles when pres
     ],
     focused: { space: 'sp1', tab: 't1', pane: 'p1', cwd: '/proj' },
   });
-  const toggleRes = toggleExplorerInTab(api2);
-  assert.equal(toggleRes.mode, 'toggle-explorer');
-  assert.equal(api2.sharedWrites[0].value.action, 'toggle-explorer');
-  assert.equal(api2.calls[0].name, 'pane.focus');
+  assert.equal(isEditorOpenInTab(api2), true);
+  assert.equal(toggleExplorerInTab, toggleFilesPanelInTab);
+  const closeRes = toggleFilesPanelInTab(api2);
+  assert.equal(closeRes.mode, 'close-pane');
+  assert.equal(closeRes.pane, 'p-ed');
+  assert.equal(api2.sharedWrites[0].key, OPEN_REQUEST_KEY);
+  assert.equal(api2.sharedWrites[0].value.action, 'close');
+  assert.equal(api2.sharedWrites[0].value.targetPane, 'p-ed');
+  assert.equal(api2.calls.length, 0);
 });

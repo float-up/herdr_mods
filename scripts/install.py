@@ -414,7 +414,7 @@ elif not (tabs_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(tabs_mod, backup / 'git-tabs')
 patched_tabs = patch_tabs((tabs_mod / 'upstream.js').read_text())
-for name in ('changes-tab.js', 'open-file-model.js', 'open-file-listener.js', 'copy-toast-model.js', 'copy-toast-watcher.js'):
+for name in ('changes-tab.js', 'files-tab.js', 'open-file-model.js', 'open-file-listener.js', 'copy-toast-model.js', 'copy-toast-watcher.js'):
     shutil.copy2(source.parent / 'git-tabs' / name, tabs_mod / name)
 shutil.copy2(router_source, tabs_mod / 'editor-router.js')
 (tabs_mod / 'main.js').write_text(patched_tabs)
