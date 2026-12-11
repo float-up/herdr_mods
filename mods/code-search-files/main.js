@@ -2045,7 +2045,7 @@ export default class SearchFiles extends View {
           offsetY,
           viewportH,
           rowH,
-          barH: 38,
+          barH: 0,
           totalLines: this.lineOffsets.length,
           openedLine: this.findOpenedLine,
           lineOffsets: this.lineOffsets,
@@ -2061,7 +2061,7 @@ export default class SearchFiles extends View {
           offsetY,
           viewportH,
           rowH,
-          barH: 38,
+          barH: 0,
           totalLines: this.lineOffsets.length,
           openedLine: this.findOpenedLine,
           currentRange,
@@ -2542,7 +2542,7 @@ export default class SearchFiles extends View {
         .child(`${buf.tabSize} 空格`));
   }
 
-  findBar(t, p) {
+  findBar(t, p, editorW = 760) {
     if (!this.findOpen || !this.findInput) return null;
     const countText = this.syntaxError ? '高亮加载失败' : this.syntaxPending ? '加载高亮…' : this.findDebounceTimer ? '…' : formatMatchCount(this.findMatches, this.findIndex, {
       query: this.findQuery,
@@ -2555,7 +2555,8 @@ export default class SearchFiles extends View {
       ? extractSeedQuery(this.findDocument.text, this.findSelection)
       : null;
     const showSearchSelected = Boolean(selectedSeed && selectedSeed !== this.findQuery);
-    const optBtn = (id, label, active, tip, key) => div().id(id).h(24).px(6).flex_none()
+    const barW = Math.min(460, Math.max(260, editorW - 28));
+    const optBtn = (id, label, active, tip, key) => div().id(id).h(22).px(5).flex_none()
       .flex().items_center().justify_center().rounded(5).text_size(11).font_semibold().cursor_pointer()
       .border_1().border_color(active ? alpha(p.blueFill, '99') : t.border)
       .bg(active ? alpha(p.blueFill, p.dark ? '30' : '1e') : t.raised)
@@ -2565,17 +2566,18 @@ export default class SearchFiles extends View {
       .on_click((_e, cx) => this.toggleFindOption(key, cx))
       .child(label);
 
-    return h_flex().id('files-find-bar').h(38).flex_none().px(10).gap(6).items_center()
-      .bg(t.surface).border_b(1).border_color(t.border).text_size(12)
-      .child(div().flex_1().min_w(100).h(26).rounded(6).overflow_hidden()
+    return h_flex().id('files-find-bar').absolute().top(8).right(16).w(barW).h(36).px(8).gap(5).items_center()
+      .rounded(8).bg(t.surface).border_1().border_color(t.border).shadow_lg().text_size(12)
+      .on_mouse_down('left', (_e, cx) => cx.stop_propagation())
+      .child(div().flex_1().min_w(72).h(24).rounded(5).overflow_hidden()
         .key_context('SearchKeywordHistory').tooltip('↑ ↓ 搜索历史 · Enter / Shift+Enter 切换匹配')
         .on_action('search-history.previous', (_ev, cx) => this.recallFindHistory(-1, cx))
         .on_action('search-history.next', (_ev, cx) => this.recallFindHistory(1, cx))
         .bg(t.background).border_1()
         .border_color(this.findError ? alpha(p.redFill, 'aa') : noHit ? alpha(p.amberFill, '88') : t.border)
         .child(Input.new(this.findInput).w_full().h_full().text_size(12)))
-      .when(showSearchSelected, el => el.child(div().id('files-find-search-selected').h(24).px(7).flex_none()
-        .flex().items_center().justify_center().rounded(5).text_size(11).font_semibold().cursor_pointer()
+      .when(showSearchSelected, el => el.child(div().id('files-find-search-selected').h(22).px(6).flex_none()
+        .flex().items_center().justify_center().rounded(5).text_size(10.5).font_semibold().cursor_pointer()
         .border_1().border_color(alpha(p.blueFill, '99'))
         .bg(alpha(p.blueFill, p.dark ? '30' : '1e'))
         .text_color(p.blue).hover(s => s.bg(t.hover))
@@ -2585,26 +2587,26 @@ export default class SearchFiles extends View {
       .child(optBtn('files-find-case', 'Aa', this.findCase, '区分大小写 (Alt+C)', 'findCase'))
       .child(optBtn('files-find-word', 'ab', this.findWord, '全词匹配 (Alt+W)', 'findWord'))
       .child(optBtn('files-find-regex', '.*', this.findRegex, '正则表达式 (Alt+R)', 'findRegex'))
-      .when(Boolean(countText), el => el.child(div().id('files-find-count').flex_none().px(4)
-        .text_size(11).font_semibold().tooltip(this.syntaxError ?? '')
+      .when(Boolean(countText), el => el.child(div().id('files-find-count').flex_none().px(3)
+        .text_size(10.5).font_semibold().tooltip(this.syntaxError ?? '')
         .text_color(this.findError ? p.red : noHit ? p.amber : t.muted)
         .when(Boolean(this.findError), e => e.tooltip(this.findError))
         .child(countText)))
-      .child(div().id('files-find-prev').w(24).h(24).flex_none().flex().items_center().justify_center().rounded(5)
+      .child(div().id('files-find-prev').w(22).h(22).flex_none().flex().items_center().justify_center().rounded(5)
         .border_1().border_color(t.border).bg(t.raised)
         .text_color(hasMatches ? t.foreground : t.dim)
         .when(hasMatches, e => e.cursor_pointer().hover(s => s.bg(t.hover))
           .on_click((_e, cx) => this.stepFind(-1, cx)))
         .tooltip('上一个匹配 (Shift+Enter / Shift+F3)')
         .child('↑'))
-      .child(div().id('files-find-next').w(24).h(24).flex_none().flex().items_center().justify_center().rounded(5)
+      .child(div().id('files-find-next').w(22).h(22).flex_none().flex().items_center().justify_center().rounded(5)
         .border_1().border_color(t.border).bg(t.raised)
         .text_color(hasMatches ? t.foreground : t.dim)
         .when(hasMatches, e => e.cursor_pointer().hover(s => s.bg(t.hover))
           .on_click((_e, cx) => this.stepFind(1, cx)))
         .tooltip('下一个匹配 (Enter / F3 / ⌘G)')
         .child('↓'))
-      .child(div().id('files-find-close').w(24).h(24).flex_none().flex().items_center().justify_center().rounded(5)
+      .child(div().id('files-find-close').w(22).h(22).flex_none().flex().items_center().justify_center().rounded(5)
         .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
         .tooltip('关闭查找 (Esc)')
         .on_click((_e, cx) => this.closeFind(cx))
@@ -2814,14 +2816,13 @@ export default class SearchFiles extends View {
     const editorW = Math.max(200, totalW - treeW);
 
     const headerH = 38;
-    const findBar = buf ? this.findBar(t, p) : null;
-    const findBarH = findBar ? 38 : 0;
+    const findBar = buf ? this.findBar(t, p, editorW) : null;
     const banner = this.editBanner(buf, t, p);
     const bannerH = banner ? 36 : 0;
     const bar = buf ? this.commitBar(buf, t, p) : null;
     const barH = bar ? 32 : 0;
-    const bodyH = Math.max(120, totalH - headerH - findBarH - bannerH - barH);
-    this.lastBodyH = this.findOpen ? bodyH : Math.max(120, bodyH - 38);
+    const bodyH = Math.max(120, totalH - headerH - bannerH - barH);
+    this.lastBodyH = bodyH;
 
     const rowH = Math.ceil(fontSize * 1.75);
     const charW = fontSize * 0.64;
@@ -2953,47 +2954,48 @@ export default class SearchFiles extends View {
         .when(showTree, el => el.child(this.explorerSidebar(t, treeW)))
         .when(Boolean(buf) || !showTree, el => el.child(
           v_flex().flex_1().min_w(0).h_full().min_h(0).overflow_hidden()
-            .when(Boolean(findBar), e => e.child(findBar))
             .when(Boolean(banner), e => e.child(banner))
-            .when(!buf, e => e.child(v_flex().flex_1().items_center().justify_center().gap(6).p(20)
-              .child(div().text_size(13).font_medium().text_color(t.muted).child('未打开文件'))
-              .child(div().text_size(11.5).text_color(t.dim).child('从左侧目录树选择文件，或使用 ⌘P / ⌘⇧F / hopen / 终端 Cmd+点击打开'))))
-            .when(Boolean(buf) && this.findOpen && !this.syntaxPending && !this.syntaxError, e => e.child(this.findView(t, p, font, fontSize, editorW, bodyH)))
-            .when(Boolean(buf) && (!this.findOpen || this.syntaxPending || this.syntaxError) && !this.blameMode, e => e.child(buf.editor
-              ? Editor.new(buf.editor).font_family(font).text_size(fontSize).flex_1().min_h(0)
-              : div().flex_1().p(12).text_color(t.muted).child(buf.error || '正在加载文件…')))
-            .when(Boolean(buf) && (!this.findOpen || this.syntaxPending || this.syntaxError) && this.blameMode, e => e.child(
-              div().id('files-blame-view').relative().w_full().h(bodyH).flex_none()
-                .overflow_hidden().font_family(font).text_size(fontSize).track_focus(this.blameHandle)
-                .on_key_down((event, cx) => {
-                  const chord = event.keystroke ?? event.key;
-                  if (chord === 'down') { this.stepBlameLine(1, cx); cx.stop_propagation(); }
-                  else if (chord === 'up') { this.stepBlameLine(-1, cx); cx.stop_propagation(); }
-                })
-                .when(buf.blameLoading && !buf.blameRows.rows.length, b => b.child(v_flex().size_full().items_center().justify_center()
-                  .child(div().text_size(13).text_color(t.muted).child('正在加载逐行 Git Blame…'))))
-                .when(!buf.blameLoading && !buf.blameRows.rows.length, b => b.child(v_flex().size_full().items_center().justify_center().px(20).gap(6)
-                  .child(div().text_size(13).text_color(t.muted).child(buf.blameError || '暂无逐行 Blame 数据'))))
-                .when(buf.blameRows.rows.length > 0, b => b
-                  .child(div().id('files-blame-x').w_full().h(bodyH).overflow_x_scrollbar()
-                    .child(div().w_full().min_w(blameContentW).h(bodyH)
-                      .child(v_virtual_list('files-blame-rows', buf.blameRows.rows.length, rowH,
-                        i => `${buf.id}:${buf.blameRevision}:${i}`,
-                        range => buf.blameRows.rows.slice(range.start, range.end)
-                          .map(row => this.blameRow(row, buf, t, p, fontSize, gutterW, blameColW, rowH)))
-                        .track_scroll(this.blameScroll).w_full().h(bodyH)
-                        .on_item_click((key, cx) => {
-                          const parts = key.split(':');
-                          const idx = Number(parts[parts.length - 1]);
-                          const rev = Number(parts[parts.length - 2]);
-                          if (rev !== buf.blameRevision) return;
-                          const row = buf.blameRows.rows[idx];
-                          if (!row) return;
-                          buf.cursorLine = row.line;
-                          this.onCursorLineChanged(buf, cx);
-                          cx.notify();
-                        }))))
-                  .child(Scrollbar.vertical('files-blame-rows').viewport_from_layout().absolute().inset_0()))))
+            .child(v_flex().relative().flex_1().min_h(0).w_full().overflow_hidden()
+              .when(!buf, e => e.child(v_flex().flex_1().items_center().justify_center().gap(6).p(20)
+                .child(div().text_size(13).font_medium().text_color(t.muted).child('未打开文件'))
+                .child(div().text_size(11.5).text_color(t.dim).child('从左侧目录树选择文件，或使用 ⌘P / ⌘⇧F / hopen / 终端 Cmd+点击打开'))))
+              .when(Boolean(buf) && this.findOpen && !this.syntaxPending && !this.syntaxError, e => e.child(this.findView(t, p, font, fontSize, editorW, bodyH)))
+              .when(Boolean(buf) && (!this.findOpen || this.syntaxPending || this.syntaxError) && !this.blameMode, e => e.child(buf.editor
+                ? Editor.new(buf.editor).font_family(font).text_size(fontSize).flex_1().min_h(0)
+                : div().flex_1().p(12).text_color(t.muted).child(buf.error || '正在加载文件…')))
+              .when(Boolean(buf) && (!this.findOpen || this.syntaxPending || this.syntaxError) && this.blameMode, e => e.child(
+                div().id('files-blame-view').relative().w_full().h(bodyH).flex_none()
+                  .overflow_hidden().font_family(font).text_size(fontSize).track_focus(this.blameHandle)
+                  .on_key_down((event, cx) => {
+                    const chord = event.keystroke ?? event.key;
+                    if (chord === 'down') { this.stepBlameLine(1, cx); cx.stop_propagation(); }
+                    else if (chord === 'up') { this.stepBlameLine(-1, cx); cx.stop_propagation(); }
+                  })
+                  .when(buf.blameLoading && !buf.blameRows.rows.length, b => b.child(v_flex().size_full().items_center().justify_center()
+                    .child(div().text_size(13).text_color(t.muted).child('正在加载逐行 Git Blame…'))))
+                  .when(!buf.blameLoading && !buf.blameRows.rows.length, b => b.child(v_flex().size_full().items_center().justify_center().px(20).gap(6)
+                    .child(div().text_size(13).text_color(t.muted).child(buf.blameError || '暂无逐行 Blame 数据'))))
+                  .when(buf.blameRows.rows.length > 0, b => b
+                    .child(div().id('files-blame-x').w_full().h(bodyH).overflow_x_scrollbar()
+                      .child(div().w_full().min_w(blameContentW).h(bodyH)
+                        .child(v_virtual_list('files-blame-rows', buf.blameRows.rows.length, rowH,
+                          i => `${buf.id}:${buf.blameRevision}:${i}`,
+                          range => buf.blameRows.rows.slice(range.start, range.end)
+                            .map(row => this.blameRow(row, buf, t, p, fontSize, gutterW, blameColW, rowH)))
+                          .track_scroll(this.blameScroll).w_full().h(bodyH)
+                          .on_item_click((key, cx) => {
+                            const parts = key.split(':');
+                            const idx = Number(parts[parts.length - 1]);
+                            const rev = Number(parts[parts.length - 2]);
+                            if (rev !== buf.blameRevision) return;
+                            const row = buf.blameRows.rows[idx];
+                            if (!row) return;
+                            buf.cursorLine = row.line;
+                            this.onCursorLineChanged(buf, cx);
+                            cx.notify();
+                          }))))
+                    .child(Scrollbar.vertical('files-blame-rows').viewport_from_layout().absolute().inset_0()))))
+              .when(Boolean(findBar), e => e.child(findBar)))
             .when(Boolean(bar), e => e.child(bar)))));
   }
 }

@@ -517,12 +517,12 @@ test('closing find with Esc aligns Editor viewport across frames without jumping
   f.view.closeFind(f.cx);
   assert.equal(f.view.findOpen, false);
   assert.equal(focused, 1);
-  // Frame 1 anchors bottom edge (line 139), then frame 2 anchors top edge (line 118), then frame 3 restores center line (129)
+  // Floating find bar has barH = 0: anchors bottom edge (139), then top edge (120), then restores center line (130)
   assert.equal(ranges.length, 1);
   assert.equal(ranges[0].start, f.view.lineOffsets[139]);
   assert.equal(f.timers.length, 2);
   f.timers[0].fn();
-  assert.equal(ranges[1].start, f.view.lineOffsets[118]);
+  assert.equal(ranges[1].start, f.view.lineOffsets[120]);
   f.timers[1].fn();
-  assert.equal(ranges[2].start, f.view.lineOffsets[129]);
+  assert.equal(ranges[2].start, f.view.lineOffsets[130]);
 });
