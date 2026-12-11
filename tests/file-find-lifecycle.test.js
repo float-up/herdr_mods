@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
 import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
-import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-info.js';
+import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-search-files/git-info.js';
 import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
 import * as drafts from '../mods/code-search-files/drafts.js';
@@ -22,7 +22,7 @@ let loadSyntaxImpl;
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
   loadSyntax: (...args) => loadSyntaxImpl(...args),
   View: class {}, ...find, ...router, ...explorer, ...drafts,
-  buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
+  buildLineOffsets, offsetToLine, splitFilePath, buildFindDocument, findDocumentLine, findLineParts,
   run: (command, args) => actions.push({ command, args }),
   notify: n => { const id = `toast-${++toastSeq}`; notifications.push({ id, ...n }); return id; },
   closeOverlay: id => closedOverlays.push(id),
@@ -361,4 +361,100 @@ test('toggle-explorer command works via Cmd+E with or without an open file', () 
   assert.equal(view.treeOpen, true);
   assert.equal(refreshed, 1);
   assert.equal(notified, 2);
+});
+
+test('Files toggle saves open buffers/pin state and restores lazily on reopen, while Cmd+W clears single-file session', () => {
+  actions.length = 0;
+  const view1 = new SearchFiles();
+  const b1 = { id: 'b1', key: '\0/repo/a.js', path: '/repo/a.js', name: 'a.js', on: null, dirty: false, pinned: true, cursorLine: 12, softWrap: true, tabSize: 4, editor: { blur() {}, release() {} } };
+  const b2 = { id: 'b2', key: '\0/repo/b.js', path: '/repo/b.js', name: 'b.js', on: null, dirty: false, pinned: false, cursorLine: 34, softWrap: false, tabSize: 2, editor: { blur() {}, release() {} } };
+  Object.assign(view1, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1', root: '/repo', on: null,
+    treeOpen: false, blameMode: false, skipSessionSave: false,
+    buffers: [b1, b2], activeBufferId: 'b2',
+    restoreZoomAfterBlame() {},
+  });
+  view1.closeSelfPane({ notify() {} });
+  assert.deepEqual(actions.map(x => x.command), ['pane.close', 'pane.focus']);
+
+  // Reopen restores snapshot lazily: only active buffer loads immediately; inactive loads on selectBuffer.
+  const loaded = [];
+  const view2 = new SearchFiles();
+  Object.assign(view2, {
+    targetTab: 't1', targetSpace: 's1', root: '/other', on: null,
+    treeOpen: true, blameMode: false, buffers: [], activeBufferId: null,
+    loadBufferContent(buf, req) { loaded.push({ path: buf.path, line: req?.line }); buf.loading = true; },
+    revealFileInTree() {}, syncPaneTitle() {}, expandZoomForBlame() {},
+  });
+  const saved = view1.buildSessionSnapshot();
+  assert.equal(view2.restoreSessionSnapshot(saved, { notify() {} }), true);
+  assert.deepEqual(view2.buffers.map(b => [b.path, b.pinned, b.cursorLine, b.softWrap, b.tabSize]), [
+    ['/repo/a.js', true, 12, true, 4],
+    ['/repo/b.js', false, 34, false, 2],
+  ]);
+  assert.equal(view2.treeOpen, false);
+  assert.equal(view2.activeBuffer().path, '/repo/b.js');
+  assert.deepEqual(loaded, [{ path: '/repo/b.js', line: 34 }]);
+
+  // Selecting deferred tab triggers on-demand load at its saved line.
+  view2.selectBuffer(view2.buffers[0].id, { notify() {} });
+  assert.deepEqual(loaded, [
+    { path: '/repo/b.js', line: 34 },
+    { path: '/repo/a.js', line: 12 },
+  ]);
+
+  // Explicit Cmd+W on sole unpinned buffer clears saved session.
+  actions.length = 0;
+  const view3 = new SearchFiles();
+  const sole = { id: 'sole', key: '\0/repo/c.js', path: '/repo/c.js', name: 'c.js', on: null, dirty: false, pinned: false, cursorLine: 1, editor: { blur() {}, release() {} } };
+  Object.assign(view3, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1', root: '/repo', on: null,
+    treeOpen: false, skipSessionSave: false, buffers: [sole], activeBufferId: 'sole',
+    restoreZoomAfterBlame() {},
+  });
+  view3.saveTabSession('t1');
+  assert.equal(view3.handleCommand('close-panel', { notify() {} }), true);
+  assert.equal(view3.skipSessionSave, true);
+  assert.deepEqual(actions.map(x => x.command), ['pane.close', 'pane.focus']);
+});
+
+test('popOutToTab transfers all open buffers, pin state and treeOpen to a standalone Files tab and closes split pane', () => {
+  actions.length = 0;
+  const view = new SearchFiles();
+  const b1 = { id: 'b1', key: '\0/repo/a.js', path: '/repo/a.js', name: 'a.js', on: null, dirty: false, pinned: true, cursorLine: 9, softWrap: false, tabSize: 2 };
+  const b2 = { id: 'b2', key: '\0/repo/b.js', path: '/repo/b.js', name: 'b.js', on: null, dirty: false, pinned: false, cursorLine: 25, softWrap: true, tabSize: 4 };
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1', root: '/repo', on: null,
+    treeOpen: true, blameMode: false, skipSessionSave: false,
+    buffers: [b1, b2], activeBufferId: 'b2',
+  });
+  view.popOutToTab({ notify() {} });
+  assert.deepEqual(actions.map(x => x.command), ['tab.new', 'pane.close']);
+  assert.equal(actions[0].args.name, 'Files');
+  assert.equal(actions[0].args.mod, 'code-search-files');
+  assert.equal(actions[0].args.props.showTree, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(actions[0].args.props.sessionSnapshot)), {
+    root: '/repo',
+    on: null,
+    treeOpen: true,
+    blameMode: false,
+    activeKey: '\0/repo/b.js',
+    buffers: [
+      { path: '/repo/a.js', on: null, line: 9, pinned: true, softWrap: false, tabSize: 2 },
+      { path: '/repo/b.js', on: null, line: 25, pinned: false, softWrap: true, tabSize: 4 },
+    ],
+  });
+  assert.equal(actions[1].args.pane, 'p-ed');
+  assert.equal(view.skipSessionSave, true);
+});
+
+test('claimPaneId reclaims same-tab pane after hot-reload even before stale view closes', () => {
+  const stale = new SearchFiles();
+  Object.assign(stale, { paneId: null, targetTab: 't1', _closed: false });
+  assert.equal(stale.claimPaneId(), 'p-ed');
+
+  const reloaded = new SearchFiles();
+  Object.assign(reloaded, { paneId: null, targetTab: 't1', _closed: false });
+  assert.equal(reloaded.claimPaneId(), 'p-ed');
+  assert.equal(reloaded.paneId, 'p-ed');
 });

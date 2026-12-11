@@ -47,7 +47,9 @@ import {
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
-const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v1')] ??= new Set();
+const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v2')] ??= new Map();
+const TAB_SESSIONS = globalThis[Symbol.for('herdr.codeEditor.tabSessions.v1')] ??= new Map();
+const MAX_TAB_SESSIONS = 32;
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
 const MAX_BUFFERS = 16;
 // EditorState and InputState add a deeper `Input` key context. Bind at that
@@ -113,6 +115,40 @@ function heatColor(heat, p, t) {
 
 function bufferKey(on, absolutePath) {
   return `${on ?? ''}\0${normalizeAbsPath(absolutePath)}`;
+}
+
+function normalizeSessionSnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const seen = new Set();
+  const pinned = [];
+  const unpinned = [];
+  for (const item of Array.isArray(raw.buffers) ? raw.buffers : []) {
+    if (!item || typeof item.path !== 'string' || !item.path) continue;
+    const path = normalizeAbsPath(item.path);
+    const on = typeof item.on === 'string' && item.on ? item.on : null;
+    const key = bufferKey(on, path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry = {
+      path,
+      on,
+      line: Math.max(1, Number(item.line) || 1),
+      pinned: Boolean(item.pinned),
+      softWrap: Boolean(item.softWrap),
+      tabSize: item.tabSize === 4 ? 4 : 2,
+    };
+    if (entry.pinned) pinned.push(entry);
+    else unpinned.push(entry);
+  }
+  const buffers = [...pinned, ...unpinned].slice(0, MAX_BUFFERS);
+  return {
+    root: typeof raw.root === 'string' && raw.root ? normalizeAbsPath(raw.root) : null,
+    on: raw.on === undefined ? undefined : (typeof raw.on === 'string' && raw.on ? raw.on : null),
+    treeOpen: Boolean(raw.treeOpen),
+    blameMode: Boolean(raw.blameMode),
+    activeKey: typeof raw.activeKey === 'string' ? raw.activeKey : null,
+    buffers,
+  };
 }
 
 function createBuffer(req, root) {
@@ -220,6 +256,8 @@ export default class SearchFiles extends View {
     this.buffers = [];
     this.activeBufferId = null;
     this.pendingAction = null;
+    this.skipSessionSave = false;
+    this._closed = false;
     this.copyToastId = null;
     this.drafts = {};
     this.draftsLoaded = false;
@@ -272,14 +310,35 @@ export default class SearchFiles extends View {
 
     this.loadDraftStore(cx);
 
-    if (initReq) {
+    const explicitSnapshot = normalizeSessionSnapshot(p.sessionSnapshot);
+    const savedTabSession = !explicitSnapshot && this.targetTab ? TAB_SESSIONS.get(this.targetTab) ?? null : null;
+
+    if (explicitSnapshot) {
+      this.restoreSessionSnapshot(explicitSnapshot, cx, { activate: true, focus: true });
+    } else if (initReq) {
       this.lastRequest = initReq.id ?? null;
       if (initReq.kind === 'dir') {
-        this.root = normalizeAbsPath(initReq.path || this.root);
-        this.treeOpen = true;
+        if (initReq.restoreSession && savedTabSession) {
+          TAB_SESSIONS.delete(this.targetTab);
+          this.restoreSessionSnapshot(savedTabSession, cx, { activate: true, focus: initReq.focus !== false });
+        } else {
+          if (savedTabSession?.buffers?.length) {
+            TAB_SESSIONS.delete(this.targetTab);
+            this.restoreSessionSnapshot(savedTabSession, cx, { activate: false, focus: false });
+          }
+          this.root = normalizeAbsPath(initReq.path || this.root);
+          this.treeOpen = true;
+        }
       } else if (initReq.path) {
+        if (savedTabSession?.buffers?.length) {
+          TAB_SESSIONS.delete(this.targetTab);
+          this.restoreSessionSnapshot(savedTabSession, cx, { activate: false, focus: false });
+        }
         this.openBuffer(initReq, cx);
       }
+    } else if (savedTabSession) {
+      TAB_SESSIONS.delete(this.targetTab);
+      this.restoreSessionSnapshot(savedTabSession, cx, { activate: true, focus: true });
     }
     if (this.treeOpen && !this.treeContext) {
       this.refreshTree(cx, true);
@@ -289,13 +348,22 @@ export default class SearchFiles extends View {
 
   claimPaneId() {
     const all = panes();
-    if (this.paneId && all.some(p => p.pane === this.paneId && p.mod === EDITOR_MOD)) {
-      CLAIMED_PANES.add(this.paneId);
+    const liveIds = new Set(all.filter(p => p.mod === EDITOR_MOD).map(p => p.pane));
+    for (const [id, owner] of [...CLAIMED_PANES.entries()]) {
+      if (!liveIds.has(id) || owner?._closed) CLAIMED_PANES.delete(id);
+    }
+    if (this.paneId && liveIds.has(this.paneId)) {
+      CLAIMED_PANES.set(this.paneId, this);
       const live = all.find(p => p.pane === this.paneId);
       if (live?.tab) this.targetTab = live.tab;
       return this.paneId;
     }
-    const candidates = all.filter(p => p.mod === EDITOR_MOD && !CLAIMED_PANES.has(p.pane));
+    this.paneId = null;
+    const unclaimed = all.filter(p => p.mod === EDITOR_MOD && (!CLAIMED_PANES.has(p.pane) || CLAIMED_PANES.get(p.pane) === this));
+    // On mod hot-reload the old view may not have run close() yet; allow reclaiming a same-tab pane.
+    const candidates = unclaimed.length
+      ? unclaimed
+      : all.filter(p => p.mod === EDITOR_MOD && (!this.targetTab || p.tab === this.targetTab));
     const match = candidates.find(p => this.targetTab && p.tab === this.targetTab && p.focused)
       ?? candidates.find(p => this.targetTab && p.tab === this.targetTab)
       ?? candidates.find(p => p.focused)
@@ -304,7 +372,7 @@ export default class SearchFiles extends View {
     if (match) {
       this.paneId = match.pane;
       this.targetTab = match.tab;
-      CLAIMED_PANES.add(match.pane);
+      CLAIMED_PANES.set(match.pane, this);
     }
     return this.paneId;
   }
@@ -523,6 +591,8 @@ export default class SearchFiles extends View {
         cx?.notify?.();
         return;
       }
+      this.skipSessionSave = true;
+      this.clearTabSession();
       this.closeSelfPane(cx);
       return;
     }
@@ -531,7 +601,79 @@ export default class SearchFiles extends View {
       cx?.notify?.();
       return;
     }
+    this.skipSessionSave = true;
+    this.clearTabSession();
     this.closeSelfPane(cx);
+  }
+
+  buildSessionSnapshot() {
+    const active = this.activeBuffer();
+    const buffers = this.buffers.slice(0, MAX_BUFFERS).map(b => ({
+      path: b.path,
+      on: b.on ?? null,
+      line: Math.max(1, Number(b.cursorLine) || 1),
+      pinned: Boolean(b.pinned),
+      softWrap: Boolean(b.softWrap),
+      tabSize: b.tabSize === 4 ? 4 : 2,
+    }));
+    return {
+      root: this.root,
+      on: this.on ?? null,
+      treeOpen: Boolean(this.treeOpen),
+      blameMode: Boolean(this.blameMode),
+      activeKey: active ? active.key : null,
+      buffers,
+    };
+  }
+
+  saveTabSession(tabId = this.targetTab) {
+    if (!tabId) return false;
+    if (!this.buffers.length) {
+      TAB_SESSIONS.delete(tabId);
+      return false;
+    }
+    putBounded(TAB_SESSIONS, tabId, this.buildSessionSnapshot(), MAX_TAB_SESSIONS);
+    return true;
+  }
+
+  clearTabSession(tabId = this.targetTab) {
+    if (tabId) TAB_SESSIONS.delete(tabId);
+  }
+
+  restoreSessionSnapshot(raw, cx, { activate = true, focus = true } = {}) {
+    const snap = normalizeSessionSnapshot(raw);
+    if (!snap) return false;
+    if (snap.root) this.root = snap.root;
+    if (snap.on !== undefined) this.on = snap.on;
+    for (const item of snap.buffers) {
+      if (this.buffers.length >= MAX_BUFFERS) break;
+      const key = bufferKey(item.on, item.path);
+      if (this.buffers.some(b => b.key === key)) continue;
+      const buf = createBuffer({ path: item.path, on: item.on, line: item.line }, this.root);
+      buf.pinned = item.pinned;
+      buf.softWrap = item.softWrap;
+      buf.tabSize = item.tabSize;
+      buf.loading = false;
+      buf.gitCommitLoading = false;
+      this.buffers.push(buf);
+    }
+    if (!activate) return this.buffers.length > 0;
+    this.treeOpen = this.buffers.length ? snap.treeOpen : true;
+    const target = this.buffers.find(b => b.key === snap.activeKey) ?? this.buffers[0] ?? null;
+    if (target) {
+      this.activeBufferId = target.id;
+      if (snap.blameMode) {
+        this.blameMode = true;
+        this.expandZoomForBlame();
+      }
+      this.loadBufferContent(target, { on: target.on, line: target.cursorLine, column: 1, focus }, cx);
+      if (this.treeOpen) this.revealFileInTree(target, cx);
+    } else {
+      this.activeBufferId = null;
+      this.treeOpen = true;
+    }
+    this.syncPaneTitle();
+    return true;
   }
 
   closeSelfPane(cx) {
@@ -546,6 +688,7 @@ export default class SearchFiles extends View {
     const siblings = tabPanes.filter(p => p.pane !== pane);
 
     if (pane && siblings.length > 0) {
+      if (!this.skipSessionSave) this.saveTabSession(tabId);
       run('pane.close', { pane });
       run('pane.focus', { pane: siblings[0].pane });
       return;
@@ -554,11 +697,14 @@ export default class SearchFiles extends View {
       const space = spaces().find(s => (s.tabs ?? []).some(t => t.id === tabId));
       const otherTabs = (space?.tabs ?? []).filter(t => t.id !== tabId);
       if (otherTabs.length > 0) {
+        this.skipSessionSave = true;
+        this.clearTabSession(tabId);
         run('tab.close', { id: tabId });
         return;
       }
     }
     // Fallback for lone pane in lone tab: clear buffers & show explorer
+    this.clearTabSession(tabId);
     for (const buf of [...this.buffers]) this.releaseBuffer(buf);
     this.buffers = [];
     this.activeBufferId = null;
@@ -567,7 +713,11 @@ export default class SearchFiles extends View {
   }
 
   async close() {
-    if (this.paneId) CLAIMED_PANES.delete(this.paneId);
+    this._closed = true;
+    if (!this.skipSessionSave && this.targetTab && this.buffers.length > 0) {
+      this.saveTabSession(this.targetTab);
+    }
+    if (this.paneId && CLAIMED_PANES.get(this.paneId) === this) CLAIMED_PANES.delete(this.paneId);
     this.findHistory?.remember(this.findQuery);
     this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
@@ -649,46 +799,24 @@ export default class SearchFiles extends View {
   }
 
   runPopOut(cx) {
-    const buf = this.activeBuffer();
-    const tabName = buf?.name || baseNameOf(this.root) || 'Editor';
-    const req = buf
-      ? {
-          id: editorToken(),
-          action: 'open',
-          kind: 'file',
-          path: buf.path,
-          cwd: this.root,
-          on: buf.on,
-          space: this.targetSpace,
-          line: buf.cursorLine,
-          column: 1,
-          blame: this.blameMode,
-          focus: true,
-          showTree: true,
-        }
-      : {
-          id: editorToken(),
-          action: 'open',
-          kind: 'dir',
-          path: this.root,
-          cwd: this.root,
-          on: this.on,
-          space: this.targetSpace,
-          focus: true,
-          showTree: true,
-        };
+    const snapshot = this.buildSessionSnapshot();
     const p = this.livePane();
     const siblingCount = p ? panes().filter(x => x.tab === p.tab).length : 0;
+    this.skipSessionSave = true;
+    this.clearTabSession();
     run('tab.new', {
-      name: tabName,
+      name: 'Files',
       space: this.targetSpace,
       mod: EDITOR_MOD,
-      props: { initialRequest: req, showTree: true },
+      props: {
+        sessionSnapshot: snapshot,
+        showTree: snapshot.treeOpen,
+      },
     });
     if (p && siblingCount > 1) {
       run('pane.close', { pane: p.pane });
     }
-    cx.notify();
+    cx?.notify?.();
   }
 
   // ---- Explorer Tree ----
@@ -958,6 +1086,18 @@ export default class SearchFiles extends View {
     if (existing) {
       this.activeBufferId = existing.id;
       this.pendingAction = null;
+      if (existing.text === null && !existing.loading && !existing.error) {
+        if (req.line != null && Number(req.line) >= 1) existing.cursorLine = Number(req.line);
+        if (req.blame && !this.blameMode) {
+          this.blameMode = true;
+          this.expandZoomForBlame();
+        }
+        if (this.treeOpen) this.revealFileInTree(existing, cx);
+        this.syncPaneTitle();
+        this.loadBufferContent(existing, req, cx);
+        cx.notify();
+        return;
+      }
       this.rememberQuickOpen(req, existing.path, existing.on);
       if (req.line != null && Number(req.line) >= 1 && existing.editor) {
         const text = existing.text ?? '';
@@ -1114,6 +1254,13 @@ export default class SearchFiles extends View {
     this.activeBufferId = buf.id;
     this.pendingAction = null;
     this.findDocument = null;
+    if (buf.text === null && !buf.loading && !buf.error) {
+      if (this.treeOpen) this.revealFileInTree(buf, cx);
+      this.syncPaneTitle();
+      this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: true }, cx);
+      cx.notify();
+      return;
+    }
     if (this.findOpen) {
       this.recomputeFind(cx, { text: buf.text ?? '', jump: false, skipNotify: true });
     }
@@ -1177,11 +1324,15 @@ export default class SearchFiles extends View {
         this.findOpen = false;
         this.blameMode = false;
         this.restoreZoomAfterBlame();
+        this.clearTabSession();
         if (!this.treeOpen) {
+          this.skipSessionSave = true;
           this.closeSelfPane(cx);
           return;
         }
         this.rootHandle.focus();
+      } else if (next.text === null && !next.loading && !next.error) {
+        this.loadBufferContent(next, { on: next.on, line: next.cursorLine, column: 1, focus: true }, cx);
       } else if (this.blameMode) {
         this.blameHandle.focus();
       } else {
@@ -1681,9 +1832,13 @@ export default class SearchFiles extends View {
       const nextDirty = this.anyDirtyBuffer();
       if (nextDirty) {
         this.activeBufferId = nextDirty.id;
-        this.pendingAction = { type: 'close-pane', bufferId: nextDirty.id };
+        this.pendingAction = { type: action.type, bufferId: nextDirty.id };
         cx?.notify?.();
         return;
+      }
+      if (action.type === 'close-panel') {
+        this.skipSessionSave = true;
+        this.clearTabSession();
       }
       this.closeSelfPane(cx);
     } else if (action.type === 'close-buffer') {
@@ -2474,7 +2629,8 @@ export default class SearchFiles extends View {
           .child(toolBtn('editor-zoom', live?.zoomed ? '还原' : '⤢', Boolean(live?.zoomed),
             live?.zoomed ? '退出全屏放大' : '放大当前编辑器窗格 (⌘⇧↩)',
             () => this.toggleZoom()))
-          .child(toolBtn('editor-popout', '↗', false, '在独立标签页打开编辑器',
+          .child(toolBtn('editor-popout', totalW < 460 ? '↗' : '↗ 独立标签', false,
+            '将 Files 面板移至独立标签页（保留所有已打开文件与固定状态）',
             (_e, cx) => this.popOutToTab(cx)))))
       // Main split body: optional Explorer sidebar + active Editor / Find / Blame view
       .child(h_flex().flex_1().min_h(0).w_full().overflow_hidden()

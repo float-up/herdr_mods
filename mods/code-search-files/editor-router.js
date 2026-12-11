@@ -118,6 +118,7 @@ export function normalizeOpenRequest(request, resolved) {
     blame: kind === 'file' && Boolean(request.blame),
     focus: request.focus !== false,
     showTree: request.showTree === true || kind === 'dir',
+    ...(request.restoreSession ? { restoreSession: true } : {}),
     ...(request.recentFile ? { recentFile: request.recentFile } : {}),
   };
 }
@@ -242,6 +243,7 @@ export function toggleFilesPanelInTab(api) {
     pane: resolved.sourcePane,
     showTree: true,
     focus: true,
+    restoreSession: true,
   }, api);
 }
 

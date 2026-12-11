@@ -159,6 +159,7 @@ test('toggleFilesPanelInTab opens split explorer when absent, closes pane when p
   assert.deepEqual(api.calls[0], { name: 'layout.hide', args: { id: 'panel' } });
   assert.equal(api.calls[1].name, 'pane.split');
   assert.equal(api.calls[1].args.props.initialRequest.kind, 'dir');
+  assert.equal(api.calls[1].args.props.initialRequest.restoreSession, true);
   assert.equal(api.calls[1].args.props.showTree, true);
 
   const api2 = makeApi({
