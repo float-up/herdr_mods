@@ -1,4 +1,7 @@
-import { buildLineOffsets, displayColumns } from './git-info.js';
+import { buildLineOffsets, displayColumns, offsetToLine } from './git-info.js';
+
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+const SPACE_CHAR_RE = /\s/u;
 
 function expandTabs(text, column = 0, tabSize = 4) {
   const width = Math.max(1, Number(tabSize) || 4);
@@ -39,9 +42,127 @@ export function findDocumentLine({ text, offsets }, index) {
   return { start, end, next, text: text.slice(start, end) };
 }
 
+// Map a visual column (expanded tabs + display width) to a UTF-16 offset on `line`.
+export function columnToLineOffset(line, visualCol, tabSize = 4) {
+  if (!line || typeof line.text !== 'string') return 0;
+  const target = Math.max(0, Number(visualCol) || 0);
+  const width = Math.max(1, Number(tabSize) || 4);
+  let col = 0;
+  let i = 0;
+  const text = line.text;
+  while (i < text.length) {
+    const cp = text.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = text.slice(i, i + step);
+    const w = ch === '\t' ? (width - (col % width)) : Math.max(1, displayColumns(ch));
+    if (target < col + w * 0.5) return line.start + i;
+    col += w;
+    i += step;
+  }
+  return line.end;
+}
+
+function charClass(ch) {
+  if (!ch) return 'none';
+  if (WORD_CHAR_RE.test(ch)) return 'word';
+  if (SPACE_CHAR_RE.test(ch)) return 'space';
+  return 'punct';
+}
+
+// Compute double-click word selection bounds in document UTF-16 offsets.
+export function wordRangeAtOffset(line, offset) {
+  if (!line || !line.text) return { start: line?.start ?? 0, end: line?.start ?? 0 };
+  const text = line.text;
+  const units = [];
+  for (let i = 0; i < text.length;) {
+    const cp = text.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    units.push({ start: i, end: i + step, cls: charClass(text.slice(i, i + step)) });
+    i += step;
+  }
+  if (!units.length) return { start: line.start, end: line.start };
+  const local = Math.max(0, Math.min(text.length, (Number(offset) || line.start) - line.start));
+  let idx = units.findIndex(u => local >= u.start && local < u.end);
+  if (idx < 0) idx = units.length - 1;
+  if (units[idx].cls !== 'word' && idx > 0 && local === units[idx].start && units[idx - 1].cls === 'word') {
+    idx -= 1;
+  }
+  const cls = units[idx].cls;
+  let lo = idx;
+  let hi = idx;
+  while (lo > 0 && units[lo - 1].cls === cls) lo--;
+  while (hi + 1 < units.length && units[hi + 1].cls === cls) hi++;
+  return { start: line.start + units[lo].start, end: line.start + units[hi].end };
+}
+
+// Compute viewport-aligned anchor lines and final selection range when exiting find view,
+// so Editor remounts at the same visual vertical position without jumping up or down.
+export function computeCloseFindAlignment({
+  offsetY,
+  viewportH,
+  rowH,
+  barH = 38,
+  totalLines,
+  openedLine = 0,
+  currentRange = null,
+  selection = null,
+  lineOffsets = [0],
+  softWrap = false,
+}) {
+  const count = Math.max(1, Number(totalLines) || lineOffsets.length || 1);
+  const safeRowH = Math.max(1, Number(rowH) || 19);
+  const safeOffsetY = Math.max(0, Number(offsetY) || 0);
+  const safeViewportH = Math.max(safeRowH, Number(viewportH) || safeRowH);
+  const safeBarH = Math.max(0, Number(barH) || 0);
+
+  const findTopLine = Math.max(0, Math.min(count - 1, Math.round(safeOffsetY / safeRowH)));
+  const barLines = Math.round(safeBarH / safeRowH);
+  const editorVisibleLines = Math.max(1, Math.floor((safeViewportH + safeBarH) / safeRowH));
+
+  let alignedTopLine = Math.max(0, findTopLine - barLines);
+  const alignedBottomLine = Math.min(count - 1, alignedTopLine + editorVisibleLines - 1);
+  if (alignedBottomLine === count - 1) {
+    alignedTopLine = Math.max(0, count - editorVisibleLines);
+  }
+
+  const inViewport = range => {
+    if (!range) return false;
+    const lineIdx = offsetToLine(lineOffsets, Number(range.start) || 0) - 1;
+    return lineIdx >= alignedTopLine && lineIdx <= alignedBottomLine;
+  };
+
+  let finalRange;
+  if (selection && selection.end > selection.start && inViewport(selection)) {
+    finalRange = { start: selection.start, end: selection.end };
+  } else if (currentRange && inViewport(currentRange)) {
+    finalRange = { start: currentRange.start, end: currentRange.end };
+  } else {
+    const centerLine = Math.min(count - 1, alignedTopLine + Math.floor(editorVisibleLines / 2));
+    const start = lineOffsets[centerLine] ?? 0;
+    finalRange = { start, end: start };
+  }
+
+  let anchorLines = [];
+  if (count > editorVisibleLines) {
+    if (softWrap) {
+      anchorLines = [alignedTopLine];
+    } else if (alignedTopLine >= (Number(openedLine) || 0)) {
+      anchorLines = alignedBottomLine === alignedTopLine
+        ? [alignedTopLine]
+        : [alignedBottomLine, alignedTopLine];
+    } else {
+      anchorLines = alignedBottomLine === alignedTopLine
+        ? [alignedTopLine]
+        : [alignedTopLine, alignedBottomLine];
+    }
+  }
+
+  return { alignedTopLine, alignedBottomLine, anchorLines, finalRange };
+}
+
 // Only visible lines are segmented. Binary search avoids rescanning all 5,000
 // matches for every virtual row; offsets stay in the original UTF-16 text.
-export function findLineParts(line, matches, syntax = [], tabSize = 4) {
+export function findLineParts(line, matches, syntax = [], tabSize = 4, selection = null) {
   let lo = 0, hi = matches.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1, m = matches[mid];
@@ -54,25 +175,45 @@ export function findLineParts(line, matches, syntax = [], tabSize = 4) {
     if (syntax[mid].end <= line.start) syntaxLo = mid + 1;
     else syntaxHi = mid;
   }
+  const hasSelection = Boolean(selection && selection.end > selection.start && selection.end > line.start && selection.start < line.end);
+  const selStart = hasSelection ? Math.max(line.start, selection.start) : -1;
+  const selEnd = hasSelection ? Math.min(line.end, selection.end) : -1;
+
   const parts = [];
   let cursor = line.start, column = 0;
-  const append = (text, matchIndex = -1, kind = null, bold = false) => {
+  const append = (text, matchIndex = -1, kind = null, bold = false, selected = false) => {
     if (!text) return;
     const expanded = expandTabs(text, column, tabSize);
     column = expanded.column;
-    parts.push({ text: expanded.text, matchIndex, ...(kind ? { kind } : {}), ...(bold ? { bold: true } : {}) });
+    parts.push({
+      text: expanded.text,
+      matchIndex,
+      ...(kind ? { kind } : {}),
+      ...(bold ? { bold: true } : {}),
+      ...(selected ? { selected: true } : {}),
+    });
   };
   const appendRange = (start, end, matchIndex = -1) => {
     while (start < end) {
       while (syntaxLo < syntax.length && syntax[syntaxLo].end <= start) syntaxLo++;
       const span = syntax[syntaxLo];
       const inside = span && span.start <= start;
-      const next = Math.min(end, span ? inside ? span.end : span.start : end);
+      let next = Math.min(end, span ? inside ? span.end : span.start : end);
+      let selected = false;
+      if (hasSelection) {
+        if (start < selStart) {
+          next = Math.min(next, selStart);
+        } else if (start < selEnd) {
+          next = Math.min(next, selEnd);
+          selected = true;
+        }
+      }
       append(
         line.text.slice(start - line.start, next - line.start),
         matchIndex,
         inside ? span.kind : null,
         Boolean(inside && span.bold),
+        selected,
       );
       start = next;
     }

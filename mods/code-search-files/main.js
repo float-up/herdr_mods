@@ -19,7 +19,10 @@ import * as fs from 'fs/promises';
 import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
-import { buildFindDocument, findDocumentLine, findLineParts } from './find-view.js';
+import {
+  buildFindDocument, findDocumentLine, findLineParts,
+  columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
+} from './find-view.js';
 import { editorSyntax, editorLanguageFor } from './syntax.js';
 import { loadSyntax } from './syntax-task.js';
 import {
@@ -285,6 +288,14 @@ export default class SearchFiles extends View {
     this.syntaxPending = false;
     this.syntaxError = null;
     this.findScroll = VirtualListScrollHandle.new();
+    this.findXScroll = ScrollHandle.new();
+    this.findSelection = null;
+    this.findDragAnchor = null;
+    this.findDragRow = null;
+    this.findDragging = false;
+    this.findMetrics = null;
+    this.findOpenedLine = 0;
+    this.alignScrollTimers = [];
 
     if (checking()) return;
 
@@ -298,9 +309,12 @@ export default class SearchFiles extends View {
     this.findInput.on('change', (_ev, cx) => this.handleFindInputChange(cx));
     this.findInput.on('submit', (ev, cx) => this.stepFind(ev?.shift ? -1 : 1, cx));
 
-    cx.bind_keys(FILES_SHORTCUTS.map(([keystroke, command]) => ({
-      keystroke, action: `code-search-files.${command}`, context: FILES_KEY_CONTEXT,
-    })));
+    cx.bind_keys([
+      ...FILES_SHORTCUTS.map(([keystroke, command]) => ({
+        keystroke, action: `code-search-files.${command}`, context: FILES_KEY_CONTEXT,
+      })),
+      { keystroke: 'cmd-c', action: 'code-search-files.copy-selection', context: 'CodeSearchFiles' },
+    ]);
     cx.spawn(async cx => {
       for (;;) this.handleCommand(await nextCommand(), cx);
     });
@@ -527,6 +541,13 @@ export default class SearchFiles extends View {
       this.toggleExplorer(cx);
       return true;
     }
+    if (command === 'copy-selection') {
+      if (!this.findOpen || !this.findSelection || this.findSelection.end <= this.findSelection.start || !this.findDocument) return false;
+      const selectedText = this.findDocument.text.slice(this.findSelection.start, this.findSelection.end);
+      if (!selectedText || typeof cx?.write_to_clipboard !== 'function') return false;
+      cx.write_to_clipboard(selectedText);
+      return true;
+    }
     if (!this.file) return false;
     switch (command) {
       case 'find': this.openFind(cx); return true;
@@ -721,6 +742,7 @@ export default class SearchFiles extends View {
     this.findHistory?.remember(this.findQuery);
     this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
+    this.cancelAlignScroll();
     this.treeContext?.watch?.pending?.cancel();
 
     // Flush dirty buffers to local drafts within the 250ms cleanup budget.
@@ -743,6 +765,7 @@ export default class SearchFiles extends View {
     this.findDocument = null;
     this.syntaxRequest++;
     this.findScroll.release();
+    this.findXScroll?.release();
     this.blameScroll.release();
     this.treeScroll?.release();
 
@@ -1254,6 +1277,10 @@ export default class SearchFiles extends View {
     this.activeBufferId = buf.id;
     this.pendingAction = null;
     this.findDocument = null;
+    this.findSelection = null;
+    this.findDragging = false;
+    this.findDragAnchor = null;
+    this.cancelAlignScroll();
     if (buf.text === null && !buf.loading && !buf.error) {
       if (this.treeOpen) this.revealFileInTree(buf, cx);
       this.syncPaneTitle();
@@ -1632,6 +1659,7 @@ export default class SearchFiles extends View {
 
   handleBufferEditorChange(buf, cx) {
     if (!buf?.editor) return;
+    this.cancelAlignScroll();
     let shouldNotify = false;
     if (!buf.dirty && buf.savedText !== null) {
       buf.dirty = true;
@@ -1859,23 +1887,121 @@ export default class SearchFiles extends View {
 
   // ---- In-File Find ----
 
+  cancelAlignScroll() {
+    for (const timer of this.alignScrollTimers ?? []) timer?.cancel?.();
+    this.alignScrollTimers = [];
+  }
+
+  applyEditorViewportAlignment(editor, alignment, cx) {
+    this.cancelAlignScroll();
+    if (!editor || !alignment) return;
+    const { anchorLines, finalRange } = alignment;
+    const buf = this.activeBuffer();
+    const lineOffsets = this.lineOffsets;
+    const setLine = lineIdx => {
+      const off = lineOffsets[Math.max(0, Math.min(lineOffsets.length - 1, lineIdx))] ?? 0;
+      try { editor.set_selected_range({ start: off, end: off }); } catch { /* ignore */ }
+    };
+    const applyFinal = () => {
+      if (this.findOpen || this.code !== editor) return;
+      try { editor.set_selected_range(finalRange); } catch { /* ignore */ }
+      const line = offsetToLine(lineOffsets, finalRange.start);
+      if (line !== this.cursorLine) {
+        this.cursorLine = line;
+        this.onCursorLineChanged(buf, cx);
+      }
+      cx?.notify?.();
+    };
+
+    if (!anchorLines.length || typeof cx?.timer?.after !== 'function') {
+      applyFinal();
+      return;
+    }
+
+    // Anchor the far edge on the first frame, then the opposite edge on the next frame,
+    // then restore finalRange (inside the aligned viewport) so Editor never jumps.
+    setLine(anchorLines[0]);
+    let delay = 40;
+    for (const anchor of anchorLines.slice(1)) {
+      this.alignScrollTimers.push(cx.timer.after(delay, cx => {
+        if (this.findOpen || this.code !== editor) return;
+        setLine(anchor);
+        cx?.notify?.();
+      }));
+      delay += 40;
+    }
+    this.alignScrollTimers.push(cx.timer.after(delay, cx => {
+      this.alignScrollTimers = [];
+      applyFinal();
+      cx?.notify?.();
+    }));
+  }
+
+  isFindLineVisible(lineIdx) {
+    if (typeof this.findScroll?.offset !== 'function' || typeof this.findScroll?.viewport_size !== 'function') return false;
+    const rowH = this.findMetrics?.rowH;
+    if (!rowH) return false;
+    const offsetY = this.findScroll.offset()?.y ?? 0;
+    const viewportH = this.findScroll.viewport_size()?.height ?? 0;
+    if (viewportH <= 0) return false;
+    const top = Math.floor(offsetY / rowH);
+    const bottom = Math.floor((offsetY + viewportH - 1) / rowH);
+    return lineIdx >= top && lineIdx <= bottom;
+  }
+
   openFind(cx) {
     if (!this.file || !this.findInput) return;
-    if (!this.findOpen) this.findHistory?.reset();
-    const text = this.currentSearchText();
-    if (!this.blameMode && this.code) {
+    this.cancelAlignScroll();
+    const wasOpen = this.findOpen;
+    if (!wasOpen) {
+      this.findHistory?.reset();
+      this.findOpenedLine = Math.max(0, this.cursorLine - 1);
+    }
+    const text = (wasOpen && this.findDocument && !this.syntaxPending && !this.syntaxError)
+      ? this.findDocument.text
+      : this.currentSearchText();
+
+    let seededFromFindSelection = false;
+    let seededFromEditor = false;
+    if (wasOpen && this.findSelection && this.findSelection.end > this.findSelection.start) {
+      const seed = extractSeedQuery(text, this.findSelection);
+      if (seed) {
+        if (this.findQuery && this.findQuery !== seed) this.findHistory?.remember(this.findQuery);
+        this.findQuery = seed;
+        this.findInput.set_value(seed);
+        if (!this.blameMode && this.code) {
+          try { this.code.set_selected_range({ start: this.findSelection.start, end: this.findSelection.end }); } catch { /* ignore */ }
+        }
+        this.findSelection = null;
+        this.findDragging = false;
+        this.findDragAnchor = null;
+        seededFromFindSelection = true;
+      }
+    } else if (!this.blameMode && this.code && (!wasOpen || !this.findDocument || this.syntaxPending || this.syntaxError)) {
       try {
         const range = this.code.selected_range();
         const seed = extractSeedQuery(text, range);
         if (seed) {
+          if (wasOpen && this.findQuery && this.findQuery !== seed) this.findHistory?.remember(this.findQuery);
           this.findQuery = seed;
           this.findInput.set_value(seed);
+          seededFromEditor = true;
         }
       } catch { /* ignore */ }
     }
+
     this.findOpen = true;
-    this.recomputeFind(cx, { text, jump: true, skipNotify: true });
-    if (this.findIndex < 0) this.findScroll.scroll_to_item(Math.max(0, this.cursorLine - 1), 'center');
+    if (!wasOpen || !this.findDocument || seededFromFindSelection || seededFromEditor) {
+      this.recomputeFind(cx, {
+        text,
+        jump: true,
+        preserveScroll: seededFromFindSelection,
+        skipNotify: true,
+      });
+      if (this.findIndex < 0 && !seededFromFindSelection) {
+        this.findScroll.scroll_to_item(Math.max(0, this.cursorLine - 1), 'center');
+      }
+    }
     this.findInput.focus();
     const len = this.findQuery.length;
     if (len > 0) {
@@ -1889,12 +2015,61 @@ export default class SearchFiles extends View {
     this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
     if (!this.findOpen) return;
+
+    const offsetY = typeof this.findScroll?.offset === 'function' ? (this.findScroll.offset()?.y ?? null) : null;
+    const viewportH = typeof this.findScroll?.viewport_size === 'function' ? (this.findScroll.viewport_size()?.height ?? 0) : 0;
+    const fontSize = typeof settings === 'function' ? Math.min(14, Math.max(11, Number(settings()?.font_size) || 12)) : 12;
+    const rowH = this.findMetrics?.rowH ?? Math.ceil(fontSize * 1.58);
+    const savedSelection = this.findSelection && this.findSelection.end > this.findSelection.start
+      ? { start: this.findSelection.start, end: this.findSelection.end }
+      : null;
+
     this.findOpen = false;
     this.findDocument = null;
+    this.findSelection = null;
+    this.findDragging = false;
+    this.findDragAnchor = null;
+    this.findDragRow = null;
     this.syntaxRequest++;
     this.syntaxPending = false;
-    if (this.blameMode) this.blameHandle.focus();
-    else if (this.code) this.code.focus();
+
+    const canAlign = offsetY !== null && viewportH > 0 && this.lineOffsets.length > 1;
+    if (this.blameMode) {
+      if (canAlign) {
+        const alignment = computeCloseFindAlignment({
+          offsetY,
+          viewportH,
+          rowH,
+          barH: 38,
+          totalLines: this.lineOffsets.length,
+          openedLine: this.findOpenedLine,
+          lineOffsets: this.lineOffsets,
+        });
+        try { this.blameScroll.scroll_to_item(alignment.alignedTopLine, 'top'); } catch { /* ignore */ }
+      }
+      this.blameHandle.focus();
+    } else if (this.code) {
+      if (canAlign) {
+        let currentRange = null;
+        try { currentRange = this.code.selected_range(); } catch { /* ignore */ }
+        const alignment = computeCloseFindAlignment({
+          offsetY,
+          viewportH,
+          rowH,
+          barH: 38,
+          totalLines: this.lineOffsets.length,
+          openedLine: this.findOpenedLine,
+          currentRange,
+          selection: savedSelection,
+          lineOffsets: this.lineOffsets,
+          softWrap: Boolean(this.activeBuffer()?.softWrap),
+        });
+        this.applyEditorViewportAlignment(this.code, alignment, cx);
+      } else if (savedSelection) {
+        try { this.code.set_selected_range(savedSelection); } catch { /* ignore */ }
+      }
+      this.code.focus();
+    }
     cx.notify();
   }
 
@@ -1923,6 +2098,7 @@ export default class SearchFiles extends View {
       this.findHistoryTimer = cx.timer.after(800, () => this.findHistory.remember(nextQuery));
     }
     this.findQuery = nextQuery;
+    this.findSelection = null;
     this.cancelFindSearch();
 
     const textLen = (this.fileText ?? '').length;
@@ -1959,7 +2135,7 @@ export default class SearchFiles extends View {
     cx.notify();
   }
 
-  recomputeFind(cx, { text, jump = false, skipNotify = false } = {}) {
+  recomputeFind(cx, { text, jump = false, preserveScroll = false, skipNotify = false } = {}) {
     this.cancelFindSearch();
     text ??= this.findDocument?.text ?? this.currentSearchText();
     const docPath = this.activeBuffer()?.path ?? this.file;
@@ -1986,7 +2162,7 @@ export default class SearchFiles extends View {
     }
     this.findIndex = nearestMatchIndex(this.findMatches, cursorOffset);
     if (jump && this.findIndex >= 0) {
-      this.jumpToFindMatch(this.findIndex, cx);
+      this.jumpToFindMatch(this.findIndex, cx, { preserveScroll });
     }
     if (!skipNotify) cx.notify();
   }
@@ -2040,11 +2216,13 @@ export default class SearchFiles extends View {
     cx.notify();
   }
 
-  jumpToFindMatch(index, cx) {
+  jumpToFindMatch(index, cx, { preserveScroll = false } = {}) {
     const match = this.findMatches[index];
     if (!match) return;
     const line = offsetToLine(this.lineOffsets, match.start);
-    if (this.findOpen) this.findScroll.scroll_to_item(Math.max(0, line - 1), 'center');
+    if (this.findOpen && (!preserveScroll || !this.isFindLineVisible(line - 1))) {
+      this.findScroll.scroll_to_item(Math.max(0, line - 1), 'center');
+    }
     if (!this.blameMode && this.code) {
       try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
       if (line !== this.cursorLine) {
@@ -2056,6 +2234,119 @@ export default class SearchFiles extends View {
       this.blameScroll.scroll_to_item(Math.max(0, line - 1));
       this.onCursorLineChanged(this.activeBuffer(), cx);
     }
+  }
+
+  findPointToLocation(event) {
+    const doc = this.findDocument;
+    const metrics = this.findMetrics;
+    const local = event?.local_position;
+    if (!doc || !metrics || !local) return null;
+    const zoom = Number(metrics.zoom) || 1;
+    const x = local.x / zoom;
+    const y = local.y / zoom;
+    const scrollX = typeof this.findXScroll?.offset === 'function' ? (this.findXScroll.offset()?.x ?? 0) : 0;
+    const scrollY = typeof this.findScroll?.offset === 'function' ? (this.findScroll.offset()?.y ?? 0) : 0;
+    const rowIndex = Math.max(0, Math.min(doc.offsets.length - 1, Math.floor((y + scrollY) / metrics.rowH)));
+    const line = findDocumentLine(doc, rowIndex);
+    const visualCol = Math.max(0, (x + scrollX - metrics.textStartX) / metrics.charW);
+    const offset = columnToLineOffset(line, visualCol, metrics.tabSize);
+    return {
+      rowIndex,
+      line,
+      offset,
+      inGutter: x < metrics.gutterW,
+      inScrollbar: x > metrics.widthPx - 14 || (metrics.heightPx > 0 && y > metrics.heightPx - 12),
+    };
+  }
+
+  applyFindSelection(range, rowIndex, cx) {
+    if (!range || range.end <= range.start) {
+      this.findSelection = null;
+      cx?.notify?.();
+      return;
+    }
+    this.findSelection = { start: range.start, end: range.end };
+    if (!this.blameMode && this.code) {
+      try { this.code.set_selected_range(this.findSelection); } catch { /* ignore */ }
+    }
+    const line = rowIndex != null ? rowIndex + 1 : offsetToLine(this.lineOffsets, range.start);
+    if (line !== this.cursorLine) {
+      this.cursorLine = line;
+      this.onCursorLineChanged(this.activeBuffer(), cx);
+    }
+    this.rootHandle?.focus?.();
+    cx?.notify?.();
+  }
+
+  handleFindMouseDown(event, cx) {
+    if (!this.findOpen || !this.findDocument) return;
+    const loc = this.findPointToLocation(event);
+    if (!loc || loc.inScrollbar) return;
+    const clicks = Number(event?.click_count) || 1;
+    if (clicks >= 3) {
+      this.findDragging = false;
+      this.findDragAnchor = null;
+      this.findDragRow = null;
+      this.applyFindSelection({ start: loc.line.start, end: loc.line.end }, loc.rowIndex, cx);
+      return;
+    }
+    if (clicks === 2) {
+      this.findDragging = false;
+      this.findDragAnchor = null;
+      this.findDragRow = null;
+      this.applyFindSelection(wordRangeAtOffset(loc.line, loc.offset), loc.rowIndex, cx);
+      return;
+    }
+    this.findDragAnchor = loc.offset;
+    this.findDragRow = loc.rowIndex;
+    this.findDragging = !loc.inGutter;
+    this.findSelection = null;
+    cx?.notify?.();
+  }
+
+  handleFindMouseMove(event, cx) {
+    if (!this.findDragging || this.findDragAnchor === null || !this.findDocument) return;
+    if (event?.pressed_button !== undefined && event.pressed_button !== 'left') {
+      this.findDragging = false;
+      return;
+    }
+    const loc = this.findPointToLocation(event);
+    if (!loc) return;
+    const start = Math.min(this.findDragAnchor, loc.offset);
+    const end = Math.max(this.findDragAnchor, loc.offset);
+    const next = end > start ? { start, end } : null;
+    if (this.findSelection?.start === next?.start && this.findSelection?.end === next?.end) return;
+    this.findSelection = next;
+    cx?.notify?.();
+  }
+
+  handleFindMouseUp(_event, cx) {
+    if (!this.findDragging && this.findDragAnchor === null) return;
+    const row = this.findDragRow;
+    const anchor = this.findDragAnchor;
+    this.findDragging = false;
+    this.findDragAnchor = null;
+    this.findDragRow = null;
+    if (!this.findOpen || !this.findDocument) return;
+
+    if (this.findSelection && this.findSelection.end > this.findSelection.start) {
+      this.applyFindSelection(this.findSelection, null, cx);
+      return;
+    }
+    if (row == null || row < 0 || row >= this.findDocument.offsets.length) return;
+    const line = findDocumentLine(this.findDocument, row);
+    const matchIndex = findLineParts(line, this.findMatches).find(part => part.matchIndex >= 0)?.matchIndex ?? -1;
+    if (matchIndex >= 0) {
+      this.findIndex = matchIndex;
+      this.jumpToFindMatch(matchIndex, cx, { preserveScroll: true });
+    } else {
+      const off = anchor != null ? anchor : line.start;
+      this.cursorLine = row + 1;
+      try { this.code?.set_selected_range({ start: off, end: off }); } catch { /* ignore */ }
+      this.onCursorLineChanged(this.activeBuffer(), cx);
+    }
+    this.findInput?.focus?.();
+    cx?.notify?.();
   }
 
   recallFindHistory(direction, cx) {
@@ -2255,6 +2546,10 @@ export default class SearchFiles extends View {
     });
     const noHit = Boolean(this.findQuery && !this.findDebounceTimer && !this.findError && this.findMatches.length === 0);
     const hasMatches = this.findMatches.length > 0;
+    const selectedSeed = this.findSelection && this.findDocument
+      ? extractSeedQuery(this.findDocument.text, this.findSelection)
+      : null;
+    const showSearchSelected = Boolean(selectedSeed && selectedSeed !== this.findQuery);
     const optBtn = (id, label, active, tip, key) => div().id(id).h(24).px(6).flex_none()
       .flex().items_center().justify_center().rounded(5).text_size(11).font_semibold().cursor_pointer()
       .border_1().border_color(active ? alpha(p.blueFill, '99') : t.border)
@@ -2274,6 +2569,14 @@ export default class SearchFiles extends View {
         .bg(t.background).border_1()
         .border_color(this.findError ? alpha(p.redFill, 'aa') : noHit ? alpha(p.amberFill, '88') : t.border)
         .child(Input.new(this.findInput).w_full().h_full().text_size(12)))
+      .when(showSearchSelected, el => el.child(div().id('files-find-search-selected').h(24).px(7).flex_none()
+        .flex().items_center().justify_center().rounded(5).text_size(11).font_semibold().cursor_pointer()
+        .border_1().border_color(alpha(p.blueFill, '99'))
+        .bg(alpha(p.blueFill, p.dark ? '30' : '1e'))
+        .text_color(p.blue).hover(s => s.bg(t.hover))
+        .tooltip(`搜索选中文字「${selectedSeed}」(⌘F)`)
+        .on_click((_e, cx) => this.openFind(cx))
+        .child('搜选中')))
       .child(optBtn('files-find-case', 'Aa', this.findCase, '区分大小写 (Alt+C)', 'findCase'))
       .child(optBtn('files-find-word', 'ab', this.findWord, '全词匹配 (Alt+W)', 'findWord'))
       .child(optBtn('files-find-regex', '.*', this.findRegex, '正则表达式 (Alt+R)', 'findRegex'))
@@ -2307,20 +2610,35 @@ export default class SearchFiles extends View {
     const doc = this.findDocument;
     if (!doc) return div().h(heightPx).p(12).text_color(t.dim).child('正在加载文件…');
     const rowH = Math.ceil(fontSize * 1.58);
-    const charW = fontSize * 0.64;
-    const gutterW = Math.ceil(doc.gutterChars * charW) + 20;
-    const width = Math.max(widthPx - 2, gutterW + doc.longest * charW + 40);
+    const charW = fontSize * 0.60;
+    const gutterW = Math.ceil(doc.gutterChars * (fontSize * 0.64)) + 20;
+    const width = Math.max(widthPx - 2, gutterW + doc.longest * (fontSize * 0.64) + 40);
     const syntax = this.activeBuffer()?.syntaxPalette ?? editorSyntax(t);
+    this.findMetrics = {
+      rowH,
+      charW,
+      gutterW,
+      textStartX: gutterW + 4,
+      widthPx,
+      heightPx,
+      tabSize: doc.tabSize,
+      zoom: settings().zoom ?? 1,
+    };
+    const selectionBg = p.dark ? '#264f78' : '#add6ff';
     return div().id('files-find-view').relative().w_full().h(heightPx).flex_none().overflow_hidden()
-      .font_family(font).text_size(fontSize)
+      .font_family(font).text_size(fontSize).cursor_text()
+      .on_mouse_down('left', (e, cx) => this.handleFindMouseDown(e, cx))
+      .on_mouse_move((e, cx) => this.handleFindMouseMove(e, cx))
+      .on_window_mouse_up('left', (e, cx) => this.handleFindMouseUp(e, cx))
       .child(div().id('files-find-x').w_full().h(heightPx).overflow_x_scrollbar()
+        .track_scroll(this.findXScroll)
         .child(div().w_full().min_w(width).h(heightPx)
           .child(v_virtual_list('files-find-lines', doc.offsets.length, rowH,
             i => `${this.findViewRevision}:${i}`,
             range => Array.from({ length: range.end - range.start }, (_, offset) => {
               const i = range.start + offset;
               const line = findDocumentLine(doc, i);
-              const parts = findLineParts(line, this.findMatches, doc.syntax, doc.tabSize);
+              const parts = findLineParts(line, this.findMatches, doc.syntax, doc.tabSize, this.findSelection);
               const selected = parts.some(part => part.matchIndex >= 0 && part.matchIndex === this.findIndex);
               return h_flex().w_full().h(rowH).items_center().bg(selected ? p.selectedBg : t.background)
                 .child(div().w(gutterW).h_full().flex_none().flex().items_center().justify_end().pr(12)
@@ -2330,29 +2648,13 @@ export default class SearchFiles extends View {
                     .text_color(syntax[part.kind] ?? t.foreground)
                     .when(part.kind === 'heading' || part.kind === 'strong' || Boolean(part.bold), el => el.font_bold())
                     .when(part.kind === 'emphasis', el => el.italic())
-                    .when(part.matchIndex >= 0, el => el
+                    .when(Boolean(part.selected), el => el.bg(selectionBg))
+                    .when(!part.selected && part.matchIndex >= 0, el => el
                       .bg(part.matchIndex === this.findIndex ? (p.dark ? '#68421c' : '#ffd49b') : (p.dark ? '#4b461c' : '#fff0a1'))
                       .border_b(2).border_color(part.matchIndex === this.findIndex ? '#ff9e43' : '#d4af28'))
                     .child(part.text || ' '))));
             }))
-            .track_scroll(this.findScroll).w_full().h(heightPx)
-            .on_item_click((key, cx) => {
-              const [revision, index] = key.split(':').map(Number);
-              if (revision !== this.findViewRevision || !this.findOpen) return;
-              if (!this.findDocument || index < 0 || index >= this.findDocument.offsets.length) return;
-              const line = findDocumentLine(this.findDocument, index);
-              const matchIndex = findLineParts(line, this.findMatches).find(part => part.matchIndex >= 0)?.matchIndex ?? -1;
-              if (matchIndex >= 0) {
-                this.findIndex = matchIndex;
-                this.jumpToFindMatch(matchIndex, cx);
-              } else {
-                this.cursorLine = index + 1;
-                this.code?.set_selected_range({ start: line.start, end: line.start });
-                this.onCursorLineChanged(this.activeBuffer(), cx);
-              }
-              this.findInput.focus();
-              cx.notify();
-            }))))
+            .track_scroll(this.findScroll).w_full().h(heightPx))))
       .child(Scrollbar.vertical('files-find-lines').viewport_from_layout().absolute().inset_0());
   }
 
@@ -2528,7 +2830,7 @@ export default class SearchFiles extends View {
     let root = v_flex().id('code-editor').size_full().min_h(0).overflow_hidden()
       .bg(t.background).text_color(t.foreground).text_size(13)
       .key_context('CodeSearchFiles').track_focus(this.rootHandle);
-    for (const command of FILES_COMMANDS) {
+    for (const command of [...FILES_COMMANDS, 'copy-selection']) {
       root = root.on_action(`code-search-files.${command}`, (_ev, cx) => {
         if (this.handleCommand(command, cx)) cx.stop_propagation();
         else cx.propagate();

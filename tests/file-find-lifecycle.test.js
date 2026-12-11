@@ -4,7 +4,10 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
-import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
+import {
+  buildFindDocument, findDocumentLine, findLineParts,
+  columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
+} from '../mods/code-search-files/find-view.js';
 import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-search-files/git-info.js';
 import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
@@ -23,6 +26,7 @@ const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
   loadSyntax: (...args) => loadSyntaxImpl(...args),
   View: class {}, ...find, ...router, ...explorer, ...drafts,
   buildLineOffsets, offsetToLine, splitFilePath, buildFindDocument, findDocumentLine, findLineParts,
+  columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
   run: (command, args) => actions.push({ command, args }),
   notify: n => { const id = `toast-${++toastSeq}`; notifications.push({ id, ...n }); return id; },
   closeOverlay: id => closedOverlays.push(id),
@@ -457,4 +461,68 @@ test('claimPaneId reclaims same-tab pane after hot-reload even before stale view
   Object.assign(reloaded, { paneId: null, targetTab: 't1', _closed: false });
   assert.equal(reloaded.claimPaneId(), 'p-ed');
   assert.equal(reloaded.paneId, 'p-ed');
+});
+
+test('selecting text inside find view and pressing Cmd+F re-searches selected text without jumping', () => {
+  const text = 'first_alpha\nsecond_beta\nthird_beta\nfourth_alpha';
+  const f = fixture(text);
+  const scrolled = [];
+  f.view.findScroll = {
+    scroll_to_item: (idx, strategy) => scrolled.push({ idx, strategy }),
+    offset: () => ({ x: 0, y: 0 }),
+    viewport_size: () => ({ width: 500, height: 300 }),
+  };
+  f.view.findMetrics = { rowH: 19, charW: 7.2, gutterW: 40, textStartX: 44, widthPx: 500, heightPx: 300, tabSize: 2, zoom: 1 };
+  f.view.findDocument = buildFindDocument(text, buildLineOffsets(text), 'test.txt', 2);
+  f.view.findQuery = 'alpha';
+  f.view.recomputeFind(f.cx, { text, jump: true });
+  scrolled.length = 0;
+
+  // Simulate double-clicking "third_beta" on line 2 (index 2)
+  const start = text.indexOf('third_beta');
+  f.view.applyFindSelection({ start, end: start + 'third_beta'.length }, 2, f.cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.view.findSelection)), { start, end: start + 'third_beta'.length });
+
+  // Copy selected text works via copy-selection
+  const copied = [];
+  assert.equal(f.view.handleCommand('copy-selection', { write_to_clipboard: s => copied.push(s) }), true);
+  assert.deepEqual(copied, ['third_beta']);
+
+  // Pressing Cmd+F replaces search keyword with selected text and preserves visible scroll
+  f.view.openFind(f.cx);
+  assert.equal(f.view.findQuery, 'third_beta');
+  assert.equal(f.view.findMatches.length, 1);
+  assert.equal(f.view.findIndex, 0);
+  assert.equal(f.view.findSelection, null);
+  assert.equal(scrolled.length, 0);
+});
+
+test('closing find with Esc aligns Editor viewport across frames without jumping back to old match', () => {
+  const lines = Array.from({ length: 200 }, (_, i) => `row_${i + 1}_token`);
+  const text = lines.join('\n');
+  const f = fixture(text);
+  const ranges = [];
+  let focused = 0;
+  f.view.code.set_selected_range = r => ranges.push(r);
+  f.view.code.focus = () => { focused++; };
+  f.view.findOpenedLine = 0;
+  f.view.findMetrics = { rowH: 19, charW: 7.2, gutterW: 40, textStartX: 44, widthPx: 500, heightPx: 380, tabSize: 2, zoom: 1 };
+  f.view.findScroll = {
+    scroll_to_item() {},
+    offset: () => ({ x: 0, y: 120 * 19 }),
+    viewport_size: () => ({ width: 500, height: 380 }),
+  };
+  f.view.findDocument = buildFindDocument(text, f.view.lineOffsets, 'test.txt', 2);
+
+  f.view.closeFind(f.cx);
+  assert.equal(f.view.findOpen, false);
+  assert.equal(focused, 1);
+  // Frame 1 anchors bottom edge (line 139), then frame 2 anchors top edge (line 118), then frame 3 restores center line (129)
+  assert.equal(ranges.length, 1);
+  assert.equal(ranges[0].start, f.view.lineOffsets[139]);
+  assert.equal(f.timers.length, 2);
+  f.timers[0].fn();
+  assert.equal(ranges[1].start, f.view.lineOffsets[118]);
+  f.timers[1].fn();
+  assert.equal(ranges[2].start, f.view.lineOffsets[129]);
 });

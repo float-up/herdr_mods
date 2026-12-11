@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
+import {
+  buildFindDocument, findDocumentLine, findLineParts,
+  columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
+} from '../mods/code-search-files/find-view.js';
 import { findMatches } from '../mods/code-search-files/find.js';
 
 test('highlight document preserves raw UTF-16 offsets, CRLF and the final empty line', () => {
@@ -49,4 +52,81 @@ test('buildFindDocument and findLineParts respect custom tabSize', () => {
   assert.equal(doc.tabSize, 2);
   const parts = findLineParts(findDocumentLine(doc, 0), [], [], doc.tabSize);
   assert.equal(parts.map(p => p.text).join(''), 'a b');
+});
+
+test('findLineParts highlights selection ranges cleanly across syntax and match boundaries', () => {
+  const doc = buildFindDocument('const alpha = beta_val;');
+  const line = findDocumentLine(doc, 0);
+  const matches = findMatches(doc.text, 'alpha').matches;
+  const syntax = [{ start: 0, end: 5, kind: 'keyword' }];
+  const parts = findLineParts(line, matches, syntax, 2, { start: 14, end: 22 });
+  assert.equal(parts.map(p => p.text).join(''), doc.text);
+  assert.deepEqual(
+    parts.filter(p => p.selected).map(p => p.text),
+    ['beta_val'],
+  );
+  assert.equal(parts.find(p => p.text === 'alpha').matchIndex, 0);
+});
+
+test('columnToLineOffset and wordRangeAtOffset handle tabs, CJK, and double-click words', () => {
+  const doc = buildFindDocument('\tfoo_bar(中文) + baz');
+  const line = findDocumentLine(doc, 0);
+  // Tab expands to 4 columns; column 5 is inside "foo_bar"
+  const off = columnToLineOffset(line, 5.2, 4);
+  const word = wordRangeAtOffset(line, off);
+  assert.equal(doc.text.slice(word.start, word.end), 'foo_bar');
+  // Column after '(' hits CJK word "中文"
+  const cjkOff = columnToLineOffset(line, 12.6, 4);
+  const cjkWord = wordRangeAtOffset(line, cjkOff);
+  assert.equal(doc.text.slice(cjkWord.start, cjkWord.end), '中文');
+});
+
+test('computeCloseFindAlignment keeps Esc exit visually aligned when moving down, up, or scrolled away', () => {
+  const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`);
+  const doc = buildFindDocument(lines.join('\n'));
+  // Moved DOWN from line 0 to find viewport starting at line 150 (viewportH = 380 => 20 rows, barH = 38 => 2 rows)
+  const down = computeCloseFindAlignment({
+    offsetY: 150 * 19,
+    viewportH: 380,
+    rowH: 19,
+    barH: 38,
+    totalLines: 300,
+    openedLine: 0,
+    currentRange: { start: doc.offsets[160], end: doc.offsets[160] + 4 },
+    lineOffsets: doc.offsets,
+  });
+  assert.equal(down.alignedTopLine, 148);
+  assert.equal(down.alignedBottomLine, 169);
+  assert.deepEqual(down.anchorLines, [169, 148]);
+  assert.deepEqual(down.finalRange, { start: doc.offsets[160], end: doc.offsets[160] + 4 });
+
+  // Moved UP from line 250 to line 40: anchors top first, then bottom
+  const up = computeCloseFindAlignment({
+    offsetY: 40 * 19,
+    viewportH: 380,
+    rowH: 19,
+    barH: 38,
+    totalLines: 300,
+    openedLine: 250,
+    currentRange: { start: doc.offsets[50], end: doc.offsets[50] + 4 },
+    lineOffsets: doc.offsets,
+  });
+  assert.equal(up.alignedTopLine, 38);
+  assert.equal(up.alignedBottomLine, 59);
+  assert.deepEqual(up.anchorLines, [38, 59]);
+
+  // Scrolled away from old match (match at line 5, viewport at line 200): moves cursor into visible viewport so Editor never jumps back to line 5
+  const scrolledAway = computeCloseFindAlignment({
+    offsetY: 200 * 19,
+    viewportH: 380,
+    rowH: 19,
+    barH: 38,
+    totalLines: 300,
+    openedLine: 5,
+    currentRange: { start: doc.offsets[5], end: doc.offsets[5] + 4 },
+    lineOffsets: doc.offsets,
+  });
+  assert.equal(scrolledAway.alignedTopLine, 198);
+  assert.equal(scrolledAway.finalRange.start, doc.offsets[209]);
+  assert.equal(scrolledAway.finalRange.end, doc.offsets[209]);
 });
