@@ -8,6 +8,7 @@ import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-sear
 import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
 import * as drafts from '../mods/code-search-files/drafts.js';
+import { findSpotlightMutedColor } from '../mods/code-search-files/syntax.js';
 
 // Exercise the actual controller, with only native GPUI/Herdr calls replaced.
 const source = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
@@ -17,9 +18,30 @@ const actions = [];
 const notifications = [];
 const closedOverlays = [];
 let toastSeq = 0;
+let mockHerdrTheme = { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted: '#b2bacb' };
+let mockGpuiTheme = {
+  appearance: 'dark',
+  is_dark: true,
+  colors: { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted_foreground: '#b2bacb' },
+  spacing: { md: 8 },
+  radius: { md: 6 },
+};
+const setThemeCalls = [];
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
-  View: class {}, ...find, ...router, ...explorer, ...drafts,
+  View: class {}, ...find, ...router, ...explorer, ...drafts, findSpotlightMutedColor,
   buildLineOffsets, offsetToLine, splitFilePath,
+  checking: () => false,
+  theme: () => mockHerdrTheme,
+  set_theme: next => {
+    setThemeCalls.push(JSON.parse(JSON.stringify(next)));
+    mockGpuiTheme = {
+      appearance: next.appearance,
+      is_dark: next.appearance === 'dark',
+      colors: { ...next.tokens.colors },
+      spacing: { ...next.tokens.spacing },
+      radius: { ...next.tokens.radius },
+    };
+  },
   run: (command, args) => actions.push({ command, args }),
   notify: n => { const id = `toast-${++toastSeq}`; notifications.push({ id, ...n }); return id; },
   closeOverlay: id => closedOverlays.push(id),
@@ -416,4 +438,62 @@ test('selecting other text in native Editor while find is open and pressing Cmd+
   assert.equal(f.view.findIndex, 0);
   assert.equal(f.range().start, start);
   assert.equal(f.range().end, start + 'third_beta'.length);
+});
+
+test('findSpotlightMutedColor dims inactive line numbers across dark and light themes', () => {
+  assert.equal(findSpotlightMutedColor('#1f232c', '#edf0f7', true), '#40444c');
+  assert.equal(findSpotlightMutedColor('#f5f7fa', '#1b1e26', false), '#ced0d4');
+  assert.equal(findSpotlightMutedColor('invalid', '#edf0f7', true), '#3e4656');
+  assert.equal(findSpotlightMutedColor('invalid', '#1b1e26', false), '#cbd1dc');
+});
+
+test('openFind activates line-number spotlight via set_theme and closeFind/close restore it safely', async () => {
+  setThemeCalls.length = 0;
+  mockHerdrTheme = { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted: '#b2bacb' };
+  mockGpuiTheme = {
+    appearance: 'dark',
+    is_dark: true,
+    colors: { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted_foreground: '#b2bacb' },
+    spacing: { md: 8 },
+    radius: { md: 6 },
+  };
+  const f = fixture('alpha\nbeta\ngamma');
+  f.view.findOpen = false;
+  f.view.code.focus = () => {};
+  const cx = { ...f.cx, theme: () => mockGpuiTheme };
+
+  // Opening find dims only muted_foreground while preserving foreground
+  f.view.openFind(cx);
+  assert.equal(setThemeCalls.length, 1);
+  assert.equal(setThemeCalls[0].tokens.colors.muted_foreground, '#40444c');
+  assert.equal(setThemeCalls[0].tokens.colors.foreground, '#edf0f7');
+
+  // Closing find restores original muted_foreground
+  f.view.closeFind(cx);
+  assert.equal(setThemeCalls.length, 2);
+  assert.equal(setThemeCalls[1].tokens.colors.muted_foreground, '#b2bacb');
+
+  // If user switches theme while find is open, closing find must NOT clobber the new theme
+  f.view.openFind(cx);
+  assert.equal(setThemeCalls.length, 3);
+  mockHerdrTheme = { background: '#ffffff', foreground: '#1b1e26', surface: '#f5f7fa', muted: '#495060' };
+  mockGpuiTheme = {
+    appearance: 'light',
+    is_dark: false,
+    colors: { background: '#ffffff', foreground: '#1b1e26', surface: '#f5f7fa', muted_foreground: '#495060' },
+    spacing: { md: 8 },
+    radius: { md: 6 },
+  };
+  f.view.closeFind(cx);
+  assert.equal(setThemeCalls.length, 3);
+
+  // Closing the view while find is still open restores theme cleanly without cx
+  f.view.openFind(cx);
+  assert.equal(setThemeCalls.length, 4);
+  assert.equal(setThemeCalls[3].tokens.colors.muted_foreground, '#ced0d4');
+  f.view.findInput.release = () => {};
+  f.view.blameScroll = { release() {} };
+  await f.view.close();
+  assert.equal(setThemeCalls.length, 5);
+  assert.equal(setThemeCalls[4].tokens.colors.muted_foreground, '#495060');
 });

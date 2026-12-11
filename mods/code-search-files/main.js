@@ -8,7 +8,7 @@
 import { View, div, svg } from 'gpui-kit';
 import {
   Editor, EditorState, Input, InputState, v_flex, h_flex,
-  v_virtual_list, Scrollbar, ScrollHandle, VirtualListScrollHandle,
+  v_virtual_list, Scrollbar, ScrollHandle, VirtualListScrollHandle, set_theme,
 } from 'gpui-base';
 import {
   appHome, run, shared, setShared, spaces, panes, focused,
@@ -19,7 +19,7 @@ import * as fs from 'fs/promises';
 import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
 import { matchRange } from './selection.js';
 import { saveTextFile } from './file-save.js';
-import { editorSyntax, editorLanguageFor } from './syntax.js';
+import { editorSyntax, editorLanguageFor, findSpotlightMutedColor } from './syntax.js';
 import {
   findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
 } from './find.js';
@@ -47,6 +47,79 @@ const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new M
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
 const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v2')] ??= new Map();
 const TAB_SESSIONS = globalThis[Symbol.for('herdr.codeEditor.tabSessions.v1')] ??= new Map();
+const FIND_SPOTLIGHT = globalThis[Symbol.for('herdr.codeEditor.findSpotlight.v1')] ??= {
+  owners: new Set(),
+  baseTheme: null,
+  herdrSig: null,
+  appliedColor: null,
+};
+
+function currentHerdrThemeSig() {
+  const t = theme();
+  return `${t?.background ?? ''}|${t?.foreground ?? ''}|${t?.surface ?? ''}|${t?.muted ?? ''}`;
+}
+
+function acquireFindSpotlight(owner, cx) {
+  if (checking() || typeof set_theme !== 'function' || typeof cx?.theme !== 'function') return;
+  for (const existing of [...FIND_SPOTLIGHT.owners]) {
+    if (existing?._closed) FIND_SPOTLIGHT.owners.delete(existing);
+  }
+  const sig = currentHerdrThemeSig();
+  if (FIND_SPOTLIGHT.owners.size > 0 && FIND_SPOTLIGHT.herdrSig === sig) {
+    FIND_SPOTLIGHT.owners.add(owner);
+    return;
+  }
+  try {
+    const gt = cx.theme();
+    if (!gt?.colors) return;
+    const isDark = gt.is_dark !== undefined ? Boolean(gt.is_dark) : gt.appearance === 'dark';
+    const dimmed = findSpotlightMutedColor(gt.colors.surface, gt.colors.foreground, isDark);
+    const baseTheme = {
+      appearance: gt.appearance,
+      tokens: {
+        colors: { ...gt.colors },
+        spacing: { ...gt.spacing },
+        radius: { ...gt.radius },
+      },
+    };
+    set_theme({
+      appearance: gt.appearance,
+      tokens: {
+        colors: { ...gt.colors, muted_foreground: dimmed },
+        spacing: { ...gt.spacing },
+        radius: { ...gt.radius },
+      },
+    });
+    FIND_SPOTLIGHT.baseTheme = baseTheme;
+    FIND_SPOTLIGHT.herdrSig = sig;
+    FIND_SPOTLIGHT.appliedColor = dimmed;
+    FIND_SPOTLIGHT.owners.add(owner);
+  } catch { /* ignore if host rejects theme override */ }
+}
+
+function releaseFindSpotlight(owner, cx) {
+  FIND_SPOTLIGHT.owners.delete(owner);
+  for (const existing of [...FIND_SPOTLIGHT.owners]) {
+    if (existing?._closed) FIND_SPOTLIGHT.owners.delete(existing);
+  }
+  if (FIND_SPOTLIGHT.owners.size > 0 || !FIND_SPOTLIGHT.baseTheme) return;
+  const baseTheme = FIND_SPOTLIGHT.baseTheme;
+  const savedSig = FIND_SPOTLIGHT.herdrSig;
+  const appliedColor = FIND_SPOTLIGHT.appliedColor;
+  FIND_SPOTLIGHT.baseTheme = null;
+  FIND_SPOTLIGHT.herdrSig = null;
+  FIND_SPOTLIGHT.appliedColor = null;
+  if (checking() || typeof set_theme !== 'function') return;
+  try {
+    if (currentHerdrThemeSig() !== savedSig) return;
+    if (typeof cx?.theme === 'function') {
+      const cur = cx.theme();
+      if (cur?.appearance !== baseTheme.appearance) return;
+      if (appliedColor && cur?.colors?.muted_foreground?.toLowerCase() !== appliedColor.toLowerCase()) return;
+    }
+    set_theme(baseTheme);
+  } catch { /* ignore */ }
+}
 const MAX_TAB_SESSIONS = 32;
 const EMPTY_BLAME_ROWS = { rows: [], longest: 0, gutterChars: 3 };
 const MAX_BUFFERS = 16;
@@ -707,6 +780,7 @@ export default class SearchFiles extends View {
 
   async close() {
     this._closed = true;
+    releaseFindSpotlight(this);
     if (!this.skipSessionSave && this.targetTab && this.buffers.length > 0) {
       this.saveTabSession(this.targetTab);
     }
@@ -1309,6 +1383,7 @@ export default class SearchFiles extends View {
       this.activeBufferId = next?.id ?? null;
       if (!next) {
         this.findOpen = false;
+        releaseFindSpotlight(this, cx);
         this.blameMode = false;
         this.restoreZoomAfterBlame();
         this.clearTabSession();
@@ -1868,6 +1943,7 @@ export default class SearchFiles extends View {
       } catch { /* ignore */ }
     }
     this.findOpen = true;
+    acquireFindSpotlight(this, cx);
     this.recomputeFind(cx, { text, jump: true, skipNotify: true });
     this.findInput.focus();
     const len = this.findQuery.length;
@@ -1883,6 +1959,7 @@ export default class SearchFiles extends View {
     this.cancelFindSearch();
     if (!this.findOpen) return;
     this.findOpen = false;
+    releaseFindSpotlight(this, cx);
     if (this.blameMode) this.blameHandle.focus();
     else if (this.code) this.code.focus();
     cx.notify();
