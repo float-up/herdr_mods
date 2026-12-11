@@ -83,9 +83,9 @@
 - 未取得有效标题时回退手动标签名或程序名；不按 cwd/最近会话猜测，不扫描聊天记录，不新增后台轮询。hook 不依赖 LS 环境变量必定存在，标题重试在有界后台任务执行。安装后已有空闲会话在下一次 hook 事件刷新，重命名在下一次事件同步。
 
 ### 7. 远端 SSH 资源状态栏（`remote-status`）
-- 克隆官方 `workspace-status` 底部状态栏，在 **SSH 远端 space** 底部左侧（紧邻远端主机名）精简展示 `CPU xx% · MEM xx% · DISK xxG remain`（切回本机 `This computer` 时自动隐藏）。
+- 克隆官方 `workspace-status` 底部状态栏，在 **SSH 远端 space** 底部左侧（紧邻远端主机名）精简展示 `CPU xx% · MEM xx% · DISK xxG free`（切回本机 `This computer` 时自动隐藏）。
 - **完全懒加载**：仅在当前窗口可见/激活且聚焦在 SSH 远端 space 时才启动 3 秒定时器并采样（首次切入 450ms 自动补采一次快速算出 CPU%）；切回本机空间、窗口失焦/隐藏或聚焦本地浮窗终端时自动停止定时器，零后台轮询、无需安装远端脚本。
-- 自动适配 **cgroup v2 → cgroup v1 → Linux `/proc`**，按 `/proc/1/cgroup` 与 `/proc/self/cgroup` 自动定位当前容器根 cgroup（同时支持容器 bind-mount 与宿主机完整 cgroup 树），准确读取容器配额与 Working Set 内存（`usage - inactive_file`），磁盘按当前工作目录挂载点统一显示剩余空间（如 `618G remain`，`<100G` 琥珀警告、`<70G` 红色高亮）；CPU/内存支持阈值着色（≥75% 琥珀警告、≥90% 红色高亮），悬浮显示核数、内存明细与磁盘使用详情，点击立即刷新，远端离线时自动退避至 10 秒重试。
+- 自动适配 **cgroup v2 → cgroup v1 → Linux `/proc`**，按 `/proc/1/cgroup` 与 `/proc/self/cgroup` 自动定位当前容器根 cgroup（同时支持容器 bind-mount 与宿主机完整 cgroup 树），准确读取容器配额与 Working Set 内存（`usage - inactive_file`），磁盘按当前工作目录挂载点统一显示剩余空间（如 `618G free`，`<100G` 琥珀警告、`<70G` 红色高亮）；CPU/内存支持阈值着色（≥75% 琥珀警告、≥90% 红色高亮），悬浮显示核数、内存明细与磁盘使用详情，点击立即刷新，远端离线时自动退避至 10 秒重试。
 
 ### 8. 便签本（`sticky-notes`）
 - `⌘⇧N` 或命令面板「便签本」打开悬浮窗（应用窗口 88%），默认仅显示打开时当前 Space 的便签（按稳定 ID 绑定，Space 改名不影响归属）；「显示其他 Space」开关可查看全部并标明所属项目。旧版未归属便签在首次打开时绑定当前 Space，新建便签始终属于打开时的 Space。便签以卡片平铺（首行标题 + 正文预览 + 文件名/修改时间，按最近修改排序）。

@@ -317,7 +317,7 @@ export function formatMetricsSummary(snapshot, machine) {
   const items = [
     { key: 'cpu', label: 'CPU', text: fmtPct(cpuPct), level: metricLevel(cpuPct) },
     { key: 'mem', label: 'MEM', text: fmtPct(memPct), level: metricLevel(memPct) },
-    { key: 'disk', label: 'DISK', text: availText, suffix: availText === '—' ? null : 'remain', level: diskLevel },
+    { key: 'disk', label: 'DISK', text: availText, suffix: availText === '—' ? null : 'free', level: diskLevel },
   ];
 
   const lines = [`远端空间：${machine}`];

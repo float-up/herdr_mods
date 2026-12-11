@@ -73,7 +73,7 @@ test('parseProbeOutput and computeCpuPercent handle cgroup v1 containers accurat
   assert.deepEqual(summary.items, [
     { key: 'cpu', label: 'CPU', text: '15%', level: 'normal' },
     { key: 'mem', label: 'MEM', text: '19%', level: 'normal' },
-    { key: 'disk', label: 'DISK', text: '85.9G', suffix: 'remain', level: 'warn' },
+    { key: 'disk', label: 'DISK', text: '85.9G', suffix: 'free', level: 'warn' },
   ]);
   assert.match(summary.tooltip, /容器配额 48 核/);
   assert.match(summary.tooltip, /Working Set 24\.1G \/ 128G/);
@@ -207,7 +207,7 @@ test('shared-host cgroup v2 sample, remaining disk display, and 3s refresh inter
     { cpu: s2.cpu, mem: s2.mem, disk: s2.disk, cpuPct: computeCpuPercent(s1, s2) },
     'dev-container',
   );
-  assert.deepEqual(summary.items[2], { key: 'disk', label: 'DISK', text: '618G', suffix: 'remain', level: 'normal' });
+  assert.deepEqual(summary.items[2], { key: 'disk', label: 'DISK', text: '618G', suffix: 'free', level: 'normal' });
   assert.equal(diskAvailLevel(110 * 1024 ** 3), 'normal');
   assert.equal(diskAvailLevel(80 * 1024 ** 3), 'warn');
   assert.equal(diskAvailLevel(60 * 1024 ** 3), 'crit');
@@ -224,5 +224,5 @@ test('shared-host cgroup v2 sample, remaining disk display, and 3s refresh inter
     'df=263113732\t243599096\t19498252\t93%\t/',
   ].join('\n'));
   const smallSummary = formatMetricsSummary({ disk: smallDisk.disk }, 'devbox');
-  assert.deepEqual(smallSummary.items[2], { key: 'disk', label: 'DISK', text: '18.6G', suffix: 'remain', level: 'crit' });
+  assert.deepEqual(smallSummary.items[2], { key: 'disk', label: 'DISK', text: '18.6G', suffix: 'free', level: 'crit' });
 });
