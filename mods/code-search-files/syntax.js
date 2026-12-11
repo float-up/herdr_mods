@@ -1,4 +1,4 @@
-// Keep language selection identical for EditorState and the search tokenizer.
+// Language selection for native EditorState.
 const EDITOR_LANG = {
   ts: 'js', tsx: 'js', mts: 'js', cts: 'js', jsx: 'js', mjs: 'js', cjs: 'js',
   h: 'cpp', hh: 'cpp', hpp: 'cpp', hxx: 'cpp', cc: 'cpp', cxx: 'cpp',
@@ -12,7 +12,7 @@ export function editorLanguageFor(path) {
   return EDITOR_LANG[ext] ?? ext;
 }
 
-// One palette for both EditorState (including native Markdown highlighting) and the find view.
+// Syntax palette for native EditorState (including Markdown highlighting).
 export function editorSyntax(theme) {
   return {
     keyword: theme.ansi5,

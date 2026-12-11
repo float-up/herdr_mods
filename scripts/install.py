@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from build_syntax import install_syntax
 from agents_patch import patch_agents
 from agy_hooks_installer import sync_agy_hooks
 from chrome_patch import patch_chrome
@@ -110,13 +109,15 @@ if cli_args.only in ('file-search', 'code-search', 'code-search-files'):
         if not (destination / '.herdr-code-search-owned').exists():
             raise SystemExit(f'{name} must already be installed and owned; run the full installer first')
     backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-    install_syntax(home, backup)
+    obsolete_editor_files = ('upstream.js', 'find-view.js', 'syntax-task.js', 'syntax-vendor.js', 'syntax-LICENSE.txt')
     with tempfile.TemporaryDirectory(prefix='herdr-recent-files-') as tmp:
         for name, destination in destinations.items():
             bundle = Path(tmp) / name
             shutil.copytree(destination, bundle)
-            if name == 'code-search-files' and (bundle / 'upstream.js').exists():
-                (bundle / 'upstream.js').unlink()
+            if name == 'code-search-files':
+                for stale in obsolete_editor_files:
+                    if (bundle / stale).exists():
+                        (bundle / stale).unlink()
             for file in (repo_root / 'mods' / name).iterdir():
                 if file.is_file() and file.suffix in ('.js', '.json', '.txt', '.py', '.svg'):
                     shutil.copy2(file, bundle / file.name)
@@ -130,11 +131,21 @@ if cli_args.only in ('file-search', 'code-search', 'code-search-files'):
             subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
         for name, destination in destinations.items():
             shutil.copytree(destination, backup / name)
-            if name == 'code-search-files' and (destination / 'upstream.js').exists():
-                (destination / 'upstream.js').unlink()
+            if name == 'code-search-files':
+                for stale in obsolete_editor_files:
+                    if (destination / stale).exists():
+                        (destination / stale).unlink()
             for file in sorted((Path(tmp) / name).iterdir(), key=lambda file: file.name in ('main.js', 'search-base.js', 'link.js')):
                 if file.is_file():
                     shutil.copy2(file, destination / file.name)
+    syntax_marker = home / 'bin' / '.herdr-syntax-owned'
+    syntax_bin = home / 'bin' / 'herdr-syntax'
+    if syntax_marker.exists():
+        if syntax_bin.exists():
+            (backup / 'bin').mkdir(parents=True, exist_ok=True)
+            shutil.copy2(syntax_bin, backup / 'bin' / 'herdr-syntax')
+            syntax_bin.unlink()
+        syntax_marker.unlink()
     print('Installed ' + ', '.join(names) + '; keys and layouts unchanged. Backup: ' + str(backup))
     raise SystemExit(0)
 
@@ -466,7 +477,14 @@ if files_mod.exists():
     if not (files_mod / '.herdr-code-search-owned').exists():
         raise SystemExit('code-search-files name already taken; refusing to overwrite')
     shutil.copytree(files_mod, backup / 'code-search-files')
-install_syntax(home, backup)
+syntax_marker = home / 'bin' / '.herdr-syntax-owned'
+syntax_bin = home / 'bin' / 'herdr-syntax'
+if syntax_marker.exists():
+    if syntax_bin.exists():
+        (backup / 'bin').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(syntax_bin, backup / 'bin' / 'herdr-syntax')
+        syntax_bin.unlink()
+    syntax_marker.unlink()
 with tempfile.TemporaryDirectory(prefix='herdr-code-editor-') as temporary_bundle:
     bundle = Path(temporary_bundle)
     for file in files_source.iterdir():
@@ -476,8 +494,9 @@ with tempfile.TemporaryDirectory(prefix='herdr-code-editor-') as temporary_bundl
     shutil.copy2(source / 'recent-files.js', bundle / 'recent-files.js')
     subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
     files_mod.mkdir(parents=True, exist_ok=True)
-    if (files_mod / 'upstream.js').exists():
-        (files_mod / 'upstream.js').unlink()
+    for stale in ('upstream.js', 'find-view.js', 'syntax-task.js', 'syntax-vendor.js', 'syntax-LICENSE.txt'):
+        if (files_mod / stale).exists():
+            (files_mod / stale).unlink()
     for file in sorted(bundle.iterdir(), key=lambda file: file.name in ('main.js', 'link.js')):
         if file.is_file():
             shutil.copy2(file, files_mod / file.name)

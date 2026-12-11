@@ -4,10 +4,6 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
-import {
-  buildFindDocument, findDocumentLine, findLineParts, buildFindLineRender,
-  columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
-} from '../mods/code-search-files/find-view.js';
 import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-search-files/git-info.js';
 import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
@@ -21,12 +17,9 @@ const actions = [];
 const notifications = [];
 const closedOverlays = [];
 let toastSeq = 0;
-let loadSyntaxImpl;
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
-  loadSyntax: (...args) => loadSyntaxImpl(...args),
   View: class {}, ...find, ...router, ...explorer, ...drafts,
-  buildLineOffsets, offsetToLine, splitFilePath, buildFindDocument, findDocumentLine, findLineParts, buildFindLineRender,
-  columnToLineOffset, wordRangeAtOffset, computeCloseFindAlignment,
+  buildLineOffsets, offsetToLine, splitFilePath,
   run: (command, args) => actions.push({ command, args }),
   notify: n => { const id = `toast-${++toastSeq}`; notifications.push({ id, ...n }); return id; },
   closeOverlay: id => closedOverlays.push(id),
@@ -87,10 +80,10 @@ function fixture(text = 'alpha beta alpha') {
   const timers = [];
   let query = 'alpha', range = { start: 0, end: 0 }, reads = 0, inputFocus = 0;
   Object.assign(view, {
-    buffers: [], activeBufferId: null, prepareFindSyntax() {},
+    buffers: [], activeBufferId: null,
     file: 'test.txt', fileText: text, lineOffsets: buildLineOffsets(text), cursorLine: 1,
-    openSerial: 1, findOpen: true, findQuery: query, findViewRevision: 0,
-    findScroll: { scroll_to_item() {} }, findInput: {
+    openSerial: 1, findOpen: true, findQuery: query,
+    findInput: {
       value: () => query, set_value: value => { query = value; },
       set_selected_range() {}, focus: () => inputFocus++,
     },
@@ -156,19 +149,19 @@ test('find navigation updates selection without scheduling any focus change', ()
   assert.equal(f.inputFocus(), 0);
 });
 
-test('queries reuse the highlight document, and closing find preserves the editor and edits', () => {
+test('closing find preserves the native editor instance and unsaved edits without swapping views', () => {
   const f = fixture('unsaved alpha');
   f.view.dirty = true;
   f.view.savedText = 'alpha';
   f.view.recomputeFind(f.cx);
-  const document = f.view.findDocument, editor = f.view.code;
+  const editor = f.view.code;
+  let focused = 0;
   f.query('unsaved');
   f.view.handleFindInputChange(f.cx);
-  assert.equal(f.view.findDocument, document);
-  assert.equal(f.reads(), 1);
-  editor.focus = () => {};
+  editor.focus = () => { focused++; };
   f.view.closeFind(f.cx);
-  assert.equal(f.view.findDocument, null);
+  assert.equal(f.view.findOpen, false);
+  assert.equal(focused, 1);
   assert.equal(f.view.code, editor);
   assert.equal(f.view.dirty, true);
   assert.equal(f.view.fileText, 'unsaved alpha');
@@ -181,9 +174,7 @@ test('typing a new query clears stale matches; Enter flushes the pending query o
   f.view.handleFindInputChange(f.cx);
   assert.equal(f.view.findMatches.length, 0);
   assert.equal(f.timers.length, 1);
-  const before = f.reads();
   f.view.stepFind(1, f.cx);
-  assert.equal(f.reads(), before); // The read-only find view reuses its text snapshot.
   assert.equal(f.range().start, 6);
   assert.equal(f.timers[0].cancelled, true);
   assert.equal(f.view.findDebounceTimer, null);
@@ -266,61 +257,6 @@ test('copy-path copies active buffer absolute path, replaces prior toast, and ig
   view.activeBufferId = null;
   assert.equal(view.handleCommand('copy-path', cx), false);
   assert.equal(copied.length, 2);
-});
-
-function asyncSyntaxFixture() {
-  const f = fixture('const alpha = "alpha";');
-  delete f.view.prepareFindSyntax;
-  f.view.syntaxRequest = 0;
-  const jobs = [];
-  f.cx.spawn = fn => { const job = fn(f.cx); jobs.push(job); return job; };
-  return { ...f, jobs };
-}
-
-test('late syntax results cannot repaint a closed search or another file', async () => {
-  for (const close of [false, true]) {
-    const f = asyncSyntaxFixture();
-    let resolve;
-    loadSyntaxImpl = () => new Promise(r => { resolve = r; });
-    f.view.recomputeFind(f.cx);
-    const old = f.view.findDocument;
-    assert.equal(f.view.syntaxPending, true);
-    if (close) { f.view.code.focus = () => {}; f.view.closeFind(f.cx); }
-    else { f.view.file = 'other.js'; f.view.findDocument = null; }
-    resolve([{ start:0,end:5,kind:'keyword' }]);
-    await Promise.all(f.jobs);
-    assert.equal(old.syntax.length, 0);
-    assert.equal(f.view.findDocument, null);
-  }
-});
-
-test('syntax errors keep a visible error and never substitute approximate colors', async () => {
-  const f = asyncSyntaxFixture();
-  loadSyntaxImpl = async () => { throw new Error('missing helper'); };
-  f.view.recomputeFind(f.cx);
-  await Promise.all(f.jobs);
-  assert.equal(f.view.syntaxPending, false);
-  assert.equal(f.view.syntaxError, 'missing helper');
-  assert.equal(f.view.findDocument.syntax.length, 0);
-  assert.equal(f.view.findMatches.length, 2);
-});
-
-test('query changes reuse the in-flight native parse and keep its latest match position', async () => {
-  const f = asyncSyntaxFixture();
-  let resolve, calls = 0;
-  loadSyntaxImpl = () => { calls++; return new Promise(r => { resolve = r; }); };
-  f.view.recomputeFind(f.cx);
-  const doc=f.view.findDocument;
-  f.query('const');
-  f.view.handleFindInputChange(f.cx);
-  resolve([{start:0,end:5,kind:'keyword'}]);
-  await Promise.all(f.jobs);
-  assert.equal(calls,1);
-  assert.equal(f.view.findDocument,doc);
-  assert.equal(doc.syntax[0].kind,'keyword');
-  assert.equal(f.view.syntaxPending,false);
-  assert.equal(f.view.findQuery,'const');
-  assert.equal(f.range().start,0);
 });
 
 test('Pinned editor tabs group at the front and ignore close shortcut', () => {
@@ -463,66 +399,21 @@ test('claimPaneId reclaims same-tab pane after hot-reload even before stale view
   assert.equal(reloaded.paneId, 'p-ed');
 });
 
-test('selecting text inside find view and pressing Cmd+F re-searches selected text without jumping', () => {
+test('selecting other text in native Editor while find is open and pressing Cmd+F re-searches it', () => {
   const text = 'first_alpha\nsecond_beta\nthird_beta\nfourth_alpha';
   const f = fixture(text);
-  const scrolled = [];
-  f.view.findScroll = {
-    scroll_to_item: (idx, strategy) => scrolled.push({ idx, strategy }),
-    offset: () => ({ x: 0, y: 0 }),
-    viewport_size: () => ({ width: 500, height: 300 }),
-  };
-  f.view.findMetrics = { rowH: 19, charW: 7.2, gutterW: 40, textStartX: 44, widthPx: 500, heightPx: 300, tabSize: 2, zoom: 1 };
-  f.view.findDocument = buildFindDocument(text, buildLineOffsets(text), 'test.txt', 2);
+  f.view.findHistory = new SearchHistory([]);
   f.view.findQuery = 'alpha';
   f.view.recomputeFind(f.cx, { text, jump: true });
-  scrolled.length = 0;
 
-  // Simulate double-clicking "third_beta" on line 2 (index 2)
+  // User selects "third_beta" directly inside the live native Editor while find bar is open
   const start = text.indexOf('third_beta');
-  f.view.applyFindSelection({ start, end: start + 'third_beta'.length }, 2, f.cx);
-  assert.deepEqual(JSON.parse(JSON.stringify(f.view.findSelection)), { start, end: start + 'third_beta'.length });
+  f.view.code.set_selected_range({ start, end: start + 'third_beta'.length });
 
-  // Copy selected text works via copy-selection
-  const copied = [];
-  assert.equal(f.view.handleCommand('copy-selection', { write_to_clipboard: s => copied.push(s) }), true);
-  assert.deepEqual(copied, ['third_beta']);
-
-  // Pressing Cmd+F replaces search keyword with selected text and preserves visible scroll
   f.view.openFind(f.cx);
   assert.equal(f.view.findQuery, 'third_beta');
   assert.equal(f.view.findMatches.length, 1);
   assert.equal(f.view.findIndex, 0);
-  assert.equal(f.view.findSelection, null);
-  assert.equal(scrolled.length, 0);
-});
-
-test('closing find with Esc aligns Editor viewport across frames without jumping back to old match', () => {
-  const lines = Array.from({ length: 200 }, (_, i) => `row_${i + 1}_token`);
-  const text = lines.join('\n');
-  const f = fixture(text);
-  const ranges = [];
-  let focused = 0;
-  f.view.code.set_selected_range = r => ranges.push(r);
-  f.view.code.focus = () => { focused++; };
-  f.view.findOpenedLine = 0;
-  f.view.findMetrics = { rowH: 19, charW: 7.2, gutterW: 40, textStartX: 44, widthPx: 500, heightPx: 380, tabSize: 2, zoom: 1 };
-  f.view.findScroll = {
-    scroll_to_item() {},
-    offset: () => ({ x: 0, y: 120 * 19 }),
-    viewport_size: () => ({ width: 500, height: 380 }),
-  };
-  f.view.findDocument = buildFindDocument(text, f.view.lineOffsets, 'test.txt', 2);
-
-  f.view.closeFind(f.cx);
-  assert.equal(f.view.findOpen, false);
-  assert.equal(focused, 1);
-  // Floating find bar has barH = 0: anchors bottom edge (139), then top edge (120), then restores center line (130)
-  assert.equal(ranges.length, 1);
-  assert.equal(ranges[0].start, f.view.lineOffsets[139]);
-  assert.equal(f.timers.length, 2);
-  f.timers[0].fn();
-  assert.equal(ranges[1].start, f.view.lineOffsets[120]);
-  f.timers[1].fn();
-  assert.equal(ranges[2].start, f.view.lineOffsets[130]);
+  assert.equal(f.range().start, start);
+  assert.equal(f.range().end, start + 'third_beta'.length);
 });
