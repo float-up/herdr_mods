@@ -295,6 +295,7 @@ export default class SearchFiles extends View {
     this.findDragging = false;
     this.findMetrics = null;
     this.findOpenedLine = 0;
+    this.lastBodyH = 0;
     this.alignScrollTimers = [];
 
     if (checking()) return;
@@ -1921,20 +1922,24 @@ export default class SearchFiles extends View {
     // Anchor the far edge on the first frame, then the opposite edge on the next frame,
     // then restore finalRange (inside the aligned viewport) so Editor never jumps.
     setLine(anchorLines[0]);
-    let delay = 40;
+    let delay = 32;
     for (const anchor of anchorLines.slice(1)) {
       this.alignScrollTimers.push(cx.timer.after(delay, cx => {
         if (this.findOpen || this.code !== editor) return;
         setLine(anchor);
         cx?.notify?.();
       }));
-      delay += 40;
+      delay += 32;
     }
     this.alignScrollTimers.push(cx.timer.after(delay, cx => {
       this.alignScrollTimers = [];
       applyFinal();
       cx?.notify?.();
     }));
+  }
+
+  scrollFindToLine(lineIdx) {
+    this.findScroll.scroll_to_item(Math.max(0, Number(lineIdx) || 0), 'center');
   }
 
   isFindLineVisible(lineIdx) {
@@ -1999,7 +2004,7 @@ export default class SearchFiles extends View {
         skipNotify: true,
       });
       if (this.findIndex < 0 && !seededFromFindSelection) {
-        this.findScroll.scroll_to_item(Math.max(0, this.cursorLine - 1), 'center');
+        this.scrollFindToLine(Math.max(0, this.cursorLine - 1));
       }
     }
     this.findInput.focus();
@@ -2195,7 +2200,7 @@ export default class SearchFiles extends View {
       this.findViewRevision++;
       const match = this.findMatches[this.findIndex];
       const line = match ? offsetToLine(this.lineOffsets, match.start) : this.cursorLine;
-      this.findScroll.scroll_to_item(Math.max(0, line - 1), 'center');
+      this.scrollFindToLine(Math.max(0, line - 1));
       cx.notify();
     });
   }
@@ -2221,7 +2226,7 @@ export default class SearchFiles extends View {
     if (!match) return;
     const line = offsetToLine(this.lineOffsets, match.start);
     if (this.findOpen && (!preserveScroll || !this.isFindLineVisible(line - 1))) {
-      this.findScroll.scroll_to_item(Math.max(0, line - 1), 'center');
+      this.scrollFindToLine(Math.max(0, line - 1));
     }
     if (!this.blameMode && this.code) {
       try { this.code.set_selected_range({ start: match.start, end: match.end }); } catch { /* ignore */ }
@@ -2609,16 +2614,23 @@ export default class SearchFiles extends View {
   findView(t, p, font, fontSize, widthPx, heightPx) {
     const doc = this.findDocument;
     if (!doc) return div().h(heightPx).p(12).text_color(t.dim).child('正在加载文件…');
+    // Match native gpui-component Editor geometry: 19px rows at 12px font,
+    // surface gutter with 24px right fold/gap padding and 0px code left padding.
     const rowH = Math.ceil(fontSize * 1.58);
+    const ceilRows = Math.max(1, Math.ceil(heightPx / rowH));
+    // Odd multiple of rowH makes scroll_to_item(i, 'center') land on an exact
+    // integer row boundary (0px sub-row offset vs native Editor's row grid).
+    const snapListH = (ceilRows % 2 === 1 ? ceilRows : ceilRows + 1) * rowH;
     const charW = fontSize * 0.60;
-    const gutterW = Math.ceil(doc.gutterChars * (fontSize * 0.64)) + 20;
+    const gutterRightPad = 24;
+    const gutterW = Math.round(doc.gutterChars * charW + gutterRightPad);
     const width = Math.max(widthPx - 2, gutterW + doc.longest * (fontSize * 0.64) + 40);
     const syntax = this.activeBuffer()?.syntaxPalette ?? editorSyntax(t);
     this.findMetrics = {
       rowH,
       charW,
       gutterW,
-      textStartX: gutterW + 4,
+      textStartX: gutterW,
       widthPx,
       heightPx,
       tabSize: doc.tabSize,
@@ -2632,7 +2644,7 @@ export default class SearchFiles extends View {
       .on_window_mouse_up('left', (e, cx) => this.handleFindMouseUp(e, cx))
       .child(div().id('files-find-x').w_full().h(heightPx).overflow_x_scrollbar()
         .track_scroll(this.findXScroll)
-        .child(div().w_full().min_w(width).h(heightPx)
+        .child(div().w_full().min_w(width).h(heightPx).overflow_hidden()
           .child(v_virtual_list('files-find-lines', doc.offsets.length, rowH,
             i => `${this.findViewRevision}:${i}`,
             range => Array.from({ length: range.end - range.start }, (_, offset) => {
@@ -2641,9 +2653,10 @@ export default class SearchFiles extends View {
               const parts = findLineParts(line, this.findMatches, doc.syntax, doc.tabSize, this.findSelection);
               const selected = parts.some(part => part.matchIndex >= 0 && part.matchIndex === this.findIndex);
               return h_flex().w_full().h(rowH).items_center().bg(selected ? p.selectedBg : t.background)
-                .child(div().w(gutterW).h_full().flex_none().flex().items_center().justify_end().pr(12)
+                .child(div().w(gutterW).h_full().flex_none().flex().items_center().justify_end().pr(gutterRightPad)
+                  .bg(selected ? p.selectedBg : t.surface)
                   .text_color(selected ? p.blue : t.dim).child(String(i + 1)))
-                .child(h_flex().h_full().items_center().pl(4).whitespace_nowrap()
+                .child(h_flex().h_full().items_center().whitespace_nowrap()
                   .children(parts.map(part => div().flex_none()
                     .text_color(syntax[part.kind] ?? t.foreground)
                     .when(part.kind === 'heading' || part.kind === 'strong' || Boolean(part.bold), el => el.font_bold())
@@ -2654,7 +2667,7 @@ export default class SearchFiles extends View {
                       .border_b(2).border_color(part.matchIndex === this.findIndex ? '#ff9e43' : '#d4af28'))
                     .child(part.text || ' '))));
             }))
-            .track_scroll(this.findScroll).w_full().h(heightPx))))
+            .track_scroll(this.findScroll).w_full().h(snapListH))))
       .child(Scrollbar.vertical('files-find-lines').viewport_from_layout().absolute().inset_0());
   }
 
@@ -2808,6 +2821,7 @@ export default class SearchFiles extends View {
     const bar = buf ? this.commitBar(buf, t, p) : null;
     const barH = bar ? 32 : 0;
     const bodyH = Math.max(120, totalH - headerH - findBarH - bannerH - barH);
+    this.lastBodyH = this.findOpen ? bodyH : Math.max(120, bodyH - 38);
 
     const rowH = Math.ceil(fontSize * 1.75);
     const charW = fontSize * 0.64;

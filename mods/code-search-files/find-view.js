@@ -144,9 +144,10 @@ export function computeCloseFindAlignment({
 
   let anchorLines = [];
   if (count > editorVisibleLines) {
+    const alignedCenter = Math.floor((alignedTopLine + alignedBottomLine) / 2);
     if (softWrap) {
       anchorLines = [alignedTopLine];
-    } else if (alignedTopLine >= (Number(openedLine) || 0)) {
+    } else if (alignedCenter >= (Number(openedLine) || 0) - 2) {
       anchorLines = alignedBottomLine === alignedTopLine
         ? [alignedTopLine]
         : [alignedBottomLine, alignedTopLine];
