@@ -38,6 +38,12 @@ await control.call('doc.set', { name: 'herdr-app', version: 0, value: { spaces: 
 const app = createApp({ key: 'test-only-key-012345678901234567890123456789', origin: 'http://localhost:4329',
   notes: new Notes({ stateDir: join(dir, 'notes-index'), folder: join(dir, 'notes-files') }),
   dist: fileURLToPath(new URL('../dist', import.meta.url)), coreFactory: () => new Core({ env }) });
+// Browser cases share this isolated server, but each gets a fresh login quota.
+// This endpoint exists only in the test fixture bound to loopback.
+app.server.prependListener('request', (req, res) => {
+  if (req.url !== '/test/reset-login-quota' || req.method !== 'POST') return;
+  app.auth.attempts.clear();
+});
 app.server.listen(4329, '127.0.0.1', () => console.log('Fixture ready'));
 let closing = false;
 async function close() {

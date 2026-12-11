@@ -1,5 +1,9 @@
 import { test, expect } from '@playwright/test';
 
+test.beforeEach(async ({ request }) => {
+  await request.post('/test/reset-login-quota');
+});
+
 test('real Chrome: login, fullscreen/keyboard lock, terminal input, credit, reconnect and exit gate', async ({ page }) => {
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   let transport;
@@ -200,4 +204,38 @@ test('immersive Cmd W opens terminal confirmation; cancel preserves the running 
   await page.locator('#cancel-terminal-close').click(); await expect(page.locator('.pane-state')).toHaveText('LIVE');
   await page.locator('.xterm-helper-textarea').focus(); await page.keyboard.type('close-cancelled'); await page.keyboard.press('Enter');
   await expect(page.locator('.xterm-screen')).toContainText('REPLY:close-cancelled');
+});
+
+test('file switching retains edits typed while a remote read is pending', async ({ page }) => {
+  let delayed, serverRoute;
+  await page.routeWebSocket(/\/ws(?:\?|$)/, route => {
+    const server = route.connectToServer(); serverRoute = route;
+    server.onMessage(message => {
+      if (typeof message === 'string') {
+        const value = JSON.parse(message);
+        if (value.type === 'feature' && value.value?.path?.endsWith('/new.txt')) { delayed = message; return; }
+      }
+      route.send(message);
+    });
+  });
+  await page.goto('/'); await page.locator('#key').fill('test-only-key-012345678901234567890123456789');
+  await page.getByRole('button', { name: '验证密钥' }).click(); await page.locator('#enter-limited').click();
+  await expect(page.locator('.pane-state')).toHaveText('LIVE');
+  const openSearch = async query => {
+    await page.locator('#open-file-search').click();
+    await page.getByRole('textbox', { name: '搜索关键词' }).fill(query);
+    await page.getByRole('textbox', { name: '搜索关键词' }).press('Enter');
+    await expect(page.locator('.search-result').first()).toContainText(query);
+    await page.locator('.search-result').first().click();
+  };
+  await openSearch('example'); await expect(page.locator('.cm-content')).toBeVisible();
+  await openSearch('new.txt'); await expect.poll(() => Boolean(delayed)).toBe(true);
+  await page.locator('.cm-content').click(); await page.keyboard.type('keep-this-edit');
+  serverRoute.send(delayed);
+  await expect(page.locator('.file-alert')).toContainText('未保存修改');
+  await expect(page.locator('.cm-content')).toContainText('keep-this-edit');
+  await expect(page.locator('.file-path')).toContainText('example.js');
+  await page.screenshot({ path: '../artifacts/herdr-web-pending-read.png' });
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(page.locator('.cm-content')).toContainText('keep-this-edit');
 });
