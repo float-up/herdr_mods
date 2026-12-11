@@ -190,6 +190,6 @@ export function renderRemoteMetrics(monitor, space, t, cx) {
       .child(div().text_color(item.text === '—' ? t.muted : levelColor(item.level, t))
         .child(item.text))
       .when(Boolean(item.suffix), d => d.child(
-        div().text_size(10.5).text_color(dimColor(t.muted, 0.72)).child(item.suffix),
+        div().text_color(dimColor(t.muted, 0.72)).child(item.suffix),
       ))));
 }
