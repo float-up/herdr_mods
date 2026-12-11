@@ -4,11 +4,11 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { SearchHistory } from '../mods/code-search/history.js';
 import * as find from '../mods/code-search-files/find.js';
-import { buildFindDocument, findDocumentLine, findLineParts } from '../mods/code-search-files/find-view.js';
-import { buildLineOffsets, offsetToLine } from '../mods/code-search-files/git-info.js';
+import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-search-files/git-info.js';
 import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
 import * as drafts from '../mods/code-search-files/drafts.js';
+import { findSpotlightMutedColor } from '../mods/code-search-files/syntax.js';
 
 // Exercise the actual controller, with only native GPUI/Herdr calls replaced.
 const source = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
@@ -18,11 +18,30 @@ const actions = [];
 const notifications = [];
 const closedOverlays = [];
 let toastSeq = 0;
-let loadSyntaxImpl;
+let mockHerdrTheme = { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted: '#b2bacb' };
+let mockGpuiTheme = {
+  appearance: 'dark',
+  is_dark: true,
+  colors: { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted_foreground: '#b2bacb' },
+  spacing: { md: 8 },
+  radius: { md: 6 },
+};
+const setThemeCalls = [];
 const SearchFiles = vm.runInNewContext(source + '\nSearchFiles;', {
-  loadSyntax: (...args) => loadSyntaxImpl(...args),
-  View: class {}, ...find, ...router, ...explorer, ...drafts,
-  buildLineOffsets, offsetToLine, buildFindDocument, findDocumentLine, findLineParts,
+  View: class {}, ...find, ...router, ...explorer, ...drafts, findSpotlightMutedColor,
+  buildLineOffsets, offsetToLine, splitFilePath,
+  checking: () => false,
+  theme: () => mockHerdrTheme,
+  set_theme: next => {
+    setThemeCalls.push(JSON.parse(JSON.stringify(next)));
+    mockGpuiTheme = {
+      appearance: next.appearance,
+      is_dark: next.appearance === 'dark',
+      colors: { ...next.tokens.colors },
+      spacing: { ...next.tokens.spacing },
+      radius: { ...next.tokens.radius },
+    };
+  },
   run: (command, args) => actions.push({ command, args }),
   notify: n => { const id = `toast-${++toastSeq}`; notifications.push({ id, ...n }); return id; },
   closeOverlay: id => closedOverlays.push(id),
@@ -83,10 +102,10 @@ function fixture(text = 'alpha beta alpha') {
   const timers = [];
   let query = 'alpha', range = { start: 0, end: 0 }, reads = 0, inputFocus = 0;
   Object.assign(view, {
-    buffers: [], activeBufferId: null, prepareFindSyntax() {},
+    buffers: [], activeBufferId: null,
     file: 'test.txt', fileText: text, lineOffsets: buildLineOffsets(text), cursorLine: 1,
-    openSerial: 1, findOpen: true, findQuery: query, findViewRevision: 0,
-    findScroll: { scroll_to_item() {} }, findInput: {
+    openSerial: 1, findOpen: true, findQuery: query,
+    findInput: {
       value: () => query, set_value: value => { query = value; },
       set_selected_range() {}, focus: () => inputFocus++,
     },
@@ -152,19 +171,19 @@ test('find navigation updates selection without scheduling any focus change', ()
   assert.equal(f.inputFocus(), 0);
 });
 
-test('queries reuse the highlight document, and closing find preserves the editor and edits', () => {
+test('closing find preserves the native editor instance and unsaved edits without swapping views', () => {
   const f = fixture('unsaved alpha');
   f.view.dirty = true;
   f.view.savedText = 'alpha';
   f.view.recomputeFind(f.cx);
-  const document = f.view.findDocument, editor = f.view.code;
+  const editor = f.view.code;
+  let focused = 0;
   f.query('unsaved');
   f.view.handleFindInputChange(f.cx);
-  assert.equal(f.view.findDocument, document);
-  assert.equal(f.reads(), 1);
-  editor.focus = () => {};
+  editor.focus = () => { focused++; };
   f.view.closeFind(f.cx);
-  assert.equal(f.view.findDocument, null);
+  assert.equal(f.view.findOpen, false);
+  assert.equal(focused, 1);
   assert.equal(f.view.code, editor);
   assert.equal(f.view.dirty, true);
   assert.equal(f.view.fileText, 'unsaved alpha');
@@ -177,9 +196,7 @@ test('typing a new query clears stale matches; Enter flushes the pending query o
   f.view.handleFindInputChange(f.cx);
   assert.equal(f.view.findMatches.length, 0);
   assert.equal(f.timers.length, 1);
-  const before = f.reads();
   f.view.stepFind(1, f.cx);
-  assert.equal(f.reads(), before); // The read-only find view reuses its text snapshot.
   assert.equal(f.range().start, 6);
   assert.equal(f.timers[0].cancelled, true);
   assert.equal(f.view.findDebounceTimer, null);
@@ -264,57 +281,309 @@ test('copy-path copies active buffer absolute path, replaces prior toast, and ig
   assert.equal(copied.length, 2);
 });
 
-function asyncSyntaxFixture() {
-  const f = fixture('const alpha = "alpha";');
-  delete f.view.prepareFindSyntax;
-  f.view.syntaxRequest = 0;
-  const jobs = [];
-  f.cx.spawn = fn => { const job = fn(f.cx); jobs.push(job); return job; };
-  return { ...f, jobs };
-}
-
-test('late syntax results cannot repaint a closed search or another file', async () => {
-  for (const close of [false, true]) {
-    const f = asyncSyntaxFixture();
-    let resolve;
-    loadSyntaxImpl = () => new Promise(r => { resolve = r; });
-    f.view.recomputeFind(f.cx);
-    const old = f.view.findDocument;
-    assert.equal(f.view.syntaxPending, true);
-    if (close) { f.view.code.focus = () => {}; f.view.closeFind(f.cx); }
-    else { f.view.file = 'other.js'; f.view.findDocument = null; }
-    resolve([{ start:0,end:5,kind:'keyword' }]);
-    await Promise.all(f.jobs);
-    assert.equal(old.syntax.length, 0);
-    assert.equal(f.view.findDocument, null);
-  }
+test('Pinned editor tabs group at the front and ignore close shortcut', () => {
+  actions.length = 0;
+  notifications.length = 0;
+  const mk = id => ({ id, key: id, path: `/${id}.js`, name: `${id}.js`, on: null, dirty: false, editor: { focus() {}, release() {} } });
+  const [b1, b2, b3] = ['b1', 'b2', 'b3'].map(mk);
+  const view = new SearchFiles();
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1',
+    buffers: [b1, b2, b3], activeBufferId: 'b3', drafts: {}, treeOpen: false,
+    syncPaneTitle() {}, restoreZoomAfterBlame() {},
+  });
+  const cx = { notify() {}, spawn() {} };
+  assert.equal(view.handleCommand('toggle-pin', cx), true);
+  assert.deepEqual(view.buffers.map(b => b.id), ['b3', 'b1', 'b2']);
+  view.togglePinBuffer('b2', cx);
+  assert.deepEqual(view.buffers.map(b => b.id), ['b3', 'b2', 'b1']);
+  assert.equal(view.handleCommand('close-panel', cx), true);
+  assert.equal(view.buffers.length, 3);
+  assert.equal(notifications.at(-1).title, '标签已固定');
+  assert.equal(actions.length, 0);
+  view.togglePinBuffer('b3', cx);
+  assert.deepEqual(view.buffers.map(b => b.id), ['b2', 'b3', 'b1']);
+  assert.equal(b3.pinned, false);
 });
 
-test('syntax errors keep a visible error and never substitute approximate colors', async () => {
-  const f = asyncSyntaxFixture();
-  loadSyntaxImpl = async () => { throw new Error('missing helper'); };
-  f.view.recomputeFind(f.cx);
-  await Promise.all(f.jobs);
-  assert.equal(f.view.syntaxPending, false);
-  assert.equal(f.view.syntaxError, 'missing helper');
-  assert.equal(f.view.findDocument.syntax.length, 0);
-  assert.equal(f.view.findMatches.length, 2);
+test('toggle-explorer command works via Cmd+E with or without an open file', () => {
+  let refreshed = 0;
+  let notified = 0;
+  const view = new SearchFiles();
+  Object.assign(view, {
+    buffers: [], activeBufferId: null, file: null,
+    treeOpen: true, treeContext: null, treeEntries: new Map(),
+    refreshTree() { refreshed++; },
+    revealFileInTree() {},
+  });
+  const cx = { notify() { notified++; } };
+  assert.equal(view.handleCommand('toggle-explorer', cx), true);
+  assert.equal(view.treeOpen, false);
+  assert.equal(view.handleCommand('code-search-files.toggle-explorer', cx), true);
+  assert.equal(view.treeOpen, true);
+  assert.equal(refreshed, 1);
+  assert.equal(notified, 2);
 });
 
-test('query changes reuse the in-flight native parse and keep its latest match position', async () => {
-  const f = asyncSyntaxFixture();
-  let resolve, calls = 0;
-  loadSyntaxImpl = () => { calls++; return new Promise(r => { resolve = r; }); };
-  f.view.recomputeFind(f.cx);
-  const doc=f.view.findDocument;
-  f.query('const');
-  f.view.handleFindInputChange(f.cx);
-  resolve([{start:0,end:5,kind:'keyword'}]);
-  await Promise.all(f.jobs);
-  assert.equal(calls,1);
-  assert.equal(f.view.findDocument,doc);
-  assert.equal(doc.syntax[0].kind,'keyword');
-  assert.equal(f.view.syntaxPending,false);
-  assert.equal(f.view.findQuery,'const');
-  assert.equal(f.range().start,0);
+test('Files toggle saves open buffers/pin state and restores lazily on reopen, while Cmd+W clears single-file session', () => {
+  actions.length = 0;
+  const view1 = new SearchFiles();
+  const b1 = { id: 'b1', key: '\0/repo/a.js', path: '/repo/a.js', name: 'a.js', on: null, dirty: false, pinned: true, cursorLine: 12, softWrap: true, tabSize: 4, editor: { blur() {}, release() {} } };
+  const b2 = { id: 'b2', key: '\0/repo/b.js', path: '/repo/b.js', name: 'b.js', on: null, dirty: false, pinned: false, cursorLine: 34, softWrap: false, tabSize: 2, editor: { blur() {}, release() {} } };
+  Object.assign(view1, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1', root: '/repo', on: null,
+    treeOpen: false, blameMode: false, skipSessionSave: false,
+    buffers: [b1, b2], activeBufferId: 'b2',
+    restoreZoomAfterBlame() {},
+  });
+  view1.closeSelfPane({ notify() {} });
+  assert.deepEqual(actions.map(x => x.command), ['pane.close', 'pane.focus']);
+
+  // Reopen restores snapshot lazily: only active buffer loads immediately; inactive loads on selectBuffer.
+  const loaded = [];
+  const view2 = new SearchFiles();
+  Object.assign(view2, {
+    targetTab: 't1', targetSpace: 's1', root: '/other', on: null,
+    treeOpen: true, blameMode: false, buffers: [], activeBufferId: null,
+    loadBufferContent(buf, req) { loaded.push({ path: buf.path, line: req?.line }); buf.loading = true; },
+    revealFileInTree() {}, syncPaneTitle() {}, expandZoomForBlame() {},
+  });
+  const saved = view1.buildSessionSnapshot();
+  assert.equal(view2.restoreSessionSnapshot(saved, { notify() {} }), true);
+  assert.deepEqual(view2.buffers.map(b => [b.path, b.pinned, b.cursorLine, b.softWrap, b.tabSize]), [
+    ['/repo/a.js', true, 12, true, 4],
+    ['/repo/b.js', false, 34, false, 2],
+  ]);
+  assert.equal(view2.treeOpen, false);
+  assert.equal(view2.activeBuffer().path, '/repo/b.js');
+  assert.deepEqual(loaded, [{ path: '/repo/b.js', line: 34 }]);
+
+  // Selecting deferred tab triggers on-demand load at its saved line.
+  view2.selectBuffer(view2.buffers[0].id, { notify() {} });
+  assert.deepEqual(loaded, [
+    { path: '/repo/b.js', line: 34 },
+    { path: '/repo/a.js', line: 12 },
+  ]);
+
+  // Explicit Cmd+W on sole unpinned buffer clears saved session.
+  actions.length = 0;
+  const view3 = new SearchFiles();
+  const sole = { id: 'sole', key: '\0/repo/c.js', path: '/repo/c.js', name: 'c.js', on: null, dirty: false, pinned: false, cursorLine: 1, editor: { blur() {}, release() {} } };
+  Object.assign(view3, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1', root: '/repo', on: null,
+    treeOpen: false, skipSessionSave: false, buffers: [sole], activeBufferId: 'sole',
+    restoreZoomAfterBlame() {},
+  });
+  view3.saveTabSession('t1');
+  assert.equal(view3.handleCommand('close-panel', { notify() {} }), true);
+  assert.equal(view3.skipSessionSave, true);
+  assert.deepEqual(actions.map(x => x.command), ['pane.close', 'pane.focus']);
+});
+
+test('popOutToTab transfers all open buffers, pin state and treeOpen to a standalone Files tab and closes split pane', () => {
+  actions.length = 0;
+  const view = new SearchFiles();
+  const b1 = { id: 'b1', key: '\0/repo/a.js', path: '/repo/a.js', name: 'a.js', on: null, dirty: false, pinned: true, cursorLine: 9, softWrap: false, tabSize: 2 };
+  const b2 = { id: 'b2', key: '\0/repo/b.js', path: '/repo/b.js', name: 'b.js', on: null, dirty: false, pinned: false, cursorLine: 25, softWrap: true, tabSize: 4 };
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1', root: '/repo', on: null,
+    treeOpen: true, blameMode: false, skipSessionSave: false,
+    buffers: [b1, b2], activeBufferId: 'b2',
+  });
+  view.popOutToTab({ notify() {} });
+  assert.deepEqual(actions.map(x => x.command), ['tab.new', 'pane.close']);
+  assert.equal(actions[0].args.name, 'Files');
+  assert.equal(actions[0].args.mod, 'code-search-files');
+  assert.equal(actions[0].args.props.showTree, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(actions[0].args.props.sessionSnapshot)), {
+    root: '/repo',
+    on: null,
+    treeOpen: true,
+    blameMode: false,
+    activeKey: '\0/repo/b.js',
+    buffers: [
+      { path: '/repo/a.js', on: null, line: 9, pinned: true, softWrap: false, tabSize: 2 },
+      { path: '/repo/b.js', on: null, line: 25, pinned: false, softWrap: true, tabSize: 4 },
+    ],
+  });
+  assert.equal(actions[1].args.pane, 'p-ed');
+  assert.equal(view.skipSessionSave, true);
+});
+
+test('claimPaneId reclaims same-tab pane after hot-reload even before stale view closes', () => {
+  const stale = new SearchFiles();
+  Object.assign(stale, { paneId: null, targetTab: 't1', _closed: false });
+  assert.equal(stale.claimPaneId(), 'p-ed');
+
+  const reloaded = new SearchFiles();
+  Object.assign(reloaded, { paneId: null, targetTab: 't1', _closed: false });
+  assert.equal(reloaded.claimPaneId(), 'p-ed');
+  assert.equal(reloaded.paneId, 'p-ed');
+});
+
+test('selecting other text in native Editor while find is open and pressing Cmd+F re-searches it', () => {
+  const text = 'first_alpha\nsecond_beta\nthird_beta\nfourth_alpha';
+  const f = fixture(text);
+  f.view.findHistory = new SearchHistory([]);
+  f.view.findQuery = 'alpha';
+  f.view.recomputeFind(f.cx, { text, jump: true });
+
+  // User selects "third_beta" directly inside the live native Editor while find bar is open
+  const start = text.indexOf('third_beta');
+  f.view.code.set_selected_range({ start, end: start + 'third_beta'.length });
+
+  f.view.openFind(f.cx);
+  assert.equal(f.view.findQuery, 'third_beta');
+  assert.equal(f.view.findMatches.length, 1);
+  assert.equal(f.view.findIndex, 0);
+  assert.equal(f.range().start, start);
+  assert.equal(f.range().end, start + 'third_beta'.length);
+});
+
+test('findSpotlightMutedColor dims inactive line numbers across dark and light themes', () => {
+  assert.equal(findSpotlightMutedColor('#1f232c', '#edf0f7', true), '#40444c');
+  assert.equal(findSpotlightMutedColor('#f5f7fa', '#1b1e26', false), '#ced0d4');
+  assert.equal(findSpotlightMutedColor('invalid', '#edf0f7', true), '#3e4656');
+  assert.equal(findSpotlightMutedColor('invalid', '#1b1e26', false), '#cbd1dc');
+});
+
+test('openFind activates line-number spotlight via set_theme and closeFind/close restore it safely', async () => {
+  setThemeCalls.length = 0;
+  mockHerdrTheme = { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted: '#b2bacb' };
+  mockGpuiTheme = {
+    appearance: 'dark',
+    is_dark: true,
+    colors: { background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted_foreground: '#b2bacb' },
+    spacing: { md: 8 },
+    radius: { md: 6 },
+  };
+  const f = fixture('alpha\nbeta\ngamma');
+  f.view.findOpen = false;
+  f.view.code.focus = () => {};
+  const cx = { ...f.cx, theme: () => mockGpuiTheme };
+
+  // Opening find dims only muted_foreground while preserving foreground
+  f.view.openFind(cx);
+  assert.equal(setThemeCalls.length, 1);
+  assert.equal(setThemeCalls[0].tokens.colors.muted_foreground, '#40444c');
+  assert.equal(setThemeCalls[0].tokens.colors.foreground, '#edf0f7');
+
+  // Closing find restores original muted_foreground
+  f.view.closeFind(cx);
+  assert.equal(setThemeCalls.length, 2);
+  assert.equal(setThemeCalls[1].tokens.colors.muted_foreground, '#b2bacb');
+
+  // If user switches theme while find is open, closing find must NOT clobber the new theme
+  f.view.openFind(cx);
+  assert.equal(setThemeCalls.length, 3);
+  mockHerdrTheme = { background: '#ffffff', foreground: '#1b1e26', surface: '#f5f7fa', muted: '#495060' };
+  mockGpuiTheme = {
+    appearance: 'light',
+    is_dark: false,
+    colors: { background: '#ffffff', foreground: '#1b1e26', surface: '#f5f7fa', muted_foreground: '#495060' },
+    spacing: { md: 8 },
+    radius: { md: 6 },
+  };
+  f.view.closeFind(cx);
+  assert.equal(setThemeCalls.length, 3);
+
+  // Closing the view while find is still open restores theme cleanly without cx
+  f.view.openFind(cx);
+  assert.equal(setThemeCalls.length, 4);
+  assert.equal(setThemeCalls[3].tokens.colors.muted_foreground, '#ced0d4');
+  f.view.findInput.release = () => {};
+  f.view.blameScroll = { release() {} };
+  await f.view.close();
+  assert.equal(setThemeCalls.length, 5);
+  assert.equal(setThemeCalls[4].tokens.colors.muted_foreground, '#495060');
+});
+
+test('planFindViewport stays stationary for on-screen matches and centers only off-screen jumps', () => {
+  // Short file: never peeks
+  assert.deepEqual(find.planFindViewport(10, 20, 40, { top: 1, bottom: 20 }), {
+    peekLine: null, viewport: { top: 1, bottom: 20 },
+  });
+  // Already comfortably inside [138..183] (visible=46): zero peek, zero viewport shift
+  assert.deepEqual(find.planFindViewport(162, 300, 46, { top: 138, bottom: 183 }), {
+    peekLine: null, viewport: { top: 138, bottom: 183 },
+  });
+  // Jumping off-screen DOWN from [1..46] to line 160: single bottom peek to 183 -> viewport [138..183]
+  assert.deepEqual(find.planFindViewport(160, 300, 46, { top: 1, bottom: 46 }), {
+    peekLine: 183, viewport: { top: 138, bottom: 183 },
+  });
+  // Jumping off-screen UP from [218..263] to line 100: single top peek to 77 -> viewport [77..122]
+  assert.deepEqual(find.planFindViewport(100, 300, 46, { top: 218, bottom: 263 }), {
+    peekLine: 77, viewport: { top: 77, bottom: 122 },
+  });
+});
+
+test('jumpToFindMatch centers off-screen match once, then steps through same-screen matches without peeking', () => {
+  const hitLines = new Set([120, 124, 128, 190]);
+  const lines = Array.from({ length: 240 }, (_, i) => `line_${i + 1} ${hitLines.has(i + 1) ? 'dark' : 'filler'}`);
+  const text = lines.join('\n') + '\n';
+  const f = fixture(text);
+  f.view.height = 500;
+  f.view.editorBodyH = 430; // visibleLines = floor(430 / 19) = 22
+  f.view.estViewport = { top: 1, bottom: 22 };
+  f.view.code.focus = () => {};
+  const ranges = [];
+  const origSet = f.view.code.set_selected_range;
+  f.view.code.set_selected_range = r => { ranges.push(r); origSet(r); };
+
+  f.query('dark');
+  f.view.findQuery = 'dark';
+  f.view.recomputeFind(f.cx, { text, jump: true });
+
+  // First match (line 120) is off-screen from [1..22]: single peek down to 131, then exact match
+  const m0 = f.view.findMatches[0];
+  assert.equal(f.view.cursorLine, 120);
+  assert.equal(ranges.length, 1);
+  assert.equal(offsetToLine(f.view.lineOffsets, ranges[0].start), 131);
+  assert.equal(f.timers.length, 1);
+  f.timers[0].fn(f.cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m0.start, end: m0.end });
+  assert.equal(f.view.findCenterTimer, null);
+
+  // Second match (line 124) & third match (line 128) are ALREADY inside [110..131]: zero peek, zero timer!
+  ranges.length = 0;
+  f.view.stepFind(1, f.cx);
+  const m1 = f.view.findMatches[1];
+  assert.equal(f.timers.length, 1);
+  assert.equal(ranges.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m1.start, end: m1.end });
+
+  ranges.length = 0;
+  f.view.stepFind(1, f.cx);
+  const m2 = f.view.findMatches[2];
+  assert.equal(f.timers.length, 1);
+  assert.equal(ranges.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m2.start, end: m2.end });
+
+  // Fourth match (line 190) is off-screen: peeks once, and Esc mid-peek commits exact match immediately
+  f.view.stepFind(1, f.cx);
+  const m3 = f.view.findMatches[3];
+  assert.equal(f.timers.length, 2);
+  assert.ok(f.view.findCenterTimer);
+  f.view.closeFind(f.cx);
+  assert.equal(f.view.findCenterTimer, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.range())), { start: m3.start, end: m3.end });
+});
+
+test('nonScrollingMatchRange anchors off-right long-line matches at column 0 when softWrap is off', () => {
+  const shortLine = 'const dark = 1;\n';
+  const longLine = 'const prefix = "' + 'a'.repeat(120) + '"; const dark = 2;\n';
+  const text = shortLine + longLine;
+  const offsets = buildLineOffsets(text);
+  const mShort = { start: shortLine.indexOf('dark'), end: shortLine.indexOf('dark') + 4 };
+  const mLongStart = text.indexOf('dark', shortLine.length);
+  const mLong = { start: mLongStart, end: mLongStart + 4 };
+
+  // Within visible width: selects exact match
+  assert.deepEqual(find.nonScrollingMatchRange(text, offsets, mShort, { softWrap: false, safeCols: 60 }), mShort);
+  // Past visible width: anchors at column 0 of line 2 so horizontal scroll never moves
+  assert.deepEqual(find.nonScrollingMatchRange(text, offsets, mLong, { softWrap: false, safeCols: 60 }), {
+    start: shortLine.length, end: shortLine.length,
+  });
+  // With softWrap enabled: no horizontal scroll exists, so exact match is preserved
+  assert.deepEqual(find.nonScrollingMatchRange(text, offsets, mLong, { softWrap: true, safeCols: 60 }), mLong);
 });

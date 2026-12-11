@@ -158,3 +158,92 @@ export function formatMatchCount(matches, currentIndex, { query = '', truncated 
   const current = currentIndex >= 0 && currentIndex < matches.length ? currentIndex + 1 : 1;
   return `${current} / ${total}`;
 }
+
+/**
+ * Plan viewport centering for a find jump to 1-based `line`.
+ * Only returns a single peek line when `line` falls outside the comfortable
+ * visible band of `viewport` (`{ top, bottom }`); matches already on screen
+ * return `peekLine: null` so stepping through same-screen hits never scrolls
+ * or flickers.
+ */
+export function planFindViewport(line, totalLines, visibleLines, viewport = null) {
+  const total = Math.max(1, Math.floor(Number(totalLines) || 1));
+  const target = Math.max(1, Math.min(total, Math.floor(Number(line) || 1)));
+  const visible = Math.max(6, Math.floor(Number(visibleLines) || 24));
+  if (total <= visible) {
+    return { peekLine: null, viewport: { top: 1, bottom: total } };
+  }
+  const half = Math.max(2, Math.floor(visible / 2));
+  const curTop = viewport ? Math.max(1, Math.min(total, Math.floor(viewport.top))) : 1;
+  const curBottom = viewport
+    ? Math.max(curTop, Math.min(total, Math.floor(viewport.bottom)))
+    : Math.min(total, curTop + visible - 1);
+
+  const topGuard = curTop > 1 ? Math.min(3, Math.floor(visible / 6)) : 0;
+  const botGuard = curBottom < total ? Math.min(2, Math.floor(visible / 8)) : 0;
+  if (target >= curTop + topGuard && target <= curBottom - botGuard) {
+    return { peekLine: null, viewport: { top: curTop, bottom: curBottom } };
+  }
+
+  if (target > curBottom - botGuard) {
+    const peekLine = Math.min(total, target + half);
+    const nextBottom = peekLine;
+    const nextTop = Math.max(1, nextBottom - visible + 1);
+    return {
+      peekLine: peekLine > target ? peekLine : null,
+      viewport: { top: nextTop, bottom: nextBottom },
+    };
+  }
+
+  const peekLine = Math.max(1, target - half);
+  const nextTop = peekLine;
+  const nextBottom = Math.min(total, nextTop + visible - 1);
+  return {
+    peekLine: peekLine < target ? peekLine : null,
+    viewport: { top: nextTop, bottom: nextBottom },
+  };
+}
+
+function displayColumns(slice, tabSize = 2) {
+  let cols = 0;
+  for (const ch of slice) {
+    if (ch === '\t') {
+      cols += tabSize - (cols % tabSize);
+    } else {
+      const cp = ch.codePointAt(0);
+      cols += cp >= 0x1100 && (
+        (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0x20000 && cp <= 0x3fffd)
+      ) ? 2 : 1;
+    }
+  }
+  return cols;
+}
+
+/**
+ * Pick the editor selection range for a find jump without triggering horizontal
+ * scrolling. When soft-wrap is off and `match.end` lies past `safeCols`, anchor
+ * at column 0 of the matched line so the viewport never shifts left/right.
+ */
+export function nonScrollingMatchRange(text, lineOffsets, match, { softWrap = false, safeCols = Infinity, tabSize = 2 } = {}) {
+  if (!match) return { start: 0, end: 0 };
+  if (softWrap || !Number.isFinite(safeCols) || typeof text !== 'string' || !Array.isArray(lineOffsets) || lineOffsets.length === 0) {
+    return { start: match.start, end: match.end };
+  }
+  let lo = 0;
+  let hi = lineOffsets.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineOffsets[mid] <= match.start) lo = mid;
+    else hi = mid - 1;
+  }
+  const lineStart = lineOffsets[lo] ?? 0;
+  const end = Math.max(match.start, match.end);
+  const slice = text.slice(lineStart, end);
+  if (slice.includes('\n') || displayColumns(slice, tabSize) > safeCols) {
+    return { start: lineStart, end: lineStart };
+  }
+  return { start: match.start, end: match.end };
+}

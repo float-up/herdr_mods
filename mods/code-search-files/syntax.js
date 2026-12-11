@@ -1,4 +1,4 @@
-// Keep language selection identical for EditorState and the search tokenizer.
+// Language selection for native EditorState.
 const EDITOR_LANG = {
   ts: 'js', tsx: 'js', mts: 'js', cts: 'js', jsx: 'js', mjs: 'js', cjs: 'js',
   h: 'cpp', hh: 'cpp', hpp: 'cpp', hxx: 'cpp', cc: 'cpp', cxx: 'cpp',
@@ -12,7 +12,7 @@ export function editorLanguageFor(path) {
   return EDITOR_LANG[ext] ?? ext;
 }
 
-// One palette for both EditorState (including native Markdown highlighting) and the find view.
+// Syntax palette for native EditorState (including Markdown highlighting).
 export function editorSyntax(theme) {
   return {
     keyword: theme.ansi5,
@@ -35,4 +35,33 @@ export function editorSyntax(theme) {
     list: theme.ansi6,
     link: theme.ansi4,
   };
+}
+
+function parseHexRgb(hex) {
+  if (typeof hex !== 'string') return null;
+  const raw = hex.trim().replace(/^#/, '');
+  if (raw.length !== 6 && raw.length !== 8) return null;
+  const r = Number.parseInt(raw.slice(0, 2), 16);
+  const g = Number.parseInt(raw.slice(2, 4), 16);
+  const b = Number.parseInt(raw.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+  return [r, g, b];
+}
+
+function toHex2(n) {
+  return Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+}
+
+// Compute a low-contrast inactive line number color (gpui-base muted_foreground)
+// while Cmd+F is open, so the active match's line number (rendered in foreground)
+// pops out like a spotlight without affecting sidebar/tabs or code syntax colors.
+export function findSpotlightMutedColor(surfaceHex, foregroundHex, isDark = true) {
+  const bg = parseHexRgb(surfaceHex);
+  const fg = parseHexRgb(foregroundHex);
+  if (!bg || !fg) return isDark ? '#3e4656' : '#cbd1dc';
+  const alpha = isDark ? 0.16 : 0.18;
+  const r = bg[0] * (1 - alpha) + fg[0] * alpha;
+  const g = bg[1] * (1 - alpha) + fg[1] * alpha;
+  const b = bg[2] * (1 - alpha) + fg[2] * alpha;
+  return `#${toHex2(r)}${toHex2(g)}${toHex2(b)}`;
 }

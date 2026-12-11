@@ -118,6 +118,7 @@ export function normalizeOpenRequest(request, resolved) {
     blame: kind === 'file' && Boolean(request.blame),
     focus: request.focus !== false,
     showTree: request.showTree === true || kind === 'dir',
+    ...(request.restoreSession ? { restoreSession: true } : {}),
     ...(request.recentFile ? { recentFile: request.recentFile } : {}),
   };
 }
@@ -200,23 +201,35 @@ export function closeEditorInTab(request, api) {
   return { ok: false, mode: 'noop' };
 }
 
-export function toggleExplorerInTab(api) {
+export function isEditorOpenInTab({ spaces, panes }) {
+  const allSpaces = spaces?.() ?? [];
+  const space = allSpaces.find(s => s.active) ?? null;
+  const activeTab = space?.tabs?.find(tab => tab.active) ?? null;
+  if (!activeTab) return false;
+  return (panes?.() ?? []).some(p => p.tab === activeTab.id && p.mod === EDITOR_MOD);
+}
+
+export function toggleFilesPanelInTab(api) {
   const resolved = resolveTarget({}, api);
   if (!resolved) return { ok: false, reason: 'no-space' };
+
+  const tree = api.layout?.();
+  const panel = findLayoutNode(tree, 'panel');
+  const body = findLayoutNode(tree, 'panel-body');
+  if (panel && !panel.hidden && body?.active === 'files') {
+    api.run('layout.hide', { id: 'panel' });
+  }
 
   const existing = resolved.tabPanes.find(p => p.mod === EDITOR_MOD) ?? null;
   if (existing) {
     api.setShared(OPEN_REQUEST_KEY, {
       id: editorToken(),
-      action: 'toggle-explorer',
+      action: 'close',
       space: resolved.space,
       tab: resolved.tab,
       targetPane: existing.pane,
-      cwd: resolved.cwd,
-      on: resolved.on,
     });
-    api.run('pane.focus', { pane: existing.pane });
-    return { ok: true, mode: 'toggle-explorer', pane: existing.pane };
+    return { ok: true, mode: 'close-pane', pane: existing.pane };
   }
 
   return openInEditor({
@@ -230,5 +243,8 @@ export function toggleExplorerInTab(api) {
     pane: resolved.sourcePane,
     showTree: true,
     focus: true,
+    restoreSession: true,
   }, api);
 }
+
+export const toggleExplorerInTab = toggleFilesPanelInTab;

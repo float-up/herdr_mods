@@ -28,8 +28,8 @@ export function buildShortcutGroups(isMac = true) {
         },
         {
           keys: key(mod, shift, 'E'),
-          label: '打开/切换文件浏览器',
-          desc: '在当前标签右侧分屏打开文件树与编辑器，或切换目录树',
+          label: '打开/关闭 Files 面板',
+          desc: '在当前标签右侧分屏打开或关闭文件树与编辑器（与顶栏 Files 按钮一致）',
           action: { name: 'mod.open', args: { name: 'files-panel' } },
         },
       ],
@@ -56,6 +56,11 @@ export function buildShortcutGroups(isMac = true) {
           action: { name: 'mod.open', args: { name: 'scratch-terminal' } },
         },
         {
+          keys: key(mod, 'E'),
+          label: '展开/收起文件目录树',
+          desc: '在编辑器窗格内切换左侧文件目录树显示',
+        },
+        {
           keys: key(mod, 'W'),
           label: '安全关闭标签页',
           desc: '关闭当前标签页或临时终端，运行中 Agent 会先确认',
@@ -79,6 +84,11 @@ export function buildShortcutGroups(isMac = true) {
           keys: key(mod, 'L'),
           label: '复制当前文件路径',
           desc: '复制当前打开文件的完整路径到剪贴板',
+        },
+        {
+          keys: key(mod, 'E'),
+          label: '展开/收起文件目录树',
+          desc: '在编辑器窗格内切换左侧文件目录树显示',
         },
         {
           keys: key(mod, 'W'),

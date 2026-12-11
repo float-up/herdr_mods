@@ -1,6 +1,6 @@
 {
   "place": "none",
   "title": "Toggle Files",
-  "overlay": { "kind": "popup", "width": 1, "height": 1 },
+  "overlay": { "kind": "popup", "frame": "none", "width": 2, "height": 2 },
   "palette": [{ "title": "切换 Files 面板 / Toggle Files", "command": "mod.open", "args": { "name": "files-panel" }, "words": "explorer files 文件 面板" }]
 }
