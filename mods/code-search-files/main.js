@@ -41,7 +41,7 @@ import {
   ancestorFolders, findTreeRowIndex, sharedRepoStatus, listDirectory,
 } from './explorer.js';
 import {
-  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey, persistDraftChanges,
+  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey, readDraftFiles, persistDraftFiles,
 } from './drafts.js';
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
@@ -547,7 +547,7 @@ export default class SearchFiles extends View {
     cx.spawn(async cx => {
       try {
         const raw = await fs.readFile(this.draftFilePath(), 'utf8');
-        const loaded = normalizeDraftStore(JSON.parse(raw));
+        const loaded = await readDraftFiles(JSON.parse(raw), file => fs.readFile(`${appHome()}/data/code-editor/entries/${file}`, 'utf8'));
         for (const [key, value] of this.draftChanges ?? []) {
           if (value === null) delete loaded[key]; else loaded[key] = value;
         }
@@ -583,24 +583,35 @@ export default class SearchFiles extends View {
     if (!this.draftChanges?.size) return;
     try {
       const dir = `${appHome()}/data/code-editor`;
-      await fs.mkdir(dir, { recursive: true });
-      await persistDraftChanges(this.draftChanges, {
+      await fs.mkdir(`${dir}/entries`, { recursive: true });
+      await persistDraftFiles(this.draftChanges, {
         read: async () => await fs.exists(this.draftFilePath()) ? fs.readFile(this.draftFilePath(), 'utf8') : null,
         write: (text, expected) => writeTextFile(this.draftFilePath(), text, expected),
         conflict: isLocalConflictError,
+        token: () => editorToken(),
+        writeEntry: (file, text) => writeTextFile(`${dir}/entries/${file}`, text, null),
+        removeEntry: file => fs.unlink(`${dir}/entries/${file}`),
       });
     } catch { /* Keep pending edits for the next flush / close. */ }
   }
 
-  updateDraftFor(buf, cx) {
+  scheduleDraftFlush(cx) {
+    this.draftFlushTimer?.cancel();
+    this.draftFlushTimer = cx?.timer?.after(900, cx => {
+      this.draftFlushTimer = null;
+      cx.spawn(async () => this.persistDraftStore());
+    });
+  }
+
+  updateDraftFor(buf, cx, text = undefined) {
     if (!buf || buf.savedText === null) return;
-    let text = buf.text;
-    if (buf.editor) {
-      try { text = buf.editor.value(); } catch { /* ignore */ }
+    if (text === undefined) {
+      text = buf.text;
+      try { if (buf.editor) text = buf.editor.value(); } catch { /* ignore */ }
     }
     this.stageDraft(buf.on, buf.path, buf.savedText,
       buf.dirty && text !== null && text !== buf.savedText ? text : null);
-    cx?.spawn(async () => this.persistDraftStore());
+    this.scheduleDraftFlush(cx);
   }
 
   syncPaneTitle() {
@@ -852,6 +863,7 @@ export default class SearchFiles extends View {
 
   async close() {
     this._closed = true;
+    this.draftFlushTimer?.cancel();
     releaseFindSpotlight(this);
     if (!this.skipSessionSave && this.buffers.length > 0) {
       if (this.targetTab) this.saveTabSession(this.targetTab);
@@ -883,7 +895,7 @@ export default class SearchFiles extends View {
     this.blameScroll.release();
     this.treeScroll?.release();
 
-    if (hasDirty) {
+    if (hasDirty || this.draftChanges?.size) {
       await this.persistDraftStore();
     }
   }
@@ -1462,7 +1474,7 @@ export default class SearchFiles extends View {
     if (idx < 0) return;
     const [removed] = this.buffers.splice(idx, 1);
     this.stageDraft(removed.on, removed.path, null, null);
-    cx?.spawn?.(async () => this.persistDraftStore());
+    this.scheduleDraftFlush(cx);
     this.releaseBuffer(removed);
 
     if (this.activeBufferId === bufId) {
@@ -1824,7 +1836,7 @@ export default class SearchFiles extends View {
       const wasDirty = buf.dirty;
       const nextDirty = buf.savedText !== null && value !== buf.savedText;
       buf.dirty = nextDirty;
-      this.updateDraftFor(buf, cx);
+      this.updateDraftFor(buf, cx, value);
       let notify = wasDirty !== nextDirty;
       if (this.pendingAction?.bufferId === buf.id && !nextDirty) {
         this.pendingAction = null;
