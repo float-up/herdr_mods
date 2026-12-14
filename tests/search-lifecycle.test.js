@@ -116,3 +116,54 @@ test('native close uses three 60ms pending-stop retries and releases inputs', as
   await view.close({ sleep: async ms => waits.push(ms) });
   assert.equal(released, 4); assert.equal(calls, 3); assert.deepEqual(waits, [60, 60, 60]); assert.equal(view.job, null);
 });
+
+test('global search binds VS Code case/word shortcuts across panel and inputs, but fileMode does not', () => {
+  const bindings = [];
+  const makeInput = () => ({ value: () => '', on() {}, focus() {}, release() {} });
+  const Native = vm.runInNewContext(source + '\nCodeSearch;', {
+    View: class {}, ...searchTask, groupResults,
+    HISTORY_CONTEXT: 'SearchKeywordHistory || (SearchKeywordHistory > Input)',
+    HISTORY_KEYS: [['up', 'previous'], ['down', 'next']],
+    sessionHistory: () => new SearchHistory(),
+    modProps: () => ({ target: { root: '/repo', on: null } }),
+    spaces: () => [], panes: () => [], focused: () => null, location: () => ({ root: '/repo', on: null }),
+    checking: () => true,
+    InputState: { new: makeInput },
+    VirtualListScrollHandle: { new: () => ({}) },
+  });
+  const cx = { focus_handle: () => ({}), bind_keys: entries => bindings.push(...entries) };
+  const globalView = new Native();
+  globalView.init({}, cx);
+  const caseBind = bindings.find(b => b.action === 'code-search.toggle-case');
+  const wordBind = bindings.find(b => b.action === 'code-search.toggle-word');
+  assert.equal(caseBind?.keystroke, 'cmd-alt-c');
+  assert.equal(wordBind?.keystroke, 'cmd-alt-w');
+  assert.equal(caseBind?.context, 'CodeSearch || (CodeSearch > Input) || (CodeSearch > SearchKeywordHistory > Input)');
+  assert.equal(wordBind?.context, caseBind?.context);
+
+  const fileBindings = [];
+  const fileView = new Native();
+  fileView.fileMode = true;
+  fileView.init({}, { focus_handle: () => ({}), bind_keys: entries => fileBindings.push(...entries) });
+  assert.equal(fileBindings.length, 0);
+});
+
+test('toggleFlag flips case/word flags, reschedules search and stops propagation', () => {
+  const view = new Search();
+  let scheduled = 0, stopped = 0;
+  Object.assign(view, {
+    flags: { case: false, word: false, regex: false, hidden: false, ignored: false },
+    schedule: () => scheduled++,
+  });
+  const cx = { stop_propagation: () => stopped++ };
+  view.toggleFlag('case', cx);
+  assert.equal(view.flags.case, true);
+  assert.equal(view.flags.word, false);
+  view.toggleFlag('word', cx);
+  assert.equal(view.flags.word, true);
+  view.toggleFlag('case', cx);
+  assert.equal(view.flags.case, false);
+  view.toggleFlag('unknown', cx);
+  assert.equal(scheduled, 3);
+  assert.equal(stopped, 3);
+});

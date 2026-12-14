@@ -7,6 +7,12 @@ import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
 import { SEARCH_DEBOUNCE_MS, WORKER_TIMEOUT_MS, workerArgs, rpcArgs, parseRpc, launchSearch, pollSearch, cancelSearch } from './task.js';
 import { openInEditor } from './editor-router.js';
 
+const SEARCH_KEY_CONTEXT = 'CodeSearch || (CodeSearch > Input) || (CodeSearch > SearchKeywordHistory > Input)';
+const SEARCH_FLAG_SHORTCUTS = [
+  ['cmd-alt-c', 'toggle-case'],
+  ['cmd-alt-w', 'toggle-word'],
+];
+
 export default class CodeSearch extends View {
   init(props, cx) {
     props = modProps() ?? props ?? {};
@@ -25,11 +31,17 @@ export default class CodeSearch extends View {
     this.query = InputState.new({ value: props.query ?? "", placeholder: this.fileMode ? "输入文件名、路径或缩写，例如 src config" : "搜索代码（Enter 立即搜索）" });
     if (!this.fileMode) {
       this.history = sessionHistory('global');
-      cx.bind_keys(HISTORY_KEYS.map(([keystroke, command]) => ({
-        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
-      })).concat([['alt-up', 'previous-result'], ['alt-down', 'next-result']].map(([keystroke, command]) => ({
-        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
-      }))));
+      cx.bind_keys([
+        ...HISTORY_KEYS.map(([keystroke, command]) => ({
+          keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+        })),
+        ...[['alt-up', 'previous-result'], ['alt-down', 'next-result']].map(([keystroke, command]) => ({
+          keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+        })),
+        ...SEARCH_FLAG_SHORTCUTS.map(([keystroke, command]) => ({
+          keystroke, action: `code-search.${command}`, context: SEARCH_KEY_CONTEXT,
+        })),
+      ]);
       this.query.on('change', () => this.history.edit(this.query.value()));
     }
     this.root = InputState.new({ value: this.target.root, placeholder: "搜索目录（远端绝对路径）" });
@@ -204,11 +216,20 @@ export default class CodeSearch extends View {
     }
   }
 
-  button(id, text, active, fn) {
+  button(id, text, active, fn, tip = '') {
     const t = theme();
     return div().id(id).px(10).h(28).flex_none().flex().items_center().rounded(5)
       .bg(active ? t.selected : t.surface).text_color(active ? t.accent : t.muted)
-      .cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => fn(cx)).child(text);
+      .cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => fn(cx))
+      .when(Boolean(tip), el => el.tooltip(tip))
+      .child(text);
+  }
+
+  toggleFlag(key, cx) {
+    if (!this.flags || !(key in this.flags)) return;
+    this.flags[key] = !this.flags[key];
+    this.schedule(cx);
+    cx?.stop_propagation?.();
   }
 
   field(input, strong = false) {
@@ -269,7 +290,9 @@ export default class CodeSearch extends View {
     const listHeight = Math.max(150, (this.height ?? 800) - (this.filtersOpen ? 266 : 172));
     const { items, heights, files } = this.grouped;
     return v_flex().id('code-search').size_full().min_h(0).overflow_hidden().bg(t.background)
-      .text_color(t.foreground).text_size(12).track_focus(this.handle)
+      .text_color(t.foreground).text_size(12).key_context('CodeSearch').track_focus(this.handle)
+      .on_action('code-search.toggle-case', (_ev, cx) => this.toggleFlag('case', cx))
+      .on_action('code-search.toggle-word', (_ev, cx) => this.toggleFlag('word', cx))
       .on_size_change((size, cx) => {
         const height = Math.round(size.height / (settings().zoom ?? 1));
         if (height !== this.height) { this.height = height; cx.notify(); }
@@ -290,8 +313,12 @@ export default class CodeSearch extends View {
         .when(Boolean(this.props.overlay), el => el.child(this.button('search-close', 'Esc  关闭', false, () => closeOverlay(this.props.overlay)))))
       .child(h_flex().h(62).flex_none().px(18).gap(8).items_center()
         .child(div().flex_1().min_w(0).child(this.field(this.query, true)))
-        .children([['case', 'Aa'], ['word', '全词'], ['regex', '.*']].map(([key, text]) =>
-          this.button(`search-${key}`, text, this.flags[key], cx => { this.flags[key] = !this.flags[key]; this.schedule(cx); })))
+        .children([
+          ['case', 'Aa', '区分大小写 (⌥⌘C)'],
+          ['word', '全词', '全词匹配 (⌥⌘W)'],
+          ['regex', '.*', '正则表达式'],
+        ].map(([key, text, tip]) =>
+          this.button(`search-${key}`, text, this.flags[key], cx => this.toggleFlag(key, cx), tip)))
         .child(this.button('search-filters', this.filtersOpen ? '筛选 ▴' : '筛选 ▾', this.filtersOpen, cx => {
           this.filtersOpen = !this.filtersOpen; cx.notify();
         }))
@@ -305,7 +332,7 @@ export default class CodeSearch extends View {
         .child(h_flex().h(32).gap(8).child(div().flex_1().min_w(0).child(this.field(this.include)))
           .child(div().flex_1().min_w(0).child(this.field(this.exclude))))
         .child(h_flex().h(24).gap(6).children([['hidden', '隐藏文件'], ['ignored', '忽略 .gitignore']].map(([key, text]) =>
-          this.button(`search-${key}`, text, this.flags[key], cx => { this.flags[key] = !this.flags[key]; this.schedule(cx); }))))))
+          this.button(`search-${key}`, text, this.flags[key], cx => this.toggleFlag(key, cx)))))))
       .child(h_flex().h(32).flex_none().px(18).gap(10).items_center().border_b(1).border_color(t.border)
         .child(div().text_color(t.accent).font_semibold().child(`${files} 个文件`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(this.message))
@@ -328,7 +355,7 @@ export default class CodeSearch extends View {
           .child(div().text_size(15).text_color(t.muted).child(this.busy ? '正在搜索远端代码…' : this.query.value() ? '没有匹配结果' : '搜索整个工作目录'))
           .child(div().text_color(t.dim).child('按文件分组 · 点击匹配行，在 Files 中打开')))))
       .child(h_flex().h(34).flex_none().px(18).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11).text_color(t.dim)
-        .child(div().flex_1().child('搜索框 ↑ ↓ 历史  ·  Alt+↑ ↓ 选择结果  ·  Enter 搜索 / 打开 Files'))
+        .child(div().flex_1().child('搜索框 ↑ ↓ 历史  ·  Alt+↑ ↓ 选择结果  ·  ⌥⌘C 大小写  ·  ⌥⌘W 全词  ·  Enter 搜索 / 打开 Files'))
         .child(div().child('最多 2,000 行  /  2 MiB 文件')));
   }
 }
