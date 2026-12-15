@@ -24,6 +24,21 @@ import {
   persistMachineAliases,
   setMachineAlias,
 } from '../mods/compact-spaces/machine-aliases.js';
+import {
+  AGENT_SPACE_ORDER_SHARED_KEY,
+  AGENT_SPACE_ORDER_STORAGE_KEY,
+  LOCAL_MACHINE_ORDER_KEY,
+  MACHINE_ORDER_SHARED_KEY,
+  MACHINE_ORDER_STORAGE_KEY,
+  applyOrder,
+  loadStoredOrder,
+  machineOrderKey,
+  normalizeOrderList,
+  persistStoredOrder,
+  readSharedOrder,
+  reorderKeys,
+  saveSharedOrder,
+} from '../mods/compact-spaces/group-order.js';
 
 test('compactSpacesHeight accounts for machine dividers while staying within bounds', () => {
   assert.equal(compactSpacesHeight(0, false, 0), SPACES_MIN_PX);
@@ -118,4 +133,59 @@ test('machine alias helpers resolve remote and local aliases with fallback and p
   assert.equal(machineCopyValue('CloudIDE-ws12345'), 'ws12345');
   assert.equal(machineCopyValue('dev-box-01'), 'dev-box-01');
   assert.equal(machineCopyValue(null), 'This computer');
+});
+
+test('group-order applies saved order, appends unseen items, and reorders both directions while keeping offline entries', () => {
+  assert.equal(machineOrderKey(null), LOCAL_MACHINE_ORDER_KEY);
+  assert.equal(machineOrderKey('dev-box'), 'dev-box');
+
+  const machines = [null, 'alpha', 'beta', 'gamma'];
+  assert.deepEqual(
+    applyOrder(machines, ['beta', LOCAL_MACHINE_ORDER_KEY, 'offline-box'], machineOrderKey),
+    ['beta', null, 'alpha', 'gamma'],
+  );
+
+  // Drag downwards: __local__ (0) onto beta (2) -> lands after beta.
+  const visible = [LOCAL_MACHINE_ORDER_KEY, 'alpha', 'beta', 'gamma'];
+  const afterDown = reorderKeys(visible, ['offline-box'], LOCAL_MACHINE_ORDER_KEY, 'beta');
+  assert.deepEqual(afterDown, ['alpha', 'beta', LOCAL_MACHINE_ORDER_KEY, 'gamma', 'offline-box']);
+
+  // Drag upwards: gamma (3) onto alpha (0) -> lands before alpha.
+  const afterUp = reorderKeys(afterDown.slice(0, 4), afterDown, 'gamma', 'alpha');
+  assert.deepEqual(afterUp, ['gamma', 'alpha', 'beta', LOCAL_MACHINE_ORDER_KEY, 'offline-box']);
+
+  // Same target or missing key -> null (no-op).
+  assert.equal(reorderKeys(visible, [], 'alpha', 'alpha'), null);
+  assert.equal(reorderKeys(visible, [], 'missing', 'alpha'), null);
+
+  // Normalization deduplicates and filters invalid values.
+  assert.deepEqual(normalizeOrderList(['a', '', 123, 'b', 'a', null]), ['a', 'b']);
+
+  // Persistence + shared state round-trip.
+  const bag = new Map();
+  const storage = {
+    getItem: key => bag.get(key) ?? null,
+    setItem: (key, val) => bag.set(key, val),
+  };
+  const sharedState = new Map();
+  const readShared = key => sharedState.get(key);
+  const writeShared = (key, val) => sharedState.set(key, val);
+
+  assert.deepEqual(
+    saveSharedOrder(MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, ['beta', LOCAL_MACHINE_ORDER_KEY], writeShared, storage),
+    ['beta', LOCAL_MACHINE_ORDER_KEY],
+  );
+  assert.deepEqual(loadStoredOrder(MACHINE_ORDER_STORAGE_KEY, storage), ['beta', LOCAL_MACHINE_ORDER_KEY]);
+  assert.deepEqual(
+    readSharedOrder(MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, readShared, writeShared, storage),
+    ['beta', LOCAL_MACHINE_ORDER_KEY],
+  );
+
+  // Hydrate shared state from storage when shared state is empty (e.g. after restart).
+  persistStoredOrder(AGENT_SPACE_ORDER_STORAGE_KEY, ['sp-2', 'sp-1'], storage);
+  assert.deepEqual(
+    readSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, readShared, writeShared, storage),
+    ['sp-2', 'sp-1'],
+  );
+  assert.deepEqual(sharedState.get(AGENT_SPACE_ORDER_SHARED_KEY), ['sp-2', 'sp-1']);
 });

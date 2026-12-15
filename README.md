@@ -78,6 +78,7 @@
 - Freehand 使用官方彩色图标，统一显示于 Agents 列表、标签栏与启动菜单；图标安装在本机 App 的 `assets/freehand/`，也适用于 SSH 远端会话。在本机或 SSH 终端中，可手动执行 `(printf '\033]7501;app=freehand:state=idle\007'; exec freehand)` 启动并通知 Herdr；图标无需传到远端。
 - Freehand 图标安装：完整安装或 `python3 scripts/install.py --only freehand` 仅合并本机 Herdr 的程序名称、启动入口及图标，不修改 Freehand 配置、不安装 hook。手动通知仅上报 `idle` 以识别 Agent 身份，不跟踪工作中/完成状态。
 - 克隆官方 `agents` 模块，保留状态、优先级/分组排序、pin、键盘导航与子 agent 树；侧边栏条目与子 agent 采用更紧凑的 11px 字号。
+- **侧栏分组拖拽排序**：SPACES 栏目支持直接鼠标拖动不同 machine 标题调整各机器分组的相对顺序（保留折叠、右键设别名与组内 Space 拖拽）；AGENTS 栏目在按 Space 分组（`Grouped by space`）模式下支持鼠标拖动不同 Space 组标题调整分组相对顺序并同步键盘导航顺序，排序持久化保存。
 - Codex 等使用自己上报的实时终端标题；agy 使用 hook 提供的明确 conversation ID 读取真实标题（ConversationService，不可用时读取该 ID 对应的 ≤64 KiB `annotations/<id>.pbtxt`）。`report.msg` 是提示词/状态摘要，不作为 agy 会话标题。
 - 标签绑定 conversation ID、终端创建时间与前台进程 PID；切换会话先清空旧标题，延迟 worker 校验身份后才写入；旧版无身份标签不再采信。标题缓存也按会话/进程隔离，避免退出重开或切换后串名。完整标题、space 与主机名放入 tooltip。
 - 未取得有效标题时回退手动标签名或程序名；不按 cwd/最近会话猜测，不扫描聊天记录，不新增后台轮询。hook 不依赖 LS 环境变量必定存在，标题重试在有界后台任务执行。安装后已有空闲会话在下一次 hook 事件刷新，重命名在下一次事件同步。
