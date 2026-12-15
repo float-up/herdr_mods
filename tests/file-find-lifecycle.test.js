@@ -8,6 +8,7 @@ import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-sear
 import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
 import * as drafts from '../mods/code-search-files/drafts.js';
+import * as fileSync from '../mods/code-search-files/file-sync.js';
 import { findSpotlightMutedColor } from '../mods/code-search-files/syntax.js';
 
 // Exercise the actual controller, with only native GPUI/Herdr calls replaced.
@@ -28,7 +29,7 @@ let mockGpuiTheme = {
 };
 const setThemeCalls = [];
 const vmSandbox = {
-  View: class {}, ...find, ...router, ...explorer, ...drafts, findSpotlightMutedColor,
+  View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, findSpotlightMutedColor,
   buildLineOffsets, offsetToLine, splitFilePath,
   checking: () => false,
   theme: () => mockHerdrTheme,
