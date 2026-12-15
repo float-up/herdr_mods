@@ -6,6 +6,7 @@ def patch_spaces(source):
         'import { compactSpacesHeight, spaceIconSpec, spaceDisplayName } from "./sizing.js";\n'
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
         'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog } from "./machine-alias-dialog.js";\n'
+        'import { MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, applyOrder, machineOrderKey, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
         + source
     )
     edits = [
@@ -20,6 +21,10 @@ def patch_spaces(source):
       this.aliasDialog = initMachineAliasDialog(props(), cx);
       return;
     }
+    this.dragMachine = null;
+    this.dragMachineOver = null;
+    this.dragMachineMoved = false;
+    this.machineOrderKeys = [];
     readMachineAliases();
 ''',
         ),
@@ -41,13 +46,35 @@ def patch_spaces(source):
     return machineNames.flatMap((m) => {''',
             '''    if (!remote.length) {
       this.machineDividers = 0;
+      this.machineOrderKeys = [];
       if (loading(null) && !rows.length) return [loadingRow(null)];
       this.activeAt = rows.findIndex(r => r.w.active);
       return rows.map(draw);
     }
-    const machineNames = [null, ...remote];
+    const savedMachineOrder = readSharedOrder(MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, shared, setShared);
+    const machineNames = applyOrder([null, ...remote], savedMachineOrder, machineOrderKey);
+    this.machineOrderKeys = machineNames.map(machineOrderKey);
+    const dragFromMachineIdx = this.dragMachine !== null ? this.machineOrderKeys.indexOf(this.dragMachine) : -1;
+    const finishMachineDrag = (targetKey, cx) => {
+      const from = this.dragMachine;
+      const over = this.dragMachineOver;
+      const moved = this.dragMachineMoved;
+      this.dragMachine = null;
+      this.dragMachineOver = null;
+      this.dragMachineMoved = false;
+      if (from !== null && targetKey && over === targetKey && from !== targetKey) {
+        const next = reorderKeys(this.machineOrderKeys, savedMachineOrder, from, targetKey);
+        if (next) saveSharedOrder(MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, next, setShared);
+        cx.notify();
+        return true;
+      }
+      if (from !== null) cx.notify();
+      return moved;
+    };
+    this.finishMachineDrag = finishMachineDrag;
     this.machineDividers = Math.max(0, machineNames.length - 1);
-    return machineNames.flatMap((m, machineIndex) => {''',
+    return machineNames.flatMap((m, machineIndex) => {
+      const machineKey = machineOrderKey(m);''',
         ),
         (
             'const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();',
@@ -56,15 +83,65 @@ def patch_spaces(source):
         (
             '''      const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
-        .cursor_pointer().hover(s => s.bg(t.hover))''',
+        .cursor_pointer().hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
+          folded ? this.folded.delete(m) : this.folded.add(m);
+          localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+          cx.notify();
+        })
+        .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
+          .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
+          .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))''',
             '''      const aliases = readMachineAliases();
       const displayName = machineDisplayName(m, aliases);
       const tooltipName = machineTooltipName(m, aliases);
-      const head = h_flex().id(`machine-${m ?? "local"}`).h(24).flex_none().px(collapsed ? 0 : 6).gap(6).items_center().rounded(6).text_size(11.5).text_color(t.dim)
+      const head = h_flex().relative().id(`machine-${m ?? "local"}`).h(24).flex_none().px(collapsed ? 0 : 6).gap(6).items_center().rounded(6).text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${tooltipName} needs a login: run ${login}. Click for Copy.` : m ? `${tooltipName} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : tooltipName))
-        .when(!collapsed, el => el.tooltip(`${tooltipName} · 右键设置别名`))
+        .when(!collapsed, el => el.tooltip(`${tooltipName} · 拖动排序 · 右键设置别名`))
         .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.muted))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "compact-spaces", kind: "dialog", width: 400, height: 186, props: { renameMachineDialog: true, machine: m ?? null } }); })''',
+        .when(!collapsed && this.dragMachine === machineKey && this.dragMachineOver !== machineKey, el => el.opacity(0.5))
+        .when(!collapsed && this.dragMachine !== null && this.dragMachineOver === machineKey && this.dragMachine !== machineKey && dragFromMachineIdx >= 0, el => el.child(
+          div().absolute().left(0).right(0).h(2).bg(t.accent)
+            .when(dragFromMachineIdx < machineIndex, line => line.bottom(0))
+            .when(dragFromMachineIdx > machineIndex, line => line.top(0)),
+        ))
+        .when(collapsed, el => el.on_click((_e, cx) => {
+          if (login) { run("app.settings", { section: "machines" }); return; }
+          folded ? this.folded.delete(m) : this.folded.add(m);
+          localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+          cx.notify();
+        }))
+        .when(!collapsed, el => el
+          .on_mouse_down("left", () => {
+            this.dragMachine = machineKey;
+            this.dragMachineOver = machineKey;
+            this.dragMachineMoved = false;
+          })
+          .on_mouse_move((_e, cx) => {
+            if (this.dragMachine !== null && this.dragMachineOver !== machineKey) {
+              this.dragMachineOver = machineKey;
+              this.dragMachineMoved = true;
+              cx.notify();
+            }
+          })
+          .on_mouse_up("left", (_e, cx) => {
+            cx.stop_propagation();
+            const from = this.dragMachine;
+            const moved = this.dragMachineMoved;
+            if (finishMachineDrag(machineKey, cx)) return;
+            if (from === machineKey && !moved) {
+              folded ? this.folded.delete(m) : this.folded.add(m);
+              localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+              cx.notify();
+            }
+          }))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "compact-spaces", kind: "dialog", width: 400, height: 186, props: { renameMachineDialog: true, machine: m ?? null } }); })
+        .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
+          .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))''',
         ),
         (
             '.when(!collapsed, el => el.child(div().flex_1().truncate().child(m ?? "This computer"))',
@@ -76,15 +153,36 @@ def patch_spaces(source):
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));''',
             '''          .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child(svg("mods/workspace-chrome/plus.svg").size(11))))
           .child(div().size(5.5).rounded_full().flex_none().opacity(connected ? 0.85 : 0.5).bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));''',
         ),
         (
+            '''              .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })''',
+            '''              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })''',
+        ),
+        (
             '''      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))''',
             '''      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 7).gap(7).items_center().rounded(6)
-        .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))''',
+        .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .on_mouse_move((_e, cx) => {
+          if (!collapsed && this.dragMachine !== null && this.dragMachineOver !== machineKey) {
+            this.dragMachineOver = machineKey;
+            this.dragMachineMoved = true;
+            cx.notify();
+          }
+        })
+        .on_mouse_up("left", (_e, cx) => {
+          if (!collapsed && this.dragMachine !== null) {
+            cx.stop_propagation();
+            finishMachineDrag(machineKey, cx);
+          }
+        })''',
         ),
         (
             '.when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)',
@@ -157,6 +255,60 @@ def patch_spaces(source):
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),''',
         ),
         (
+            '''      .on_mouse_move((_e, cx) => {
+        const source = spaces().find(s => s.id === this.pressed);
+        const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
+        if (this.pressed !== null && this.over !== over) {
+          this.over = over;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        const from = this.pressed;
+        const over = this.over;
+        this.pressed = null;
+        this.over = null;
+        if (from !== null && over === w.id && from !== w.id) {
+          const index = spaces().findIndex(s => s.id === w.id);
+          if (index !== -1) run("space.move", { id: from, index: index + 1 });
+        } else if (from === w.id) run("space.select", { id: w.id });
+        cx.notify();
+      })''',
+            '''      .on_mouse_move((_e, cx) => {
+        if (this.dragMachine !== null) {
+          const targetKey = machineOrderKey(w.machine);
+          if (this.dragMachineOver !== targetKey) {
+            this.dragMachineOver = targetKey;
+            this.dragMachineMoved = true;
+            cx.notify();
+          }
+          return;
+        }
+        const source = spaces().find(s => s.id === this.pressed);
+        const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
+        if (this.pressed !== null && this.over !== over) {
+          this.over = over;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.dragMachine !== null) {
+          cx.stop_propagation();
+          this.finishMachineDrag?.(machineOrderKey(w.machine), cx);
+          return;
+        }
+        const from = this.pressed;
+        const over = this.over;
+        this.pressed = null;
+        this.over = null;
+        if (from !== null && over === w.id && from !== w.id) {
+          const index = spaces().findIndex(s => s.id === w.id);
+          if (index !== -1) run("space.move", { id: from, index: index + 1 });
+        } else if (from === w.id) run("space.select", { id: w.id });
+        cx.notify();
+      })''',
+        ),
+        (
             '  render() {\n    const t = theme();\n',
             '  render() {\n    const t = theme();\n    if (props()?.renameMachineDialog) return renderMachineAliasDialog(this.aliasDialog, t);\n',
         ),
@@ -185,6 +337,30 @@ def patch_spaces(source):
         .child(div().id("space-new").size(22).flex_none().flex().items_center().justify_center().rounded(5).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(13))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(8).overflow_y_scrollbar()''',
+        ),
+        (
+            '        .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })',
+            '''        .on_mouse_up("left", (_e, cx) => {
+          this.pressed = null;
+          this.over = null;
+          if (this.dragMachine !== null) {
+            this.finishMachineDrag?.(this.dragMachineOver, cx);
+            return;
+          }
+          cx.notify();
+        })
+        .on_window_mouse_up("left", (_e, cx) => {
+          if (this.dragMachine === null && this.pressed === null) return;
+          cx.timer.after(0, (cx) => {
+            if (this.dragMachine === null && this.pressed === null) return;
+            this.pressed = null;
+            this.over = null;
+            this.dragMachine = null;
+            this.dragMachineOver = null;
+            this.dragMachineMoved = false;
+            cx.notify();
+          });
+        })''',
         ),
     ]
     for before, after in edits:

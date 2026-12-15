@@ -5,9 +5,18 @@ def patch_agents(source):
     source = (
         'import { sessionLabel, agentIconPath } from "./names.js";\n'
         'import { machineDisplayName } from "./machine-aliases.js";\n'
+        'import { AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, applyOrder, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
         + source
     )
     edits = [
+        (
+            '    this.folded = new Set();\n',
+            '''    this.folded = new Set();
+    this.dragGroup = null;
+    this.dragGroupOver = null;
+    this.dragGroupMoved = false;
+''',
+        ),
         (
             '''function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -44,6 +53,27 @@ def patch_agents(source):
       .gap(0)
       .items_center()
       .text_size(12)''',
+        ),
+        (
+            '  subRow(t, s, shown, compact) {',
+            '  subRow(t, s, shown, compact, groupSpace = null) {',
+        ),
+        (
+            '''      .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))''',
+            '''      .on_mouse_move((_e, cx) => {
+        if (groupSpace && this.dragGroup !== null && this.dragGroupOver !== groupSpace) {
+          this.dragGroupOver = groupSpace;
+          this.dragGroupMoved = true;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        if (groupSpace && this.dragGroup !== null) {
+          cx.stop_propagation();
+          this.finishGroupDrag?.(groupSpace, cx);
+        }
+      })
+      .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))''',
         ),
         (
             '''    if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
@@ -85,6 +115,43 @@ def patch_agents(source):
         .when(a.focused, (el) => el.bg(t.selected).child(div().absolute().left(0).top(5).bottom(5).w(2).rounded(1).bg(t.accent)))''',
         ),
         (
+            '''    const withKids = (a, i) => {
+      const subs = collapsed ? [] : this.tree(all, a.address);
+      const r = row(a, i, subs);
+      if (this.folded.has(a.address)) return [r];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+    };''',
+            '''    const withKids = (a, i, groupSpace = null) => {
+      const subs = collapsed ? [] : this.tree(all, a.address);
+      const r = row(a, i, subs, groupSpace);
+      if (this.folded.has(a.address)) return [r];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, groupSpace))];
+    };''',
+        ),
+        (
+            '    const row = (a, i, subs = []) => {',
+            '    const row = (a, i, subs = [], groupSpace = null) => {',
+        ),
+        (
+            '''        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)''',
+            '''        .on_mouse_move((_e, cx) => {
+          if (groupSpace && this.dragGroup !== null && this.dragGroupOver !== groupSpace) {
+            this.dragGroupOver = groupSpace;
+            this.dragGroupMoved = true;
+            cx.notify();
+          }
+        })
+        .on_mouse_up("left", (_e, cx) => {
+          if (groupSpace && this.dragGroup !== null) {
+            cx.stop_propagation();
+            this.finishGroupDrag?.(groupSpace, cx);
+          }
+        })
+        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)''',
+        ),
+        (
             '    const label = (a) => labels.get(a.address);',
             '''    const raw = new Map(all.map(item => [item.address, item]));
     this.sessionTitles ??= new Map();
@@ -114,6 +181,65 @@ def patch_agents(source):
         (
             '.child(k.name || k.template || k.program?.name || k.address)',
             '.child(sessionLabel(k, k, k.template || k.program?.name || k.address, this.sessionTitles))',
+        ),
+        (
+            '''    const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
+    for (const a of rest) {
+      const r = rankOf(a) || RANK.idle;
+      const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
+      if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
+      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
+    }''',
+            '''    const savedSpaceOrder = !byPriority
+      ? readSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, shared, setShared)
+      : [];
+    const pinnedGroup = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, space: null, members: pinned }] : [];
+    let bodyGroups = [];
+    if (byPriority) {
+      for (const a of rest) {
+        const r = rankOf(a) || RANK.idle;
+        const id = `sec-${r}`;
+        if (bodyGroups.at(-1)?.id === id) bodyGroups.at(-1).members.push(a);
+        else bodyGroups.push({ id, label: SECTION[r], status: SECTION_STATUS[r], space: null, members: [a] });
+      }
+    } else {
+      const bySpace = new Map();
+      for (const a of rest) {
+        const key = a.space ?? "";
+        let group = bySpace.get(key);
+        if (!group) {
+          group = { id: `sp-${key}`, label: a.space_name || "", status: null, space: key, members: [] };
+          bySpace.set(key, group);
+          bodyGroups.push(group);
+        }
+        group.members.push(a);
+      }
+      bodyGroups = applyOrder(bodyGroups, savedSpaceOrder, (g) => g.space);
+    }
+    const groups = [...pinnedGroup, ...bodyGroups];
+    const spaceGroupKeys = !byPriority ? bodyGroups.map((g) => g.space) : [];
+    const dragFromGroupIdx = !byPriority && this.dragGroup !== null ? spaceGroupKeys.indexOf(this.dragGroup) : -1;
+    const finishGroupDrag = (targetSpace, cx) => {
+      const from = this.dragGroup;
+      const over = this.dragGroupOver;
+      const moved = this.dragGroupMoved;
+      this.dragGroup = null;
+      this.dragGroupOver = null;
+      this.dragGroupMoved = false;
+      if (!byPriority && from !== null && targetSpace && over === targetSpace && from !== targetSpace) {
+        const next = reorderKeys(spaceGroupKeys, savedSpaceOrder, from, targetSpace);
+        if (next) saveSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, next, setShared);
+        cx.notify();
+        return true;
+      }
+      if (from !== null) cx.notify();
+      return moved;
+    };
+    this.finishGroupDrag = finishGroupDrag;
+    if (!byPriority) {
+      list = groups.flatMap((g) => g.members);
+      setAgentOrder(list.map((a) => a.address));
+    }''',
         ),
         (
             '''    const header = (g) => {
@@ -148,7 +274,10 @@ def patch_agents(source):
             '''    const header = (g, gi = 0) => {
       const open = !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+      const draggable = !byPriority && Boolean(g.space);
+      const groupIdx = draggable ? spaceGroupKeys.indexOf(g.space) : -1;
       const headRow = h_flex()
+        .relative()
         .id(g.id)
         .px(6)
         .h(22)
@@ -160,10 +289,40 @@ def patch_agents(source):
         .font_medium()
         .cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => {
+        .when(draggable, (el) => el.tooltip(`${g.label || g.space} · 拖动排序`))
+        .when(draggable && this.dragGroup === g.space && this.dragGroupOver !== g.space, (el) => el.opacity(0.5))
+        .when(draggable && this.dragGroup !== null && this.dragGroupOver === g.space && this.dragGroup !== g.space && dragFromGroupIdx >= 0 && groupIdx >= 0, (el) => el.child(
+          div().absolute().left(0).right(0).h(2).bg(t.accent)
+            .when(dragFromGroupIdx < groupIdx, (line) => line.bottom(0))
+            .when(dragFromGroupIdx > groupIdx, (line) => line.top(0)),
+        ))
+        .when(!draggable, (el) => el.on_click((_e, cx) => {
           open ? this.folded.add(g.id) : this.folded.delete(g.id);
           cx.notify();
-        })
+        }))
+        .when(draggable, (el) => el
+          .on_mouse_down("left", () => {
+            this.dragGroup = g.space;
+            this.dragGroupOver = g.space;
+            this.dragGroupMoved = false;
+          })
+          .on_mouse_move((_e, cx) => {
+            if (this.dragGroup !== null && this.dragGroupOver !== g.space) {
+              this.dragGroupOver = g.space;
+              this.dragGroupMoved = true;
+              cx.notify();
+            }
+          })
+          .on_mouse_up("left", (_e, cx) => {
+            cx.stop_propagation();
+            const from = this.dragGroup;
+            const moved = this.dragGroupMoved;
+            if (finishGroupDrag(g.space, cx)) return;
+            if (from === g.space && !moved) {
+              open ? this.folded.add(g.id) : this.folded.delete(g.id);
+              cx.notify();
+            }
+          }))
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
         .when(byPriority || !open, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
@@ -175,8 +334,8 @@ def patch_agents(source):
         : headRow;
     };
     const rows = collapsed
-      ? list.flatMap(withKids)
-      : groups.flatMap((g, gi) => [header(g, gi), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);''',
+      ? list.flatMap((a, i) => withKids(a, i, null))
+      : groups.flatMap((g, gi) => [header(g, gi), ...(this.folded.has(g.id) ? [] : g.members.flatMap((a, i) => withKids(a, i, !byPriority ? g.space : null)))]);''',
         ),
         (
             '''      .bg(t.chrome)
@@ -247,7 +406,7 @@ def patch_agents(source):
         ),
         (
             '.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows))',
-            '.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(8).overflow_y_scrollbar().mode("always").children(rows))',
+            '.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(8).overflow_y_scrollbar().mode("always").on_mouse_up("left", (_e, cx) => { if (this.dragGroup !== null) this.finishGroupDrag?.(this.dragGroupOver, cx); }).on_window_mouse_up("left", (_e, cx) => { if (this.dragGroup === null) return; cx.timer.after(0, (cx) => { if (this.dragGroup === null) return; this.dragGroup = null; this.dragGroupOver = null; this.dragGroupMoved = false; cx.notify(); }); }).children(rows))',
         ),
     ]
     for before, after in edits:

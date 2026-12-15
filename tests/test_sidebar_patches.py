@@ -39,6 +39,9 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("renameMachineDialog", patched)
         self.assertIn("machineDisplayName(m, aliases)", patched)
         self.assertIn("machineTooltipName(m, aliases)", patched)
+        self.assertIn("applyOrder([null, ...remote], savedMachineOrder, machineOrderKey)", patched)
+        self.assertIn("finishMachineDrag", patched)
+        self.assertIn("on_window_mouse_up", patched)
 
     def test_patch_agents_adds_space_group_dividers_and_aligns_font_size(self):
         upstream = HERDR_HOME / "mods/session-agents/upstream.js"
@@ -55,6 +58,9 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn(".text_size(12.5)", patched)
         self.assertIn("icon(a.program, 15, t.foreground)", patched)
         self.assertIn('machineDisplayName(machine, shared("machine.aliases"))', patched)
+        self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, (g) => g.space)", patched)
+        self.assertIn("finishGroupDrag", patched)
+        self.assertIn("on_window_mouse_up", patched)
 
     def test_patch_chrome_refines_sidebar_brand_and_footer(self):
         upstream = HERDR_HOME / "mods/workspace-chrome/main.js"
@@ -170,6 +176,10 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn("machineDisplayName(m, aliases)", patched_spaces)
         self.assertIn("machineDisplayName(name, readMachineAliases())", patched_menus)
         self.assertIn("machineDisplayName(machine, readMachineAliases())", patched_agents)
+        self.assertIn("applyOrder([null, ...remote], savedMachineOrder, machineOrderKey)", patched_spaces)
+        self.assertIn("finishMachineDrag", patched_spaces)
+        self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, g => g.space)", patched_agents)
+        self.assertIn("finishGroupDrag", patched_agents)
 
 
 if __name__ == "__main__":

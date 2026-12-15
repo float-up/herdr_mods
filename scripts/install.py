@@ -363,6 +363,7 @@ patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
 shutil.copy2(source.parent / 'session-agents/codex.svg', agents_mod / 'codex.svg')
 shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', agents_mod / 'machine-aliases.js')
+shutil.copy2(source.parent / 'compact-spaces/group-order.js', agents_mod / 'group-order.js')
 (agents_mod / 'main.js').write_text(patched_agents)
 subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
 
@@ -376,7 +377,7 @@ elif not (spaces_mod / '.herdr-code-search-owned').exists():
 else:
     shutil.copytree(spaces_mod, backup / 'compact-spaces')
 patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
-for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
+for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'group-order.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
     shutil.copy2(source.parent / 'compact-spaces' / name, spaces_mod / name)
 (spaces_mod / 'main.js').write_text(patched_spaces)
 subprocess.run(['herdr-app', 'check', str(spaces_mod)], check=True)
@@ -463,7 +464,7 @@ if (home / 'mods/sheet-side').exists():
         raise SystemExit('sheet-side-aliases name already taken; refusing to overwrite')
     else:
         shutil.copytree(sheet_side_mod, backup / 'sheet-side-aliases')
-    for name in ('machine-aliases.js', 'machine-alias-dialog.js'):
+    for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'group-order.js'):
         shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
     (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
     (sheet_side_mod / 'spaces.js').write_text(patch_sheet_side_spaces((sheet_side_mod / 'upstream-spaces.js').read_text()))
