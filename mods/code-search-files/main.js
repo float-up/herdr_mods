@@ -19,6 +19,16 @@ import * as fs from 'fs/promises';
 import { RECENT_FILES_KEY, openedRecentFile, rememberRecentFile } from './recent-files.js';
 import { matchRange } from './selection.js';
 import { saveTextFile, isLocalConflictError } from './file-save.js';
+import {
+  REMOTE_SYNC_INTERVAL_MS,
+  LOCAL_WATCH_FALLBACK_INTERVAL_MS,
+  LOCAL_NOWATCH_INTERVAL_MS,
+  MAX_SYNC_BACKOFF_MS,
+  watchBatchMatchesFile,
+  remapCursorRange,
+  classifyDiskChange,
+  probeRemoteFileStat,
+} from './file-sync.js';
 import { editorSyntax, editorLanguageFor, findSpotlightMutedColor } from './syntax.js';
 import {
   findMatches, nearestMatchIndex, stepMatchIndex, extractSeedQuery, formatMatchCount,
@@ -248,6 +258,16 @@ function createBuffer(req, root) {
     saveNotice: null,
     saveNoticeTimer: null,
     changeDebounceTimer: null,
+    syncInFlight: false,
+    syncDebounceTimer: null,
+    nextSyncAt: 0,
+    remoteStatSig: null,
+    externalChange: false,
+    externalDiskText: null,
+    dismissedExternalText: null,
+    deletedOnDisk: false,
+    dismissedDeleted: false,
+    suppressEditorChange: false,
     recoverableDraft: null,
     lineOffsets: [0],
     cursorLine: Math.max(1, Number(req.line) || 1),
@@ -331,6 +351,7 @@ export default class SearchFiles extends View {
     this.treeScroll = ScrollHandle.new();
     this.revealSerial = 0;
     this.windowActive = true;
+    this.fileWatch = null;
 
     // Multi-file buffers
     this.buffers = [];
@@ -381,7 +402,7 @@ export default class SearchFiles extends View {
     });
 
     cx.timer.every(160, cx => this.syncCursorLine(cx));
-    cx.timer.every(500, cx => this.refreshTreeIfDue(cx));
+    cx.timer.every(500, cx => this.pollTick(cx));
 
     this.loadDraftStore(cx);
 
@@ -888,6 +909,8 @@ export default class SearchFiles extends View {
     this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
     this.treeContext?.watch?.pending?.cancel();
+    this.fileWatch?.pending?.cancel();
+    this.fileWatch = null;
 
     // Flush dirty buffers to local drafts within the 250ms cleanup budget.
     let hasDirty = false;
@@ -919,6 +942,7 @@ export default class SearchFiles extends View {
     buf.singleBlameTimer?.cancel();
     buf.reviewTimer?.cancel();
     buf.changeDebounceTimer?.cancel();
+    buf.syncDebounceTimer?.cancel();
     buf.saveNoticeTimer?.cancel();
     try { buf.editor?.release(); } catch { /* ignore */ }
     buf.editor = null;
@@ -997,12 +1021,23 @@ export default class SearchFiles extends View {
     return this.treeContext === ctx && this.treeKey() === ctx.key;
   }
 
-  refreshTreeIfDue(cx) {
-    if (!this.treeOpen) return;
+  pollTick(cx) {
     const visible = window()?.visible !== false;
     const active = window()?.active !== false;
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
+    if (this.treeOpen) {
+      this.refreshTreeIfDue(cx, { visible, active, refocused });
+    }
+    this.syncActiveBufferIfDue(cx, { visible, active, refocused });
+  }
+
+  refreshTreeIfDue(cx, winState = null) {
+    if (!this.treeOpen) return;
+    const visible = winState ? winState.visible : (window()?.visible !== false);
+    const active = winState ? winState.active : (window()?.active !== false);
+    const refocused = winState ? winState.refocused : (active && this.windowActive === false);
+    if (!winState) this.windowActive = active;
     const ctx = this.treeContext;
     if (!ctx || !visible) return;
     if (refocused && (ctx.dirtyAt || !ctx.watch)) ctx.catchUp = true;
@@ -1011,6 +1046,251 @@ export default class SearchFiles extends View {
     if (ctx.catchUp || (ctx.dirtyAt && now >= ctx.watchAt) || now >= ctx.pollAt) {
       this.refreshTree(cx, false);
     }
+  }
+
+  // ---- External File Sync (Local watchFolder + Refocus + Remote Stat Poll) ----
+
+  syncActiveFileWatch(cx) {
+    const buf = this.activeBuffer();
+    if (this._closed || !buf || buf.on || !buf.target?.dir) {
+      this.fileWatch?.pending?.cancel();
+      this.fileWatch = null;
+      return;
+    }
+    const dir = buf.target.dir;
+    if (this.fileWatch?.dir === dir) return;
+    this.fileWatch?.pending?.cancel();
+    const watch = { dir, pending: null };
+    this.fileWatch = watch;
+    cx?.spawn?.(async cx => {
+      try {
+        while (!this._closed && this.fileWatch === watch) {
+          watch.pending = watchFolder(dir);
+          const paths = await watch.pending;
+          if (!paths?.length || this._closed || this.fileWatch !== watch) continue;
+          if (window()?.visible === false) continue;
+          const activeBuf = this.activeBuffer();
+          if (activeBuf && !activeBuf.on && watchBatchMatchesFile(paths, activeBuf.path, dir)) {
+            this.scheduleExternalSync(activeBuf, cx, 100);
+          }
+        }
+      } catch {
+        if (this.fileWatch === watch) this.fileWatch = null;
+      }
+    });
+  }
+
+  scheduleExternalSync(buf, cx, delay = 100) {
+    if (!buf || this._closed) return;
+    const serial = buf.serial;
+    buf.syncDebounceTimer?.cancel();
+    buf.syncDebounceTimer = cx.timer.after(delay, cx => {
+      buf.syncDebounceTimer = null;
+      if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+      this.checkBufferExternalChange(buf, cx);
+    });
+  }
+
+  syncActiveBufferIfDue(cx, { visible, active, refocused }) {
+    if (!visible || this._closed) return;
+    const buf = this.activeBuffer();
+    if (!buf || buf.text === null || buf.loading || buf.saving || buf.syncInFlight) return;
+    if (refocused) {
+      this.checkBufferExternalChange(buf, cx);
+      return;
+    }
+    if (!active) return;
+    if (Date.now() >= (buf.nextSyncAt || 0)) {
+      this.checkBufferExternalChange(buf, cx);
+    }
+  }
+
+  seedRemoteStatSig(buf, serial, cx) {
+    if (!buf?.on || !buf.path) return;
+    cx?.spawn?.(async () => {
+      const stat = await probeRemoteFileStat(buf.path, buf.on, { exec });
+      if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+      if (stat.kind === 'stat') buf.remoteStatSig = stat.sig;
+    });
+  }
+
+  applyExternalReload(buf, diskText, cx) {
+    if (!buf || !buf.editor) return;
+    buf.changeDebounceTimer?.cancel();
+    buf.changeDebounceTimer = null;
+
+    let oldRange = { start: 0, end: 0 };
+    try { oldRange = buf.editor.selected_range() ?? oldRange; } catch { /* ignore */ }
+    const newLineOffsets = buildLineOffsets(diskText);
+    const remapped = remapCursorRange(buf.text ?? '', buf.lineOffsets, oldRange, diskText, newLineOffsets);
+
+    buf.savedText = diskText;
+    buf.text = diskText;
+    buf.lineOffsets = newLineOffsets;
+    buf.cursorLine = remapped.cursorLine;
+    buf.dirty = false;
+    buf.externalChange = false;
+    buf.externalDiskText = null;
+    buf.dismissedExternalText = null;
+    buf.deletedOnDisk = false;
+    buf.dismissedDeleted = false;
+    buf.saveConflict = false;
+    buf.saveError = null;
+    buf.recoverableDraft = null;
+
+    buf.suppressEditorChange = true;
+    try {
+      buf.editor.set_value(diskText);
+      buf.editor.set_selected_range({ start: remapped.start, end: remapped.end });
+    } catch { /* ignore */ }
+    finally {
+      buf.suppressEditorChange = false;
+    }
+
+    this.updateDraftFor(buf, cx, diskText);
+    if (this.pendingAction?.bufferId === buf.id) this.pendingAction = null;
+
+    if (this.findOpen && this.activeBufferId === buf.id) {
+      this.recomputeFind(cx, { text: diskText, jump: false, skipNotify: true });
+    }
+    if (buf.inGitRepo && buf.target) {
+      if (this.blameMode && this.activeBufferId === buf.id) {
+        this.loadFullBlame(buf, buf.serial, cx, true);
+      } else if (buf.blameData && !buf.blameFallbackSingle
+        && buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && diskText.length <= MAX_FULL_BLAME_BYTES) {
+        this.loadFullBlame(buf, buf.serial, cx, false);
+      }
+    }
+    if (this.treeContext && !this.treeContext.watch) {
+      this.treeContext.dirtyAt = Date.now() + 1;
+    }
+
+    if (this.activeBufferId === buf.id) {
+      const serial = buf.serial;
+      buf.saveNotice = '已同步';
+      buf.saveNoticeTimer?.cancel();
+      buf.saveNoticeTimer = cx.timer.after(1800, cx => {
+        if (serial === buf.serial && this.buffers.includes(buf) && buf.saveNotice === '已同步') {
+          buf.saveNotice = null;
+          cx.notify();
+        }
+      });
+    }
+    cx.notify();
+  }
+
+  checkBufferExternalChange(buf, cx) {
+    if (this._closed || !buf || buf.text === null || buf.loading || buf.saving || buf.syncInFlight) return;
+    const serial = buf.serial;
+    const started = Date.now();
+    buf.syncInFlight = true;
+
+    cx.spawn(async cx => {
+      let backoffMs = null;
+      try {
+        let diskText;
+        let nextRemoteSig;
+        if (buf.on) {
+          const stat = await probeRemoteFileStat(buf.path, buf.on, { exec });
+          if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.saving) return;
+          if (stat.kind === 'error') {
+            backoffMs = Math.min(MAX_SYNC_BACKOFF_MS, Math.max(REMOTE_SYNC_INTERVAL_MS * 2, (Date.now() - started) * 3));
+            return;
+          }
+          if (stat.kind === 'stat' && buf.remoteStatSig !== null && stat.sig === buf.remoteStatSig) {
+            return;
+          }
+          if (stat.kind === 'missing') {
+            diskText = null;
+            nextRemoteSig = null;
+          } else {
+            diskText = await readTextFile(buf.path, { on: buf.on });
+            nextRemoteSig = stat.kind === 'stat' ? stat.sig : null;
+          }
+        } else {
+          diskText = await readTextFile(buf.path, { on: null });
+        }
+
+        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.saving) return;
+        if (buf.on && nextRemoteSig !== undefined) buf.remoteStatSig = nextRemoteSig;
+
+        let liveText = buf.text;
+        if (buf.editor) {
+          try { liveText = buf.editor.value(); } catch { /* ignore */ }
+        }
+        const liveDirty = buf.dirty || (buf.savedText !== null && liveText !== buf.savedText);
+        const decision = classifyDiskChange({
+          savedText: buf.savedText,
+          currentText: liveText,
+          dirty: liveDirty,
+          diskText,
+          dismissedExternalText: buf.dismissedExternalText,
+        });
+
+        if (decision.action === 'noop') {
+          if (buf.deletedOnDisk || buf.externalChange || buf.externalDiskText !== null) {
+            buf.deletedOnDisk = false;
+            buf.dismissedDeleted = false;
+            buf.externalChange = false;
+            buf.externalDiskText = null;
+            cx.notify();
+          }
+        } else if (decision.action === 'deleted') {
+          buf.externalChange = false;
+          buf.externalDiskText = null;
+          if (!buf.dismissedDeleted && !buf.deletedOnDisk) {
+            buf.deletedOnDisk = true;
+            cx.notify();
+          }
+        } else if (decision.action === 'binary') {
+          buf.deletedOnDisk = false;
+          if (!buf.saveError) {
+            buf.saveError = '磁盘上的文件已变为二进制格式，无法自动同步';
+            cx.notify();
+          }
+        } else if (decision.action === 'auto-reload') {
+          this.applyExternalReload(buf, diskText, cx);
+        } else if (decision.action === 'converged') {
+          buf.savedText = diskText;
+          buf.text = diskText;
+          buf.lineOffsets = buildLineOffsets(diskText);
+          buf.dirty = false;
+          buf.externalChange = false;
+          buf.externalDiskText = null;
+          buf.dismissedExternalText = null;
+          buf.deletedOnDisk = false;
+          buf.dismissedDeleted = false;
+          buf.saveConflict = false;
+          buf.saveError = null;
+          buf.recoverableDraft = null;
+          this.updateDraftFor(buf, cx, diskText);
+          if (this.pendingAction?.bufferId === buf.id) this.pendingAction = null;
+          cx.notify();
+        } else if (decision.action === 'keep-dismissed') {
+          buf.deletedOnDisk = false;
+          buf.dismissedDeleted = false;
+          buf.externalDiskText = diskText;
+        } else if (decision.action === 'conflict') {
+          buf.deletedOnDisk = false;
+          buf.dismissedDeleted = false;
+          buf.externalChange = true;
+          buf.externalDiskText = diskText;
+          cx.notify();
+        }
+      } catch {
+        // Non-fatal: transient read/network error; back off and retry on next due tick.
+        backoffMs = Math.min(MAX_SYNC_BACKOFF_MS, Math.max(REMOTE_SYNC_INTERVAL_MS * 2, (Date.now() - started) * 3));
+      } finally {
+        if (this.buffers.includes(buf)) {
+          buf.syncInFlight = false;
+          const duration = Date.now() - started;
+          const interval = backoffMs ?? (buf.on
+            ? Math.min(MAX_SYNC_BACKOFF_MS, Math.max(REMOTE_SYNC_INTERVAL_MS, duration * 3))
+            : (this.fileWatch?.dir === buf.target?.dir ? LOCAL_WATCH_FALLBACK_INTERVAL_MS : LOCAL_NOWATCH_INTERVAL_MS));
+          buf.nextSyncAt = Date.now() + interval;
+        }
+      }
+    });
   }
 
   watchTreeRoot(root, ctx, cx) {
@@ -1285,6 +1565,8 @@ export default class SearchFiles extends View {
         this.recomputeFind(cx, { text: existing.text ?? '', jump: false, skipNotify: true });
       }
       if (this.treeOpen) this.revealFileInTree(existing, cx);
+      this.syncActiveFileWatch(cx);
+      this.checkBufferExternalChange(existing, cx);
       this.saveSpaceSession();
       this.syncPaneTitle();
       cx.notify();
@@ -1337,6 +1619,15 @@ export default class SearchFiles extends View {
         buf.dirty = false;
         buf.loading = false;
         buf.error = null;
+        buf.externalChange = false;
+        buf.externalDiskText = null;
+        buf.dismissedExternalText = null;
+        buf.deletedOnDisk = false;
+        buf.dismissedDeleted = false;
+        buf.saveConflict = false;
+        buf.saveError = null;
+        buf.remoteStatSig = null;
+        buf.nextSyncAt = Date.now() + (buf.on ? REMOTE_SYNC_INTERVAL_MS : LOCAL_WATCH_FALLBACK_INTERVAL_MS);
         buf.lineOffsets = buildLineOffsets(text);
         buf.cursorLine = Math.max(1, Math.min(buf.lineOffsets.length, buf.cursorLine));
         buf.recoverableDraft = lookupRecoverableDraft(this.drafts, buf.on, buf.path, text);
@@ -1367,12 +1658,14 @@ export default class SearchFiles extends View {
         }
 
         if (this.activeBufferId === buf.id) {
+          this.syncActiveFileWatch(cx);
           if (shouldFocus && this.findOpen) this.findInput?.focus();
           else if (shouldFocus && !this.blameMode) buf.editor.focus();
           if (this.findOpen) {
             this.recomputeFind(cx, { text, skipNotify: true });
           }
         }
+        if (buf.on) this.seedRemoteStatSig(buf, serial, cx);
 
         if (buf.target) {
           if (this.blameMode || (buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES)) {
@@ -1452,6 +1745,8 @@ export default class SearchFiles extends View {
       buf.editor?.focus();
     }
     if (this.treeOpen) this.revealFileInTree(buf, cx);
+    this.syncActiveFileWatch(cx);
+    this.checkBufferExternalChange(buf, cx);
     this.saveSpaceSession();
     this.syncPaneTitle();
     cx.notify();
@@ -1516,6 +1811,7 @@ export default class SearchFiles extends View {
       }
     }
     if (this.buffers.length > 0) this.saveSpaceSession();
+    this.syncActiveFileWatch(cx);
     this.syncPaneTitle();
     cx?.notify?.();
   }
@@ -1815,7 +2111,12 @@ export default class SearchFiles extends View {
   }
 
   handleBufferEditorChange(buf, cx) {
-    if (!buf?.editor) return;
+    if (!buf?.editor || buf.suppressEditorChange) return;
+    if (!buf.dirty && buf.savedText !== null) {
+      try {
+        if (buf.editor.value() === buf.savedText) return;
+      } catch { /* ignore */ }
+    }
     let shouldNotify = false;
     if (!buf.dirty && buf.savedText !== null) {
       buf.dirty = true;
@@ -1912,8 +2213,16 @@ export default class SearchFiles extends View {
         buf.dirty = latest !== buf.savedText;
         buf.saveError = null;
         buf.saveConflict = false;
+        buf.externalChange = false;
+        buf.externalDiskText = null;
+        buf.dismissedExternalText = null;
+        buf.deletedOnDisk = false;
+        buf.dismissedDeleted = false;
+        buf.remoteStatSig = null;
+        buf.nextSyncAt = Date.now() + (buf.on ? REMOTE_SYNC_INTERVAL_MS : LOCAL_WATCH_FALLBACK_INTERVAL_MS);
         buf.recoverableDraft = null;
         this.updateDraftFor(buf, cx);
+        if (buf.on) this.seedRemoteStatSig(buf, serial, cx);
         buf.saveNotice = '已保存';
         buf.saveNoticeTimer?.cancel();
         buf.saveNoticeTimer = cx.timer.after(2200, cx => {
@@ -1953,12 +2262,16 @@ export default class SearchFiles extends View {
 
   revertBuffer(buf, cx) {
     if (!buf?.editor || buf.savedText === null || buf.saving) return;
-    buf.editor.set_value(buf.savedText);
+    buf.suppressEditorChange = true;
+    try { buf.editor.set_value(buf.savedText); } finally { buf.suppressEditorChange = false; }
     buf.text = buf.savedText;
     buf.lineOffsets = buildLineOffsets(buf.savedText);
     buf.dirty = false;
     buf.saveError = null;
     buf.saveConflict = false;
+    buf.externalChange = false;
+    buf.externalDiskText = null;
+    buf.dismissedExternalText = null;
     buf.recoverableDraft = null;
     this.updateDraftFor(buf, cx);
     if (this.pendingAction?.bufferId === buf.id) this.pendingAction = null;
@@ -2597,6 +2910,50 @@ export default class SearchFiles extends View {
         .child(div().id('files-pending-cancel').px(6).h(22).flex_none().flex().items_center().rounded(5)
           .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.pendingAction = null; cx.notify(); }).child('取消'));
+    }
+    if (buf.externalChange && buf.dirty) {
+      return h_flex().id('files-external-change-banner').h(36).flex_none().px(12).gap(8).items_center()
+        .bg(alpha(p.amberFill, p.dark ? '24' : '16')).border_b(1).border_color(alpha(p.amberFill, '66')).text_size(11)
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(p.amber)
+          .child('磁盘上的文件已被外部修改，当前有未保存更改'))
+        .child(div().id('files-external-reload').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground).cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.reloadBufferFromDisk(buf, cx)).child('重新加载'))
+        .child(div().id('files-external-overwrite').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(alpha(p.redFill, p.dark ? '34' : '20')).border_1().border_color(alpha(p.redFill, '88'))
+          .text_color(p.red).font_semibold().cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.saveBuffer(buf, cx, { force: true })).child('强制覆盖'))
+        .child(div().id('files-external-dismiss').px(6).h(22).flex_none().flex().items_center().rounded(5)
+          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            buf.externalChange = false;
+            buf.dismissedExternalText = buf.externalDiskText;
+            cx.notify();
+          }).child('✕'));
+    }
+    if (buf.deletedOnDisk) {
+      return h_flex().id('files-deleted-banner').h(36).flex_none().px(12).gap(8).items_center()
+        .bg(alpha(p.amberFill, p.dark ? '24' : '16')).border_b(1).border_color(alpha(p.amberFill, '66')).text_size(11)
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(p.amber)
+          .child(buf.dirty
+            ? '文件已在磁盘上被删除（有未保存修改，保存可重新创建）'
+            : '文件已在磁盘上被删除，可保存以重新创建或关闭标签'))
+        .child(div().id('files-deleted-save').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(alpha(p.blueFill, p.dark ? '34' : '20')).border_1().border_color(alpha(p.blueFill, '88'))
+          .text_color(p.blue).font_semibold().cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.saveBuffer(buf, cx, { force: true })).child('重新保存'))
+        .child(div().id('files-deleted-close').px(8).h(22).flex_none().flex().items_center().rounded(5)
+          .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground).cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.closeBufferNow(buf.id, cx)).child('关闭标签'))
+        .child(div().id('files-deleted-dismiss').px(6).h(22).flex_none().flex().items_center().rounded(5)
+          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            buf.deletedOnDisk = false;
+            buf.dismissedDeleted = true;
+            cx.notify();
+          }).child('✕'));
     }
     if (buf.recoverableDraft && !buf.dirty) {
       return h_flex().id('files-draft-banner').h(36).flex_none().px(12).gap(8).items_center()
