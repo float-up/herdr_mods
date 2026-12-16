@@ -14,6 +14,51 @@ def patch_picker(source):
             'import { agents, spaces, terminals, panes, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";',
         ),
         (
+            '''    this.input.focus();
+    cx.timer.after(600, () => this.input.focus());
+    this.at = null;''',
+            '''    this.input.focus();
+    this.focusTimer = cx.timer.after(600, () => {
+      this.focusTimer = null;
+      this.input?.focus();
+    });
+    this.at = null;''',
+        ),
+        (
+            '''  close() {
+    closeOverlay(props().overlay);
+  }''',
+            '''  dismiss() {
+    closeOverlay(props().overlay);
+  }
+
+  close() {
+    this.focusTimer?.cancel?.();
+    this.focusTimer = null;
+    try { this.input?.release?.(); } catch {}
+    this.input = null;
+    try { this.handle?.release?.(); } catch {}
+    this.handle = null;
+    this.sessionTitles?.clear?.();
+  }''',
+        ),
+        (
+            '    this.close();\n    if (r.kind === "ctx")',
+            '    this.dismiss();\n    if (r.kind === "ctx")',
+        ),
+        (
+            '        if (k === "escape") return this.close();',
+            '        if (k === "escape") return this.dismiss();',
+        ),
+        (
+            '            this.close();\n            run("tab.close", { id: sel.ctx.id });',
+            '            this.dismiss();\n            run("tab.close", { id: sel.ctx.id });',
+        ),
+        (
+            '.on_click(() => this.close()).child("Esc")',
+            '.on_click(() => this.dismiss()).child("Esc")',
+        ),
+        (
             '''    const all = agents();
     const live = terminals().filter((x) => x.state === "live");
     const teamOf = (addrs) => {

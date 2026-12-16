@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list, Scrollbar, VirtualListScrollHandle } from "gpui-base";
-import { exec, appHome, readTextFile, spaces, panes, focused, theme, settings, checking, closeOverlay, run, nextCommand, props as modProps, shared, setShared, layout } from "herdr";
+import { exec, appHome, readTextFile, spaces, panes, focused, keys, theme, settings, checking, closeOverlay, run, nextCommand, props as modProps, shared, setShared, layout } from "herdr";
 import { filters, token, location, label, groupResults, literalParts } from "./model.js";
 import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
 
@@ -12,6 +12,22 @@ const SEARCH_FLAG_SHORTCUTS = [
   ['cmd-alt-c', 'toggle-case'],
   ['cmd-alt-w', 'toggle-word'],
 ];
+let searchBoundKeysSig = null;
+
+function ensureSearchKeysBound(cx, bindings) {
+  let sig = 'default';
+  try {
+    if (typeof keys === 'function') {
+      const list = keys();
+      sig = Array.isArray(list)
+        ? list.map(k => `${k.section}|${k.keys}|${k.action}`).join('\n')
+        : 'default';
+    }
+  } catch { /* test sandbox without keys() */ }
+  if (searchBoundKeysSig === sig) return;
+  cx.bind_keys(bindings);
+  searchBoundKeysSig = sig;
+}
 
 export default class CodeSearch extends View {
   init(props, cx) {
@@ -31,7 +47,7 @@ export default class CodeSearch extends View {
     this.query = InputState.new({ value: props.query ?? "", placeholder: this.fileMode ? "输入文件名、路径或缩写，例如 src config" : "搜索代码（Enter 立即搜索）" });
     if (!this.fileMode) {
       this.history = sessionHistory('global');
-      cx.bind_keys([
+      ensureSearchKeysBound(cx, [
         ...HISTORY_KEYS.map(([keystroke, command]) => ({
           keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
         })),
@@ -43,17 +59,23 @@ export default class CodeSearch extends View {
         })),
       ]);
       this.query.on('change', () => this.history.edit(this.query.value()));
+      this.root = InputState.new({ value: this.target.root, placeholder: "搜索目录（远端绝对路径）" });
+      this.include = InputState.new({ placeholder: "包含文件，例如 *.{cc,h}; src/**" });
+      this.exclude = InputState.new({ placeholder: "排除文件，例如 build/**; vendor/**" });
+    } else {
+      this.root = null;
+      this.include = null;
+      this.exclude = null;
     }
-    this.root = InputState.new({ value: this.target.root, placeholder: "搜索目录（远端绝对路径）" });
-    this.include = InputState.new({ placeholder: "包含文件，例如 *.{cc,h}; src/**" });
-    this.exclude = InputState.new({ placeholder: "排除文件，例如 build/**; vendor/**" });
-    for (const input of [this.query, this.root, this.include, this.exclude]) {
+    const inputs = this.fileMode ? [this.query] : [this.query, this.root, this.include, this.exclude];
+    for (const input of inputs) {
       input.on("change", (_e, cx) => this.schedule(cx));
       input.on("submit", (_e, cx) => {
         if (input === this.query && this.selected >= 0 && this.rows[this.selected]) this.openFile(this.selected, cx);
         else this.schedule(cx, 0);
       });
     }
+    this.focusTimer = null;
     if (checking()) return;
     cx.spawn(async cx => {
       try {
@@ -69,11 +91,18 @@ export default class CodeSearch extends View {
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "focus") this.query.focus();
+        if (command === "focus") this.query?.focus();
       }
     });
     this.query.focus();
-    cx.timer.after(100, () => this.query.focus());
+    this.focusTimer = cx.timer.after(100, () => {
+      this.focusTimer = null;
+      this.query?.focus();
+    });
+  }
+
+  rootPath() {
+    return (this.root ? this.root.value() : (this.target?.root ?? '')).trim();
   }
 
   async call(job, command) {
@@ -108,11 +137,11 @@ export default class CodeSearch extends View {
 
   search(cx, revision) {
     if (!this.ready || !this.query.value().trim()) return;
-    const root = this.root.value().trim();
+    const root = this.rootPath();
     if (!root.startsWith("/")) { this.message = "请输入目标机器上的绝对目录路径"; cx.notify(); return; }
     const job = { id: token(), on: this.target.on, revision, root, started: Date.now() };
     const options = { ...this.flags, root, query: this.query.value(), mode: this.fileMode ? 'files' : 'content',
-      include: filters(this.include.value()), exclude: filters(this.exclude.value()) };
+      include: filters(this.include ? this.include.value() : ''), exclude: filters(this.exclude ? this.exclude.value() : '') };
     this.resultQuery = options.query; this.resultFlags = { ...this.flags };
     this.history?.remember(options.query);
     this.job = job; this.resultRoot = root; this.busy = true; this.message = "正在搜索…";
@@ -204,10 +233,21 @@ export default class CodeSearch extends View {
   }
 
   async close(cx) {
-    this.history?.remember(this.query.value());
+    this.history?.remember(this.query?.value?.() ?? '');
+    this.focusTimer?.cancel();
+    this.focusTimer = null;
     this.timer?.cancel();
+    this.timer = null;
     const job = this.job; this.job = null;
-    for (const input of [this.query, this.root, this.include, this.exclude]) input.release();
+    for (const input of [this.query, this.root, this.include, this.exclude]) input?.release?.();
+    this.query = null; this.root = null; this.include = null; this.exclude = null;
+    this.scroll?.release?.();
+    this.scroll = null;
+    this.handle?.release?.();
+    this.handle = null;
+    this.rows = [];
+    this.grouped = groupResults([]);
+    this.collapsed?.clear?.();
     if (job && this.rpc) {
       await cancelSearch(job, {
         call: (job, command) => this.call(job, command),

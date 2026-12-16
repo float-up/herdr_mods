@@ -5,7 +5,7 @@ def patch_spaces(source):
     source = (
         'import { compactSpacesHeight, spaceIconSpec, spaceDisplayName } from "./sizing.js";\n'
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
-        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog } from "./machine-alias-dialog.js";\n'
+        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         'import { MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, applyOrder, machineOrderKey, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
         + source
     )
@@ -433,7 +433,10 @@ function place(s, ps) {
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(8).overflow_y_scrollbar()''',
         ),
         (
-            '        .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })',
+            '''        .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
+        .children(list));
+  }
+}''',
             '''        .on_mouse_up("left", (_e, cx) => {
           this.pressed = null;
           this.over = null;
@@ -454,7 +457,19 @@ function place(s, ps) {
             this.dragMachineMoved = false;
             cx.notify();
           });
-        })''',
+        })
+        .children(list));
+  }
+
+  close() {
+    if (this.aliasDialog) {
+      releaseMachineAliasDialog(this.aliasDialog);
+      this.aliasDialog = null;
+    }
+    try { this.scroll?.release?.(); } catch {}
+    this.scroll = null;
+  }
+}''',
         ),
     ]
     for before, after in edits:

@@ -68,8 +68,12 @@ export default class RemoteDownloadDialog extends View {
     this.activeRemoteTmpTar = null;
 
     this.handle = cx.focus_handle();
+    this.focusTimer = null;
     if (!checking()) {
-      cx.timer.after(15, () => this.handle.focus());
+      this.focusTimer = cx.timer.after(15, () => {
+        this.focusTimer = null;
+        this.handle?.focus();
+      });
     }
   }
 
@@ -81,6 +85,10 @@ export default class RemoteDownloadDialog extends View {
 
   async close() {
     this.cancelled = true;
+    this.focusTimer?.cancel();
+    this.focusTimer = null;
+    try { this.handle?.release?.(); } catch { /* ignore */ }
+    this.handle = null;
     const localPart = this.activeLocalPart;
     const remoteTmpTar = this.activeRemoteTmpTar;
     this.activeLocalPart = null;

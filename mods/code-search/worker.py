@@ -7,6 +7,7 @@ import os
 import re
 import selectors
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -218,6 +219,12 @@ def run(token, options):
             if key.data in ("out", "err"):
                 selector.unregister(key.fileobj)
 
+    def _handle_term(_signum, _frame):
+        raise SystemExit(0)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_term)
+    prev_sighup = signal.signal(signal.SIGHUP, _handle_term) if hasattr(signal, "SIGHUP") else None
+
     try:
         server.bind(path)
         server.listen(2)
@@ -321,6 +328,9 @@ def run(token, options):
             os.unlink(path)
         except FileNotFoundError:
             pass
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if prev_sighup is not None:
+            signal.signal(signal.SIGHUP, prev_sighup)
 
 
 def preview(options):

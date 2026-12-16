@@ -63,8 +63,12 @@ export default class ModsUpdaterDialog extends View {
     this.requestGen = 0;
 
     this.handle = cx.focus_handle();
+    this.focusTimer = null;
     if (!checking()) {
-      cx.timer.after(15, () => this.handle.focus());
+      this.focusTimer = cx.timer.after(15, () => {
+        this.focusTimer = null;
+        this.handle?.focus();
+      });
       this.bootstrap(cx);
     }
   }
@@ -73,6 +77,14 @@ export default class ModsUpdaterDialog extends View {
     if (this.phase === 'updating') return;
     const id = this.overlayId ?? props()?.overlay;
     if (id) closeOverlay(id);
+  }
+
+  close() {
+    this.requestGen++;
+    this.focusTimer?.cancel();
+    this.focusTimer = null;
+    try { this.handle?.release?.(); } catch { /* ignore */ }
+    this.handle = null;
   }
 
   bootstrap(cx) {

@@ -15,7 +15,7 @@ export default class FileSearch extends CodeSearch {
   }
 
   showRecentFiles() {
-    this.resultRoot = this.root.value().trim();
+    this.resultRoot = this.rootPath();
     this.rows = recentFileRows(shared(RECENT_FILES_KEY), { ...this.target, root: this.resultRoot });
     this.selected = this.rows.length ? 0 : -1;
     this.message = this.rows.length ? `最近打开 · ${this.rows.length} 个文件 · 最近使用优先` : '暂无最近打开的文件 · 输入文件名开始搜索';
@@ -66,7 +66,7 @@ export default class FileSearch extends CodeSearch {
         .child(svg('mods/files/file.svg').size(16).text_color(t.accent))
         .child(div().text_size(14).font_semibold().child('快速打开文件'))
         .child(div().text_size(10).text_color(t.accent).child(this.target.on ? 'SSH' : 'LOCAL'))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(this.root.value()))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(this.rootPath()))
         .child(this.button('file-close', 'Esc', false, () => closeOverlay(this.props.overlay))))
       .child(h_flex().h(56).flex_none().px(18).items_center().gap(8)
         .child(div().flex_1().min_w(0).child(this.field(this.query, true)))

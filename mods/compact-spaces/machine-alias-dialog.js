@@ -62,8 +62,21 @@ export function initMachineAliasDialog(dialogProps, cx) {
 
   state.input.on('submit', () => state.submit());
   state.input.focus();
-  cx.timer.after(80, () => state.input.focus());
+  state.focusTimer = cx.timer.after(80, () => {
+    state.focusTimer = null;
+    state.input?.focus();
+  });
   return state;
+}
+
+export function releaseMachineAliasDialog(state) {
+  if (!state) return;
+  state.focusTimer?.cancel?.();
+  state.focusTimer = null;
+  try { state.input?.release?.(); } catch { /* ignore */ }
+  state.input = null;
+  try { state.handle?.release?.(); } catch { /* ignore */ }
+  state.handle = null;
 }
 
 export function renderMachineAliasDialog(state, t) {

@@ -4,7 +4,7 @@
 // 3. Otherwise forward immediately to `tab.close`.
 import { View, div } from 'gpui-kit';
 import { h_flex, v_flex } from 'gpui-base';
-import { focused, spaces, panes, agents, terminals, run, openOverlay, closeOverlay, theme, checking, props as modProps } from 'herdr';
+import { focused, spaces, panes, agents, terminals, keys, run, openOverlay, closeOverlay, theme, checking, props as modProps } from 'herdr';
 import { isAgentTab } from './model.js';
 
 const SCRATCH_LABEL_KEY = 'herdr.scratch';
@@ -16,6 +16,23 @@ const STATE = globalThis[Symbol.for('herdr.scratchTerminal.v2')] ??= {
 };
 if (!('session' in STATE)) STATE.session = null;
 const REGISTRY = STATE.registry;
+let scratchCloseBoundKeysSig = null;
+
+function ensureScratchCloseKeysBound(cx, bindings) {
+  let sig = 'default';
+  try {
+    if (typeof keys === 'function') {
+      const list = keys();
+      sig = Array.isArray(list)
+        ? list.map(k => `${k.section}|${k.keys}|${k.action}`).join('\n')
+        : 'default';
+    }
+  } catch { /* test sandbox without keys() */ }
+  if (scratchCloseBoundKeysSig === sig) return;
+  cx.bind_keys(bindings);
+  scratchCloseBoundKeysSig = sig;
+}
+
 export default class ScratchClose extends View {
   init(initialProps, cx) {
     const p = modProps() ?? initialProps ?? {};
@@ -24,7 +41,7 @@ export default class ScratchClose extends View {
     this.settled = false;
     if (this.confirming) {
       this.handle = cx.focus_handle();
-      cx.bind_keys([
+      ensureScratchCloseKeysBound(cx, [
         { keystroke: 'enter', action: 'scratch-close.confirm', context: 'AgentTabCloseConfirm' },
         { keystroke: 'escape', action: 'scratch-close.cancel', context: 'AgentTabCloseConfirm' },
         { keystroke: 'cmd-w', action: 'scratch-close.cancel', context: 'AgentTabCloseConfirm' },
@@ -118,6 +135,8 @@ export default class ScratchClose extends View {
   close() {
     // Esc, outside click, a layout change or reload never implies confirmation.
     this.settled = true;
+    try { this.handle?.release?.(); } catch { /* ignore */ }
+    this.handle = null;
   }
 
   render() {

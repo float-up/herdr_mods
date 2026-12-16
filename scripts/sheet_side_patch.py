@@ -10,7 +10,7 @@ def _replace_once(source, before, after, label):
 def patch_sheet_side_main(source):
     source = (
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
-        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog } from "./machine-alias-dialog.js";\n'
+        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         + source
     )
     source = _replace_once(
@@ -97,6 +97,29 @@ def patch_sheet_side_main(source):
         '    if (this.aliasDialog) return renderMachineAliasDialog(this.aliasDialog, t);\n'
         '    if (this.menu) return this.menu.render(t);\n',
         'main render',
+    )
+    source = _replace_once(
+        source,
+        '''      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+    }
+  }
+}''',
+        '''      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+    }
+  }
+
+  close() {
+    if (this.aliasDialog) {
+      releaseMachineAliasDialog(this.aliasDialog);
+      this.aliasDialog = null;
+    }
+    try { this.menu?.handle?.release?.(); } catch {}
+    try { this.menu?.scroll?.release?.(); } catch {}
+    try { this.scroll?.release?.(); } catch {}
+    this.scroll = null;
+  }
+}''',
+        'main close',
     )
     return source
 

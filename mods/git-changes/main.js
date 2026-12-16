@@ -147,6 +147,21 @@ export default class GitChanges extends View {
     this.refresh(cx);
   }
 
+  close() {
+    this._closed = true;
+    this.handle?.release();
+    this.handle = null;
+    this.fileScroll?.release();
+    this.fileScroll = null;
+    this.diffScroll?.release();
+    this.diffScroll = null;
+    this.entries = EMPTY_ENTRIES;
+    this.branchEntries = EMPTY_BRANCH_ENTRIES;
+    this.lastParsedStatus = { entries: [], limited: false };
+    this.grouped = filterAndGroup(EMPTY_ENTRIES, 'all');
+    this.diff = EMPTY_DIFF;
+  }
+
   toggleTab() {
     const allSpaces = spaces();
     const allPanes = panes();

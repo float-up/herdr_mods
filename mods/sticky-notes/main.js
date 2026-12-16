@@ -1,7 +1,7 @@
 import { saveNote } from './persistence.js';
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle } from "gpui-base";
-import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps, focused, spaces } from "herdr";
+import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps, focused, spaces, keys } from "herdr";
 import {
   COLORS, MAX_NOTES, noteFileName, baseName, parseIndex, serializeIndex,
   assignLegacySpace, visibleNotes, gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp,
@@ -10,6 +10,22 @@ import {
 const DRAFT_DELAY_MS = 900;
 const CARD_HEIGHT = 196;
 const GAP = 14;
+let stickyBoundKeysSig = null;
+
+function ensureStickyKeysBound(cx, bindings) {
+  let sig = 'default';
+  try {
+    if (typeof keys === 'function') {
+      const list = keys();
+      sig = Array.isArray(list)
+        ? list.map(k => `${k.section}|${k.keys}|${k.action}`).join('\n')
+        : 'default';
+    }
+  } catch { /* test sandbox without keys() */ }
+  if (stickyBoundKeysSig === sig) return;
+  cx.bind_keys(bindings);
+  stickyBoundKeysSig = sig;
+}
 
 export default class StickyNotes extends View {
   init(props, cx) {
@@ -35,7 +51,8 @@ export default class StickyNotes extends View {
     this.deletingId = null;
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
-    cx.bind_keys([
+    this.focusTimer = null;
+    ensureStickyKeysBound(cx, [
       { keystroke: 'escape', action: 'sticky-notes.cancel-delete', context: 'StickyNoteDeleteConfirm' },
       { keystroke: 'cmd-w', action: 'sticky-notes.cancel-delete', context: 'StickyNoteDeleteConfirm' },
     ]);
@@ -61,7 +78,10 @@ export default class StickyNotes extends View {
       }
     });
     this.handle.focus();
-    cx.timer.after(60, () => { if (!this.editing) this.handle.focus(); });
+    this.focusTimer = cx.timer.after(60, () => {
+      this.focusTimer = null;
+      if (!this.editing) this.handle?.focus();
+    });
   }
 
   // ---------- persistence ----------
@@ -212,7 +232,11 @@ export default class StickyNotes extends View {
       cx.notify();
     });
     this.editor.focus();
-    cx.timer.after(60, () => this.editor?.focus());
+    this.focusTimer?.cancel();
+    this.focusTimer = cx.timer.after(60, () => {
+      this.focusTimer = null;
+      this.editor?.focus();
+    });
     cx.notify();
   }
 
@@ -229,7 +253,11 @@ export default class StickyNotes extends View {
     this.pendingSaves.add(note);
     editor.blur(); editor.release();
     this.handle.focus();
-    cx.timer.after(40, () => { if (!this.editing) this.handle.focus(); });
+    this.focusTimer?.cancel();
+    this.focusTimer = cx.timer.after(40, () => {
+      this.focusTimer = null;
+      if (!this.editing) this.handle?.focus();
+    });
     cx.spawn(async cx => {
       try {
         if (note.text !== note.saved) await this.writeDraft(note, note.text);
@@ -260,6 +288,8 @@ export default class StickyNotes extends View {
     // Closing the notepad (Esc, ✕, backdrop click, app quit) releases editor and saves any open/pending note.
     // Start cleanup directly inside close() (earlier cx.spawn tasks are cancelled on overlay teardown).
     this.confirmDeleteId = null;
+    this.focusTimer?.cancel();
+    this.focusTimer = null;
     if (this.deletingId) await this.chain;
     this.draftTimer?.cancel();
     this.draftTimer = null;
@@ -273,6 +303,10 @@ export default class StickyNotes extends View {
       try { editor.release(); } catch { /* ignore */ }
       if (!toFlush.includes(note)) toFlush.push(note);
     }
+    try { this.scroll?.release(); } catch { /* ignore */ }
+    this.scroll = null;
+    try { this.handle?.release(); } catch { /* ignore */ }
+    this.handle = null;
     if (!toFlush.length) return;
     // Persist the latest note into draft.json first so even a 250ms close timeout never loses edits.
     const latest = toFlush[toFlush.length - 1];

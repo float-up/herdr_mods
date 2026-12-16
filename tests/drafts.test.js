@@ -97,3 +97,26 @@ test('native migration turns a large legacy store into a bounded manifest withou
     assert.deepEqual(restored, legacy);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
+
+test('readDraftIndex and readSingleDraftEntry support lazy single-entry draft loading', async () => {
+  const { readDraftIndex, readSingleDraftEntry, draftKey } = await import('../mods/code-search-files/drafts.js');
+  const k1 = draftKey(null, '/a.js');
+  const k2 = draftKey(null, '/b.js');
+  const raw = {
+    version: 2,
+    entries: {
+      [k1]: { file: 'a1.json', updatedAt: 10 },
+      [k2]: { file: 'b2.json', updatedAt: 20 },
+    },
+  };
+  const reads = [];
+  const index = readDraftIndex(raw);
+  assert.deepEqual(Object.keys(index), [k2, k1]);
+  const loaded = await readSingleDraftEntry(index[k1], async file => {
+    reads.push(file);
+    return JSON.stringify({ draftText: 'edited', savedText: 'orig', updatedAt: 10 });
+  });
+  assert.deepEqual(reads, ['a1.json']);
+  assert.equal(loaded.draftText, 'edited');
+  assert.equal(loaded.savedText, 'orig');
+});

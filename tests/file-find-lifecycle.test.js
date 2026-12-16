@@ -643,7 +643,7 @@ test('draft debounce merges rapid changes and reuses the supplied document snaps
   const buf = { on: null, path: '/a', savedText: 'base', dirty: true, editor: { value() { assert.fail('duplicate full-text read'); } } };
   view.updateDraftFor(buf, cx, 'first'); view.updateDraftFor(buf, cx, 'second');
   assert.equal(timers[0].cancelled, true);
-  assert.equal(timers[1].ms, 900);
+  assert.equal(timers[1].ms, 5000);
   assert.equal(tasks.length, 0);
   timers[1].fn(cx);
   assert.equal(tasks.length, 1);

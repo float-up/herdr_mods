@@ -11,7 +11,7 @@ import {
   v_virtual_list, Scrollbar, ScrollHandle, VirtualListScrollHandle, set_theme,
 } from 'gpui-base';
 import {
-  appHome, run, shared, setShared, spaces, panes, focused,
+  appHome, run, shared, setShared, spaces, panes, focused, keys,
   readTextFile, writeTextFile, watchFolder, exec, theme, settings,
   window, checking, nextCommand, props as modProps, notify, closeOverlay,
 } from 'herdr';
@@ -54,8 +54,28 @@ import {
   ancestorFolders, findTreeRowIndex, sharedRepoStatus, listDirectory,
 } from './explorer.js';
 import {
-  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey, readDraftFiles, persistDraftFiles, MIGRATE_DRAFTS_PY,
+  normalizeDraftStore, upsertDraft, removeDraft, lookupRecoverableDraft, draftKey,
+  readDraftIndex, readSingleDraftEntry, persistDraftFiles, MIGRATE_DRAFTS_PY,
 } from './drafts.js';
+
+const MAX_HYDRATED_CLEAN_BUFFERS = 3;
+const DRAFT_FLUSH_DEBOUNCE_MS = 5000;
+let editorBoundKeysSig = null;
+
+function ensureEditorKeysBound(cx, bindings) {
+  let sig = 'default';
+  try {
+    if (typeof keys === 'function') {
+      const list = keys();
+      sig = Array.isArray(list)
+        ? list.map(k => `${k.section}|${k.keys}|${k.action}`).join('\n')
+        : 'default';
+    }
+  } catch { /* test sandbox without keys() */ }
+  if (editorBoundKeysSig === sig) return;
+  cx.bind_keys(bindings);
+  editorBoundKeysSig = sig;
+}
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const GIT_DIR_CACHE = globalThis[Symbol.for('herdr.filesGitDir.v1')] ??= new Map();
@@ -300,6 +320,7 @@ function createBuffer(req, root) {
     reviewLoading: false,
     singleBlameTimer: null,
     reviewTimer: null,
+    lastUsedAt: Date.now(),
   };
 }
 
@@ -373,7 +394,10 @@ export default class SearchFiles extends View {
     this._closed = false;
     this.copyToastId = null;
     this.drafts = {};
+    this.draftIndex = {};
     this.draftsLoaded = false;
+    this.cursorTimer = null;
+    this.pollTimer = null;
 
     // Blame view state
     this.blameMode = false;
@@ -400,21 +424,23 @@ export default class SearchFiles extends View {
     this.findInput = InputState.new({ placeholder: '在当前文件中查找…' });
     this.findHistory = sessionHistory('file');
     this.findInput.on('blur', () => this.findHistory.remember(this.findInput.value()));
-    cx.bind_keys(HISTORY_KEYS.map(([keystroke, command]) => ({
-      keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
-    })));
+    ensureEditorKeysBound(cx, [
+      ...HISTORY_KEYS.map(([keystroke, command]) => ({
+        keystroke, action: `search-history.${command}`, context: HISTORY_CONTEXT,
+      })),
+      ...FILES_SHORTCUTS.map(([keystroke, command]) => ({
+        keystroke, action: `code-search-files.${command}`, context: FILES_KEY_CONTEXT,
+      })),
+    ]);
     this.findInput.on('change', (_ev, cx) => this.handleFindInputChange(cx));
     this.findInput.on('submit', (ev, cx) => this.stepFind(ev?.shift ? -1 : 1, cx));
 
-    cx.bind_keys(FILES_SHORTCUTS.map(([keystroke, command]) => ({
-      keystroke, action: `code-search-files.${command}`, context: FILES_KEY_CONTEXT,
-    })));
     cx.spawn(async cx => {
       for (;;) this.handleCommand(await nextCommand(), cx);
     });
 
-    cx.timer.every(160, cx => this.syncCursorLine(cx));
-    cx.timer.every(500, cx => this.pollTick(cx));
+    this.cursorTimer = cx.timer.every(160, cx => this.syncCursorLine(cx));
+    this.pollTimer = cx.timer.every(500, cx => this.pollTick(cx));
 
     this.loadDraftStore(cx);
 
@@ -593,36 +619,78 @@ export default class SearchFiles extends View {
     cx.spawn(async cx => {
       try {
         const raw = await this.readDraftManifest();
-        const loaded = await readDraftFiles(JSON.parse(raw), file => fs.readFile(`${appHome()}/data/code-editor/entries/${file}`, 'utf8'));
+        const index = raw ? readDraftIndex(JSON.parse(raw)) : {};
         for (const [key, value] of this.draftChanges ?? []) {
-          if (value === null) delete loaded[key]; else loaded[key] = value;
+          if (value === null) delete index[key];
+          else index[key] = value;
         }
-        this.drafts = normalizeDraftStore(loaded);
+        this.draftIndex = index;
       } catch {
-        this.drafts ??= {};
+        this.draftIndex ??= {};
       } finally {
         this.draftsLoaded = true;
-        // Attach recoverable draft to any buffer that finished loading before drafts.json did.
-        let changed = false;
+        if (this._closed) return;
+        // Lazily load only drafts matching currently open clean buffers.
         for (const buf of this.buffers) {
           if (!buf.dirty && buf.savedText !== null && !buf.recoverableDraft) {
-            const draft = lookupRecoverableDraft(this.drafts, buf.on, buf.path, buf.savedText);
-            if (draft) {
-              buf.recoverableDraft = draft;
-              changed = true;
-            }
+            this.attachRecoverableDraft(buf, cx);
           }
         }
-        if (changed) cx.notify();
+      }
+    });
+  }
+
+  attachRecoverableDraft(buf, cx) {
+    if (!buf || buf.dirty || buf.savedText === null || this._closed) return;
+    const key = draftKey(buf.on, buf.path);
+    const cached = lookupRecoverableDraft(this.drafts, buf.on, buf.path, buf.savedText);
+    if (cached) {
+      buf.recoverableDraft = cached;
+      cx?.notify?.();
+      return;
+    }
+    const indexEntry = this.draftIndex?.[key];
+    if (!indexEntry) return;
+    const serial = buf.serial;
+    cx?.spawn?.(async cx => {
+      const loaded = await readSingleDraftEntry(
+        indexEntry,
+        file => fs.readFile(`${appHome()}/data/code-editor/entries/${file}`, 'utf8'),
+      );
+      if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.dirty || buf.savedText === null) return;
+      if (!loaded) {
+        if (this.draftIndex) delete this.draftIndex[key];
+        return;
+      }
+      this.drafts[key] = loaded;
+      const draft = lookupRecoverableDraft(this.drafts, buf.on, buf.path, buf.savedText);
+      if (draft) {
+        buf.recoverableDraft = draft;
+        cx.notify();
       }
     });
   }
 
   stageDraft(on, path, savedText, text) {
-    this.drafts = text === null ? removeDraft(this.drafts, on, path)
-      : upsertDraft(this.drafts, on, path, savedText, text);
     const key = draftKey(on, path);
-    (this.draftChanges ??= new Map()).set(key, this.drafts[key] ?? null);
+    if (text === null) {
+      const hasLoaded = Boolean(this.drafts && Object.prototype.hasOwnProperty.call(this.drafts, key));
+      const hasIndexed = Boolean(this.draftIndex && Object.prototype.hasOwnProperty.call(this.draftIndex, key));
+      const hasPending = Boolean(this.draftChanges?.has(key));
+      if (!hasLoaded && !hasIndexed && !hasPending) return false;
+      this.drafts = removeDraft(this.drafts, on, path);
+      if (this.draftIndex) delete this.draftIndex[key];
+      (this.draftChanges ??= new Map()).set(key, null);
+      return true;
+    }
+    this.drafts = upsertDraft(this.drafts, on, path, savedText, text);
+    const entry = this.drafts[key] ?? null;
+    if (this.draftIndex) {
+      if (entry) this.draftIndex[key] = entry;
+      else delete this.draftIndex[key];
+    }
+    (this.draftChanges ??= new Map()).set(key, entry);
+    return true;
   }
 
   async persistDraftStore() {
@@ -644,7 +712,7 @@ export default class SearchFiles extends View {
 
   scheduleDraftFlush(cx) {
     this.draftFlushTimer?.cancel();
-    this.draftFlushTimer = cx?.timer?.after(900, cx => {
+    this.draftFlushTimer = cx?.timer?.after(DRAFT_FLUSH_DEBOUNCE_MS, cx => {
       this.draftFlushTimer = null;
       cx.spawn(async () => this.persistDraftStore());
     });
@@ -656,9 +724,10 @@ export default class SearchFiles extends View {
       text = buf.text;
       try { if (buf.editor) text = buf.editor.value(); } catch { /* ignore */ }
     }
-    this.stageDraft(buf.on, buf.path, buf.savedText,
-      buf.dirty && text !== null && text !== buf.savedText ? text : null);
-    this.scheduleDraftFlush(cx);
+    const nextText = buf.dirty && text !== null && text !== buf.savedText ? text : null;
+    if (this.stageDraft(buf.on, buf.path, buf.savedText, nextText)) {
+      this.scheduleDraftFlush(cx);
+    }
   }
 
   syncRootContext() {
@@ -932,10 +1001,15 @@ export default class SearchFiles extends View {
     cx?.notify?.();
   }
 
-  async close() {
+  async close(cx) {
     this._closed = true;
+    this.cursorTimer?.cancel();
+    this.cursorTimer = null;
+    this.pollTimer?.cancel();
+    this.pollTimer = null;
     this.draftFlushTimer?.cancel();
-    releaseFindSpotlight(this);
+    this.draftFlushTimer = null;
+    releaseFindSpotlight(this, cx);
     if (!this.skipSessionSave && this.buffers.length > 0) {
       if (this.targetTab) this.saveTabSession(this.targetTab);
       else this.saveSpaceSession(this.targetSpace);
@@ -952,7 +1026,7 @@ export default class SearchFiles extends View {
     this.findHistory?.remember(this.findQuery);
     this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
-    this.treeContext?.watch?.pending?.cancel();
+    this.stopTreeWatch();
     this.fileWatch?.pending?.cancel();
     this.fileWatch = null;
 
@@ -973,11 +1047,63 @@ export default class SearchFiles extends View {
     this.activeBufferId = null;
     this.findInput?.release();
     this.findInput = null;
-    this.blameScroll.release();
+    this.blameScroll?.release();
+    this.blameScroll = null;
     this.treeScroll?.release();
+    this.treeScroll = null;
+    this.blameHandle?.release();
+    this.blameHandle = null;
+    this.rootHandle?.release();
+    this.rootHandle = null;
+    this.treeEntries?.clear?.();
+    this.treeFolders?.clear?.();
+    this.treeMarks = {};
+    this.drafts = {};
+    this.draftIndex = {};
 
     if (hasDirty || this.draftChanges?.size) {
       await this.persistDraftStore();
+    }
+  }
+
+  dehydrateBuffer(buf) {
+    if (!buf || buf.dirty || buf.loading) return false;
+    if (!buf.editor && buf.text === null && buf.savedText === null && !buf.blameData) return false;
+    buf.singleBlameTimer?.cancel();
+    buf.reviewTimer?.cancel();
+    buf.changeDebounceTimer?.cancel();
+    buf.syncDebounceTimer?.cancel();
+    buf.saveNoticeTimer?.cancel();
+    buf.singleBlameTimer = null;
+    buf.reviewTimer = null;
+    buf.changeDebounceTimer = null;
+    buf.syncDebounceTimer = null;
+    buf.saveNoticeTimer = null;
+    buf.serial++;
+    buf.editor?.release();
+    buf.editor = null;
+    buf.text = null;
+    buf.savedText = null;
+    buf.externalDiskText = null;
+    buf.dismissedExternalText = null;
+    buf.recoverableDraft = null;
+    buf.blameData = null;
+    buf.blameRows = EMPTY_BLAME_ROWS;
+    buf.blameLoading = false;
+    buf.lineOffsets = [0];
+    buf.syntaxPalette = null;
+    return true;
+  }
+
+  evictExcessHydratedBuffers(keepClean = MAX_HYDRATED_CLEAN_BUFFERS) {
+    const cleanHydrated = this.buffers.filter(b =>
+      !b.dirty && !b.loading && b.id !== this.activeBufferId && (b.editor !== null || b.text !== null));
+    const maxBg = Math.max(0, keepClean - 1);
+    if (cleanHydrated.length <= maxBg) return;
+    cleanHydrated.sort((a, b) => (a.lastUsedAt || 0) - (b.lastUsedAt || 0));
+    const excess = cleanHydrated.length - maxBg;
+    for (let i = 0; i < excess; i++) {
+      this.dehydrateBuffer(cleanHydrated[i]);
     }
   }
 
@@ -1449,17 +1575,24 @@ export default class SearchFiles extends View {
     });
   }
 
+  stopTreeWatch(ctx = this.treeContext) {
+    if (!ctx?.watch) return;
+    const prev = ctx.watch;
+    ctx.watch = null;
+    prev.pending?.cancel();
+  }
+
   watchTreeRoot(root, ctx, cx) {
-    if (ctx.on || ctx.watch?.root === root) return;
-    ctx.watch?.pending?.cancel();
+    if (this._closed || !this.treeOpen || ctx.on || ctx.watch?.root === root) return;
+    this.stopTreeWatch(ctx);
     const watch = { root };
     ctx.watch = watch;
     cx.spawn(async cx => {
       try {
-        while (this.treeContext === ctx && ctx.watch === watch) {
+        while (!this._closed && this.treeOpen && this.treeContext === ctx && ctx.watch === watch) {
           watch.pending = watchFolder(root);
           const paths = await watch.pending;
-          if (paths.length && ctx.watch === watch && this.isTreeContextCurrent(ctx)) {
+          if (!this._closed && this.treeOpen && paths.length && ctx.watch === watch && this.isTreeContextCurrent(ctx)) {
             ctx.dirtyAt = Date.now() + 1;
             this.refreshTreeIfDue(cx);
           }
@@ -1487,7 +1620,7 @@ export default class SearchFiles extends View {
     const nextKey = this.treeKey();
     const visiting = forceReset || nextKey !== this.treeContext?.key;
     if (visiting) {
-      this.treeContext?.watch?.pending?.cancel();
+      this.stopTreeWatch();
       this.treeContext = { key: nextKey, root: this.root, on: this.on, dirtyAt: 0 };
       this.treeEntries = new Map();
       this.treeFolders = new Set();
@@ -1662,7 +1795,11 @@ export default class SearchFiles extends View {
         this.revealFileInTree(active, cx);
       } else if (!this.treeContext || !this.treeEntries.size) {
         this.refreshTree(cx, false);
+      } else if (this.treeContext?.root && !this.treeContext.on) {
+        this.watchTreeRoot(this.treeContext.root, this.treeContext, cx);
       }
+    } else {
+      this.stopTreeWatch();
     }
     cx.notify();
   }
@@ -1689,8 +1826,10 @@ export default class SearchFiles extends View {
     const key = bufferKey(on, absolute);
     const existing = this.buffers.find(b => b.key === key);
     if (existing) {
+      existing.lastUsedAt = Date.now();
       this.activeBufferId = existing.id;
       this.pendingAction = null;
+      this.evictExcessHydratedBuffers();
       if (existing.text === null && !existing.loading && !existing.error) {
         if (req.line != null && Number(req.line) >= 1) existing.cursorLine = Number(req.line);
         if (req.blame && !this.blameMode) {
@@ -1736,12 +1875,17 @@ export default class SearchFiles extends View {
       if (victimIdx >= 0) {
         const [victim] = this.buffers.splice(victimIdx, 1);
         this.releaseBuffer(victim);
+      } else {
+        notify({ title: `已达到 ${MAX_BUFFERS} 个文件标签上限`, body: '请先取消固定或保存并关闭部分标签页后再打开新文件', level: 'warning' });
+        cx.notify();
+        return;
       }
     }
 
     const buf = createBuffer({ ...req, path: absolute, on }, this.root);
     this.buffers.push(buf);
     this.activeBufferId = buf.id;
+    this.evictExcessHydratedBuffers();
     this.pendingAction = null;
     if (req.blame) {
       this.blameMode = true;
@@ -1800,7 +1944,9 @@ export default class SearchFiles extends View {
         }
         buf.lineOffsets = buildLineOffsets(text);
         buf.cursorLine = Math.max(1, Math.min(buf.lineOffsets.length, buf.cursorLine));
+        buf.lastUsedAt = Date.now();
         buf.recoverableDraft = lookupRecoverableDraft(this.drafts, buf.on, buf.path, text);
+        if (!buf.recoverableDraft && this.draftsLoaded) this.attachRecoverableDraft(buf, cx);
 
         const t = theme();
         buf.editor?.release();
@@ -1812,9 +1958,10 @@ export default class SearchFiles extends View {
           font_size: Math.min(14, Math.max(11, Number(settings().font_size) || 12)),
           soft_wrap: buf.softWrap,
           tab_size: buf.tabSize,
-          syntax: (buf.syntaxPalette = editorSyntax(t)),
+          syntax: editorSyntax(t),
         });
         buf.editor.on('change', (_ev, cx) => this.handleBufferEditorChange(buf, cx));
+        this.evictExcessHydratedBuffers();
         this.rememberQuickOpen(req, buf.path, buf.on);
 
         if (req?.line != null && Number(req.line) >= 1) {
@@ -1847,11 +1994,13 @@ export default class SearchFiles extends View {
         }
       } catch (error) {
         if (serial === buf.serial && this.buffers.includes(buf)) {
+          buf.editor?.release();
+          buf.editor = null;
           buf.loading = false;
           buf.error = `无法预览（上限 1 MiB）：${error}`;
         }
       } finally {
-        cx.notify();
+        if (serial === buf.serial && this.buffers.includes(buf)) cx.notify();
       }
     });
 
@@ -1887,10 +2036,16 @@ export default class SearchFiles extends View {
 
   selectBuffer(bufId, cx) {
     if (this.activeBufferId === bufId) return;
+    const prev = this.activeBuffer();
+    if (prev && !this.blameMode && prev.blameRows?.rows?.length) {
+      prev.blameRows = EMPTY_BLAME_ROWS;
+    }
     const buf = this.buffers.find(b => b.id === bufId);
     if (!buf) return;
+    buf.lastUsedAt = Date.now();
     this.activeBufferId = buf.id;
     this.pendingAction = null;
+    this.evictExcessHydratedBuffers();
     if (buf.text === null && !buf.loading && !buf.error) {
       if (this.treeOpen) this.revealFileInTree(buf, cx);
       this.syncPaneTitle();
@@ -1908,8 +2063,12 @@ export default class SearchFiles extends View {
       } else if (buf.target && (!buf.blameData || buf.blameFallbackSingle)) {
         this.loadFullBlame(buf, buf.serial, cx, true);
       }
-      this.blameHandle.focus();
-      cx.timer.after(20, () => this.blameScroll.scroll_to_item(Math.max(0, buf.cursorLine - 1)));
+      this.blameHandle?.focus();
+      const targetIdx = Math.max(0, buf.cursorLine - 1);
+      cx.timer.after(20, () => {
+        if (this._closed || !this.blameMode || !this.blameScroll) return;
+        try { this.blameScroll.scroll_to_item(targetIdx); } catch { /* ignore */ }
+      });
     } else if (this.findOpen) {
       this.findInput?.focus();
     } else {
@@ -1954,8 +2113,9 @@ export default class SearchFiles extends View {
     const idx = this.buffers.findIndex(b => b.id === bufId);
     if (idx < 0) return;
     const [removed] = this.buffers.splice(idx, 1);
-    this.stageDraft(removed.on, removed.path, null, null);
-    this.scheduleDraftFlush(cx);
+    if (this.stageDraft(removed.on, removed.path, null, null)) {
+      this.scheduleDraftFlush(cx);
+    }
     this.releaseBuffer(removed);
 
     if (this.activeBufferId === bufId) {
@@ -2075,13 +2235,14 @@ export default class SearchFiles extends View {
         buf.inGitRepo = true;
         buf.blameData = parseBlamePorcelain(res.stdout);
         buf.blameFallbackSingle = false;
-        if (buf.text !== null) {
+        if (buf.text !== null && this.blameMode && this.activeBufferId === buf.id) {
           buf.blameRows = buildBlameRows(buf.text, buf.blameData);
           buf.blameRevision++;
-          if (this.blameMode && this.activeBufferId === buf.id) {
-            const idx = Math.max(0, buf.cursorLine - 1);
-            cx.timer.after(20, () => this.blameScroll.scroll_to_item(idx));
-          }
+          const idx = Math.max(0, buf.cursorLine - 1);
+          cx.timer.after(20, () => {
+            if (this._closed || !this.blameMode || !this.blameScroll) return;
+            try { this.blameScroll.scroll_to_item(idx); } catch { /* ignore */ }
+          });
         }
         this.scheduleReviewLookup(buf, cx, 20);
       } catch {
@@ -2249,9 +2410,12 @@ export default class SearchFiles extends View {
     } else if (!buf.blameData || buf.blameFallbackSingle) {
       this.loadFullBlame(buf, buf.serial, cx, true);
     }
-    this.blameHandle.focus();
+    this.blameHandle?.focus();
     const targetIdx = Math.max(0, buf.cursorLine - 1);
-    cx.timer.after(20, () => this.blameScroll.scroll_to_item(targetIdx));
+    cx.timer.after(20, () => {
+      if (this._closed || !this.blameMode || !this.blameScroll) return;
+      try { this.blameScroll.scroll_to_item(targetIdx); } catch { /* ignore */ }
+    });
     cx.notify();
   }
 
@@ -2263,6 +2427,7 @@ export default class SearchFiles extends View {
       return;
     }
     this.blameMode = false;
+    buf.blameRows = EMPTY_BLAME_ROWS;
     this.restoreZoomAfterBlame();
     if (buf.editor) {
       buf.editor.set_selected_range(lineToRange(buf.lineOffsets, buf.cursorLine));
@@ -2486,8 +2651,9 @@ export default class SearchFiles extends View {
   reloadBufferFromDisk(buf, cx) {
     if (!buf || buf.saving) return;
     buf.recoverableDraft = null;
-    this.stageDraft(buf.on, buf.path, null, null);
-    cx.spawn(async () => this.persistDraftStore());
+    if (this.stageDraft(buf.on, buf.path, null, null)) {
+      cx.spawn(async () => this.persistDraftStore());
+    }
     this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: true }, cx);
     cx.notify();
   }
