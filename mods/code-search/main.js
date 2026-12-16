@@ -1,11 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list, Scrollbar, VirtualListScrollHandle } from "gpui-base";
-import { exec, appHome, readTextFile, spaces, panes, focused, theme, settings, checking, closeOverlay, run, nextCommand, props as modProps, setShared, layout } from "herdr";
+import { exec, appHome, readTextFile, spaces, panes, focused, theme, settings, checking, closeOverlay, run, nextCommand, props as modProps, shared, setShared, layout } from "herdr";
 import { filters, token, location, label, groupResults, literalParts } from "./model.js";
 import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
 
 import { SEARCH_DEBOUNCE_MS, WORKER_TIMEOUT_MS, workerArgs, rpcArgs, parseRpc, launchSearch, pollSearch, cancelSearch } from './task.js';
-import { openInEditor } from './editor-router.js';
+import { openInEditor, EDITOR_ROOTS_KEY } from './editor-router.js';
 
 const SEARCH_KEY_CONTEXT = 'CodeSearch || (CodeSearch > Input) || (CodeSearch > SearchKeywordHistory > Input)';
 const SEARCH_FLAG_SHORTCUTS = [
@@ -17,7 +17,7 @@ export default class CodeSearch extends View {
   init(props, cx) {
     props = modProps() ?? props ?? {};
     this.props = props;
-    this.target = props.target ?? location(spaces(), panes(), focused());
+    this.target = props.target ?? location(spaces(), panes(), focused(), shared(EDITOR_ROOTS_KEY));
     this.rows = [];
     this.collapsed = new Set();
     this.grouped = groupResults([]);

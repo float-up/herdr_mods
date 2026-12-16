@@ -9,11 +9,23 @@ export function token() {
     .toString(16).padStart(8, "0")).join("");
 }
 
-export function location(spaces, panes, focused) {
+export function location(spaces, panes, focused, editorRoots = null) {
   const space = spaces.find(s => s.id === focused?.space) ?? spaces.find(s => s.active);
-  const pane = panes.find(p => p.pane === focused?.pane);
-  return { root: pane?.cwd || focused?.cwd || space?.folder || "",
-    on: space?.machine ?? null, space: space?.id, pane: pane?.pane, tab: focused?.tab };
+  const pane = focused?.pane ? panes.find(p => p.pane === focused.pane) : null;
+  const tabId = focused?.tab ?? pane?.tab ?? space?.tabs?.find(t => t.active)?.id;
+  const editorCtx = pane?.pane && editorRoots && typeof editorRoots === 'object' ? editorRoots[pane.pane] : null;
+  const tabCwdPanes = tabId ? panes.filter(p => p.tab === tabId && p.cwd) : [];
+  const tabPane = (editorCtx?.root ? tabCwdPanes.find(p => p.cwd === editorCtx.root) : null) ?? tabCwdPanes[0] ?? null;
+  const tabIds = new Set((space?.tabs ?? []).map(t => t.id));
+  const spacePane = tabIds.size ? panes.find(p => tabIds.has(p.tab) && p.cwd) : null;
+  const directCwd = pane?.cwd || focused?.cwd || tabPane?.cwd || "";
+  const root = directCwd || editorCtx?.root || spacePane?.cwd || space?.folder || "";
+  const on = focused?.pane === null && typeof focused?.terminal === 'string'
+    ? (focused.terminal.includes('/') ? focused.terminal.split('/')[0] : null)
+    : (!directCwd && editorCtx?.root && editorCtx.on !== undefined
+      ? (editorCtx.on ?? null)
+      : (space?.machine ?? null));
+  return { root, on, space: space?.id, pane: pane?.pane, tab: focused?.tab };
 }
 
 export function label(result) {
