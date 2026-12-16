@@ -7,6 +7,8 @@
     "web:start": "npm --prefix web start",
     "web:test": "npm --prefix web test",
     "test": "python3 -m unittest discover -s tests -v && node --test tests/*.test.js",
+    "bench": "python3 scripts/bench_perf.py --suite mods,worker",
+    "bench:all": "python3 scripts/bench_perf.py --suite all --live-secs 10",
     "install-mod": "python3 scripts/install.py",
     "sync-cli": "python3 scripts/install.py --sync-cli"
   }
