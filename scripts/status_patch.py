@@ -27,6 +27,9 @@ def patch_status(source):
         + '  init(_props, cx) {\n'
         + '    if (props()?.shortcutsHelp) return;\n'
         + '    this.metrics = new RemoteMetricsMonitor(cx);\n'
+        + '  }\n\n'
+        + '  close() {\n'
+        + '    this.metrics?.stopPolling();\n'
         + '  }\n\n',
         1,
     )
@@ -36,7 +39,7 @@ def patch_status(source):
         raise ValueError('Installed workspace-status version is incompatible (render anchor missing)')
     source = source.replace(
         render_anchor,
-        '  render(cx) {\n    const t = theme();\n    if (props()?.shortcutsHelp) return renderShortcutsDialog(t, props()?.overlay);\n',
+        '  render(cx) {\n    const t = theme();\n    const p = props();\n    if (p?.shortcutsHelp) return renderShortcutsDialog(t, p?.overlay);\n',
         1,
     )
 
@@ -45,7 +48,9 @@ def patch_status(source):
         raise ValueError('Installed workspace-status version is incompatible (space anchor missing)')
     source = source.replace(
         space_anchor,
-        space_anchor + '    this.metrics?.sync(space, cx);\n',
+        space_anchor
+        + '    this.metrics?.sync(space, cx);\n'
+        + '    const machineAliases = shared("machine.aliases");\n',
         1,
     )
 
@@ -75,7 +80,7 @@ def patch_status(source):
         raise ValueError('Installed workspace-status version is incompatible (status bar body missing)')
     source = source.replace(
         body_anchor,
-        '''      .child(label(space?.machine ? "server" : "monitor", machineDisplayName(space?.machine, shared("machine.aliases"))).tooltip(machineTooltipName(space?.machine, shared("machine.aliases"))))
+        '''      .child(label(space?.machine ? "server" : "monitor", machineDisplayName(space?.machine, machineAliases)).tooltip(machineTooltipName(space?.machine, machineAliases)))
       .when(Boolean(space?.machine), el => el.child(renderRemoteMetrics(this.metrics, space, t, cx)))
       .child(div().flex_1())
       .child(

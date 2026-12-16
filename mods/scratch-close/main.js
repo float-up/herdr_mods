@@ -62,15 +62,15 @@ export default class ScratchClose extends View {
       return;
     }
 
-    // Fast path: when no open scratch dialog is tracked in REGISTRY, only check if
-    // the currently focused terminal itself is a scratch terminal. Hidden background
-    // scratch terminals must never intercept `cmd-w` meant for normal tabs.
+    // Fast path: floating scratch terminals always have `focused().pane === null`.
+    // When no scratch dialog is tracked in REGISTRY and a regular tab pane is focused,
+    // skip the expensive multi-SSH `terminals()` FFI copy completely.
     const f = focused();
     const focusedAddr = f?.terminal ?? null;
     let targetAddr = null;
     if (focusedAddr && REGISTRY.has(focusedAddr)) {
       targetAddr = focusedAddr;
-    } else if (focusedAddr || REGISTRY.size > 0) {
+    } else if (REGISTRY.size > 0 || (focusedAddr && (f?.pane === null || f?.pane === undefined))) {
       const allTerms = terminals();
       if (focusedAddr && allTerms.some(t => t?.address === focusedAddr && t.labels?.[SCRATCH_LABEL_KEY] === SCRATCH_LABEL_VALUE)) {
         targetAddr = focusedAddr;
@@ -100,11 +100,17 @@ export default class ScratchClose extends View {
     }
 
     // Freeze the original tab: later focus changes must never close another tab.
-    const allSpaces = spaces();
-    const activeTabId = f?.tab ?? allSpaces.find(s => s.active)?.tabs?.find(t => t.active)?.id ?? null;
+    // Avoid calling `spaces()` unless `f.tab` is missing or the tab actually has agents.
+    let allSpaces = null;
+    let activeTabId = f?.tab ?? null;
+    if (!activeTabId) {
+      allSpaces = spaces();
+      activeTabId = allSpaces.find(s => s.active)?.tabs?.find(t => t.active)?.id ?? null;
+    }
     if (!activeTabId) return;
     const agentTab = isAgentTab(activeTabId, agents(), panes());
     if (agentTab) {
+      allSpaces ??= spaces();
       const tab = allSpaces.flatMap(s => s.tabs ?? []).find(t => t.id === activeTabId);
       openOverlay({
         mod: 'scratch-close', kind: 'dialog', modal: false, width: 440, height: 190,

@@ -34,7 +34,10 @@ class BenchPerfSuiteTests(unittest.TestCase):
             self.assertEqual(data["mods"]["errors"], {})
             self.assertIn("S11_scratch_hotpath_ffi", data["mods"]["scenarios"])
 
-            # Mutate a metric and confirm --compare computes exact delta
+            # Mutate metrics in both snapshots so --compare always verifies an exact -100.0% delta
+            before_snap = json.loads(p1.read_text(encoding="utf-8"))
+            before_snap["mods"]["scenarios"]["S11_scratch_hotpath_ffi"]["metrics"]["scratch_close_normal_shell_tab"]["terminals_ffi_per_cmd_w"] = 2
+            p1.write_text(json.dumps(before_snap), encoding="utf-8")
             modified = json.loads(p1.read_text(encoding="utf-8"))
             modified["mods"]["scenarios"]["S11_scratch_hotpath_ffi"]["metrics"]["scratch_close_normal_shell_tab"]["terminals_ffi_per_cmd_w"] = 0
             p2.write_text(json.dumps(modified), encoding="utf-8")

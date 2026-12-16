@@ -398,6 +398,9 @@ export default class SearchFiles extends View {
     this.draftsLoaded = false;
     this.cursorTimer = null;
     this.pollTimer = null;
+    this.inactiveSince = null;
+    this.tabWasHidden = false;
+    this.lastTreeFingerprint = '';
 
     // Blame view state
     this.blameMode = false;
@@ -439,8 +442,7 @@ export default class SearchFiles extends View {
       for (;;) this.handleCommand(await nextCommand(), cx);
     });
 
-    this.cursorTimer = cx.timer.every(160, cx => this.syncCursorLine(cx));
-    this.pollTimer = cx.timer.every(500, cx => this.pollTick(cx));
+    this.ensurePollTimer(cx);
 
     this.loadDraftStore(cx);
 
@@ -498,29 +500,29 @@ export default class SearchFiles extends View {
     }
   }
 
-  claimPaneId() {
-    const all = panes();
-    const liveIds = new Set(all.filter(p => p.mod === EDITOR_MOD).map(p => p.pane));
+  claimPaneId(all = null) {
+    const list = all ?? panes();
+    if (this.paneId && this.paneId !== this.excludePane) {
+      const fastLive = list.find(p => p.pane === this.paneId && p.mod === EDITOR_MOD);
+      if (fastLive) {
+        CLAIMED_PANES.set(this.paneId, this);
+        if (fastLive.tab) this.targetTab = fastLive.tab;
+        return this.paneId;
+      }
+    }
+    const liveIds = new Set(list.filter(p => p.mod === EDITOR_MOD).map(p => p.pane));
     for (const [id, owner] of [...CLAIMED_PANES.entries()]) {
       if (!liveIds.has(id) || owner?._closed) CLAIMED_PANES.delete(id);
-    }
-    if (this.paneId && this.paneId !== this.excludePane && liveIds.has(this.paneId)) {
-      CLAIMED_PANES.set(this.paneId, this);
-      const live = all.find(p => p.pane === this.paneId);
-      if (live?.tab) this.targetTab = live.tab;
-      return this.paneId;
     }
     this.paneId = null;
     const isEligible = p => p.mod === EDITOR_MOD
       && (!this.excludePane || p.pane !== this.excludePane)
       && (!this.sourceTab || p.tab !== this.sourceTab);
-    const unclaimed = all.filter(p => isEligible(p) && (!CLAIMED_PANES.has(p.pane) || CLAIMED_PANES.get(p.pane) === this));
-    // On mod hot-reload the old view may not have run close() yet; allow reclaiming a same-tab pane
-    // only for non-standalone panes bound to an explicit targetTab.
+    const unclaimed = list.filter(p => isEligible(p) && (!CLAIMED_PANES.has(p.pane) || CLAIMED_PANES.get(p.pane) === this));
     const candidates = unclaimed.length
       ? unclaimed
       : (!this.standaloneTab && this.targetTab
-        ? all.filter(p => isEligible(p) && p.tab === this.targetTab)
+        ? list.filter(p => isEligible(p) && p.tab === this.targetTab)
         : []);
     const match = candidates.find(p => this.targetTab && p.tab === this.targetTab && p.focused)
       ?? candidates.find(p => this.targetTab && p.tab === this.targetTab)
@@ -535,10 +537,45 @@ export default class SearchFiles extends View {
     return this.paneId;
   }
 
-  livePane() {
-    const id = this.paneId ?? this.claimPaneId();
+  livePane(all = null) {
+    const list = all ?? panes();
+    const id = this.paneId ?? this.claimPaneId(list);
     if (!id) return null;
-    return panes().find(p => p.pane === id) ?? null;
+    return list.find(p => p.pane === id) ?? null;
+  }
+
+  isTabVisible() {
+    if (!this.targetTab) return true;
+    const f = focused();
+    if (f?.tab) return f.tab === this.targetTab;
+    const activeSpace = spaces().find(s => s.active);
+    if (!activeSpace) return false;
+    return Boolean(activeSpace.tabs?.some(t => t.active && t.id === this.targetTab));
+  }
+
+  startCursorTimer(cx) {
+    if (this._closed || this.cursorTimer || this.blameMode || !cx?.timer || window()?.visible === false) return;
+    this.cursorTimer = cx.timer.every(160, cx => this.syncCursorLine(cx));
+  }
+
+  stopCursorTimer() {
+    if (!this.cursorTimer) return;
+    this.cursorTimer.cancel();
+    this.cursorTimer = null;
+  }
+
+  ensurePollTimer(cx, delayMs = 1000) {
+    if (this._closed || this.pollTimer || !cx?.timer || checking() || window()?.visible === false) return;
+    this.pollTimer = cx.timer.after(delayMs, cx => {
+      this.pollTimer = null;
+      this.pollTick(cx);
+    });
+  }
+
+  stopPollTimer() {
+    if (!this.pollTimer) return;
+    this.pollTimer.cancel();
+    this.pollTimer = null;
   }
 
   isPaneFocused() {
@@ -1192,14 +1229,44 @@ export default class SearchFiles extends View {
   }
 
   pollTick(cx) {
-    const visible = window()?.visible !== false;
-    const active = window()?.active !== false;
-    const refocused = active && this.windowActive === false;
+    if (this._closed) return;
+    const w = window();
+    const visible = w?.visible !== false;
+    if (!visible) {
+      this.windowActive = false;
+      this.stopCursorTimer();
+      this.stopPollTimer();
+      return;
+    }
+    if (!this.isTabVisible()) {
+      this.stopCursorTimer();
+      const now = Date.now();
+      this.inactiveSince ??= now;
+      this.tabWasHidden = true;
+      if (now - this.inactiveSince >= 60_000) {
+        this.stopTreeWatch();
+        this.fileWatch?.pending?.cancel();
+        this.fileWatch = null;
+        for (const buf of this.buffers) {
+          if (!buf.dirty && !buf.loading) this.dehydrateBuffer(buf);
+        }
+        // Stay completely idle once dehydrated; render(cx) wakes this pane when the tab is re-selected.
+        this.stopPollTimer();
+        return;
+      }
+      this.ensurePollTimer(cx, 10_000);
+      return;
+    }
+    this.inactiveSince = null;
+    const active = w?.active !== false;
+    const refocused = (active && this.windowActive === false) || this.tabWasHidden;
     this.windowActive = active;
+    this.tabWasHidden = false;
     if (this.treeOpen) {
       this.refreshTreeIfDue(cx, { visible, active, refocused });
     }
     this.syncActiveBufferIfDue(cx, { visible, active, refocused });
+    this.ensurePollTimer(cx, active ? 1000 : 2500);
   }
 
   refreshTreeIfDue(cx, winState = null) {
@@ -1582,6 +1649,16 @@ export default class SearchFiles extends View {
     prev.pending?.cancel();
   }
 
+  computeTreeFingerprint() {
+    const parts = [this.treeError ?? '', this.treeLimited ? '1' : '0'];
+    for (const [dir, list] of this.treeEntries) {
+      parts.push(`D:${dir}:${list.map(e => `${e.dir ? 1 : 0}${e.name}`).join(',')}`);
+    }
+    const markKeys = Object.keys(this.treeMarks || {}).sort();
+    for (const k of markKeys) parts.push(`M:${k}=${this.treeMarks[k]}`);
+    return parts.join('\n');
+  }
+
   watchTreeRoot(root, ctx, cx) {
     if (this._closed || !this.treeOpen || ctx.on || ctx.watch?.root === root) return;
     this.stopTreeWatch(ctx);
@@ -1593,6 +1670,11 @@ export default class SearchFiles extends View {
           watch.pending = watchFolder(root);
           const paths = await watch.pending;
           if (!this._closed && this.treeOpen && paths.length && ctx.watch === watch && this.isTreeContextCurrent(ctx)) {
+            const hasRelevant = paths.some(p => !String(p).includes('/.git/objects/'));
+            if (!hasRelevant) continue;
+            await cx.sleep(350);
+            if (this._closed || !this.treeOpen || ctx.watch !== watch || !this.isTreeContextCurrent(ctx)) break;
+            if (!this.isTabVisible()) continue;
             ctx.dirtyAt = Date.now() + 1;
             this.refreshTreeIfDue(cx);
           }
@@ -1655,6 +1737,7 @@ export default class SearchFiles extends View {
     this.treeLimited = false;
 
     cx.spawn(async cx => {
+      let changed = visiting || Boolean(revealPath);
       try {
         this.watchTreeRoot(ctx.root, ctx, cx);
         const dirtyAtListing = ctx.dirtyAt;
@@ -1668,12 +1751,15 @@ export default class SearchFiles extends View {
           cx.notify();
           this.scrollTreeToPath(revealPath, cx, revealSerial);
         }
-        const top = await exec('git', [...GIT_READ_FLAGS, 'rev-parse', '--show-toplevel'], { cwd: ctx.root, on: ctx.on }).catch(() => null);
-        if (!this.isTreeContextCurrent(ctx)) return;
+        if (ctx.gitRoot === undefined) {
+          const top = await exec('git', [...GIT_READ_FLAGS, 'rev-parse', '--show-toplevel'], { cwd: ctx.root, on: ctx.on }).catch(() => null);
+          if (!this.isTreeContextCurrent(ctx)) return;
+          ctx.gitRoot = top?.code === 0 ? top.stdout.trim() : null;
+        }
         const marks = {};
         let covered = dirtyAtListing;
-        if (top?.code === 0) {
-          const gitRoot = top.stdout.trim();
+        if (ctx.gitRoot) {
+          const gitRoot = ctx.gitRoot;
           const scan = await sharedRepoStatus(gitRoot, ctx.on, request, cx, () => this.treeContext === ctx, { exec, window });
           if (!scan || !this.isTreeContextCurrent(ctx)) return;
           const { status, started, pollAt, watchAt } = scan;
@@ -1689,17 +1775,27 @@ export default class SearchFiles extends View {
             }
           }
         } else {
-          ctx.watchAt = Date.now();
+          ctx.watchAt = Date.now() + 800;
         }
         if (!this.isTreeContextCurrent(ctx)) return;
         if (ctx.dirtyAt <= covered) ctx.dirtyAt = 0;
         this.treeMarks = marks;
         this.treeError = null;
+        const fp = this.computeTreeFingerprint();
+        if (fp !== this.lastTreeFingerprint) {
+          this.lastTreeFingerprint = fp;
+          changed = true;
+        }
       } catch (e) {
-        if (this.isTreeContextCurrent(ctx)) this.treeError = String(e);
+        if (this.isTreeContextCurrent(ctx)) {
+          this.treeError = String(e);
+          changed = true;
+        }
       } finally {
-        if (this.treeContext === ctx) this.treeLoading = false;
-        cx.notify();
+        if (this.treeContext === ctx) {
+          this.treeLoading = false;
+          if (changed) cx.notify();
+        }
       }
     });
   }
@@ -1808,7 +1904,16 @@ export default class SearchFiles extends View {
 
   rememberQuickOpen(request, path, on) {
     const entry = openedRecentFile(request, path, on);
-    if (entry) setShared(RECENT_FILES_KEY, rememberRecentFile(shared(RECENT_FILES_KEY), entry));
+    if (!entry) return;
+    const prev = shared(RECENT_FILES_KEY);
+    if (Array.isArray(prev) && prev.length > 0) {
+      const top = prev[0];
+      if (top && (top.on ?? null) === (entry.on ?? null) && top.space === entry.space
+        && top.root === entry.root && top.path === entry.path) {
+        return;
+      }
+    }
+    setShared(RECENT_FILES_KEY, rememberRecentFile(prev, entry));
   }
 
   openBuffer(req, cx) {
@@ -1961,6 +2066,8 @@ export default class SearchFiles extends View {
           syntax: editorSyntax(t),
         });
         buf.editor.on('change', (_ev, cx) => this.handleBufferEditorChange(buf, cx));
+        buf.editor.on('focus', (_ev, cx) => this.startCursorTimer(cx));
+        buf.editor.on('blur', () => this.stopCursorTimer());
         this.evictExcessHydratedBuffers();
         this.rememberQuickOpen(req, buf.path, buf.on);
 
@@ -2354,8 +2461,10 @@ export default class SearchFiles extends View {
   }
 
   syncCursorLine(cx) {
-    if (window()?.visible === false) return;
-    if (!this.isPaneFocused()) return;
+    if (window()?.visible === false || !this.isPaneFocused() || this.blameMode) {
+      this.stopCursorTimer();
+      return;
+    }
     if (this.findCenterTimer) return;
     const buf = this.activeBuffer();
     if (!buf || !buf.editor || this.blameMode) return;
@@ -3393,8 +3502,18 @@ export default class SearchFiles extends View {
 
   render(cx) {
     if (checking()) return div().child('Code Editor & Explorer');
+    const visible = window()?.visible !== false;
+    if (visible) {
+      if (this.tabWasHidden && this.isTabVisible()) {
+        this.stopPollTimer();
+        this.ensurePollTimer(cx, 50);
+      } else if (!this.pollTimer) {
+        this.ensurePollTimer(cx, 1000);
+      }
+    }
+    const allPanes = panes();
     const hadPane = Boolean(this.paneId);
-    this.claimPaneId();
+    this.claimPaneId(allPanes);
     if (!hadPane && this.paneId) {
       cx.timer.after(0, () => this.syncPaneTitle());
     }
@@ -3406,8 +3525,11 @@ export default class SearchFiles extends View {
     const font = cfg.font_family ?? 'JetBrains Mono';
     const fontSize = Math.min(14, Math.max(11, Number(cfg.font_size) || 12));
     const buf = this.activeBuffer();
-    const live = this.livePane();
-    const siblingCount = live ? panes().filter(x => x.tab === live.tab).length : 0;
+    if (visible && buf && buf.text === null && !buf.loading && !buf.error && this.isTabVisible()) {
+      this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: false }, cx);
+    }
+    const live = this.livePane(allPanes);
+    const siblingCount = live ? allPanes.filter(x => x.tab === live.tab).length : 0;
 
     const totalW = this.width ?? 760;
     const totalH = this.height ?? 720;

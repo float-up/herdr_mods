@@ -44,6 +44,18 @@ import { sessionLabel } from "./names.js";
 import { folderDisplayName } from "./tab-label.js";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
+const TRANSIENT_BUS_KEY = Symbol.for("herdr.doneInbox.transientBus.v1");
+
+function pushTransientInMemory(toast, now) {
+  let bus = globalThis[TRANSIENT_BUS_KEY];
+  if (!bus) {
+    bus = { items: [], waiters: new Set() };
+    globalThis[TRANSIENT_BUS_KEY] = bus;
+  }
+  bus.items = pushTransientToast(bus.items, toast, now);
+  for (const resolve of bus.waiters) resolve();
+  bus.waiters.clear();
+}
 
 export default class SystemToast extends View {
   init(_props, cx) {
@@ -51,26 +63,41 @@ export default class SystemToast extends View {
     this.forwarding = false;
     this.dispatched = false;
     this.routedToInbox = false;
+    this.routingChecked = false;
     this.suppressedByInbox = false;
+    this._cachedResolved = null;
+    this._cachedContext = null;
     this.maybeRouteToInbox(cx);
     this.maybeForwardToSystem(cx);
   }
 
-  resolvedProps() {
+  resolveOnce() {
+    if (this._cachedResolved) return this._cachedResolved;
     const raw = props() ?? {};
-    if (checking()) return raw;
+    if (checking()) {
+      this._cachedResolved = raw;
+      return raw;
+    }
+    // Fast-exit BEFORE crossing FFI for agents/terminals/panes/spaces on copy or login toasts.
+    if (parseLoginToast(raw.body) || (typeof raw.title === "string" && raw.title.startsWith("已复制"))) {
+      this._cachedResolved = raw;
+      return raw;
+    }
     try {
-      return enrichNotificationProps(raw, {
+      const ctx = {
         agents: agents(),
         terminals: terminals(),
         panes: panes(),
         spaces: spaces(),
         sessionLabel,
         folderDisplayName,
-      });
+      };
+      this._cachedContext = ctx;
+      this._cachedResolved = enrichNotificationProps(raw, ctx);
     } catch {
-      return raw;
+      this._cachedResolved = raw;
     }
+    return this._cachedResolved;
   }
 
   dismissSelf(raw, cx) {
@@ -83,9 +110,10 @@ export default class SystemToast extends View {
   }
 
   maybeRouteToInbox(cx) {
-    if (this.routedToInbox || checking()) return false;
+    if (this.routingChecked || this.routedToInbox || checking()) return false;
+    this.routingChecked = true;
     const raw = props() ?? {};
-    const resolved = this.resolvedProps();
+    const resolved = this.resolveOnce();
     const win = window();
     const inboxMounted = hasFloatingMod(layout(), "done-inbox");
     const finished = isAgentFinishedNotification(raw, resolved);
@@ -93,18 +121,14 @@ export default class SystemToast extends View {
     if (finished) {
       this.routedToInbox = true;
       try {
-        const item = buildInboxItemFromNotification(
-          raw,
-          resolved,
-          {
-            agents: agents(),
-            terminals: terminals(),
-            panes: panes(),
-            spaces: spaces(),
-            sessionLabel,
-          },
-          Date.now(),
-        );
+        const ctx = this._cachedContext ?? {
+          agents: agents(),
+          terminals: terminals(),
+          panes: panes(),
+          spaces: spaces(),
+          sessionLabel,
+        };
+        const item = buildInboxItemFromNotification(raw, resolved, ctx, Date.now());
         const res = upsertInboxItem(
           shared(DONE_INBOX_ITEMS_KEY),
           shared(DONE_INBOX_SEEN_KEY),
@@ -124,7 +148,7 @@ export default class SystemToast extends View {
     }
 
     // Non-completion transient toast while the bottom-right done-inbox deck is visible:
-    // dock it cleanly ABOVE the deck so it never overlaps the persistent cards.
+    // dock it cleanly ABOVE the deck via in-VM transient bus (zero shared.json writes).
     if (!shouldUseSystemNotification(win) && inboxMounted) {
       const deckItems = normalizeStoredItems(shared(DONE_INBOX_ITEMS_KEY));
       if (deckItems.length > 0) {
@@ -132,8 +156,7 @@ export default class SystemToast extends View {
         try {
           const now = Date.now();
           const toast = buildTransientToast(raw, resolved, now);
-          const next = pushTransientToast(shared(DONE_INBOX_TRANSIENT_KEY), toast, now);
-          setShared(DONE_INBOX_TRANSIENT_KEY, next);
+          pushTransientInMemory(toast, now);
           this.dismissSelf(raw, cx);
           return true;
         } catch {
@@ -150,7 +173,7 @@ export default class SystemToast extends View {
     const win = window();
     if (!shouldUseSystemNotification(win)) return false;
 
-    const p = this.resolvedProps();
+    const p = this.resolveOnce();
     this.dispatched = true;
     this.forwarding = true;
     const homeDir = home();
@@ -165,13 +188,16 @@ export default class SystemToast extends View {
   }
 
   render(cx) {
-    this.maybeRouteToInbox(cx);
+    if (this.suppressedByInbox || this.forwarding) {
+      return div();
+    }
+    if (!this.routingChecked) this.maybeRouteToInbox(cx);
     if (this.suppressedByInbox || this.forwarding || this.maybeForwardToSystem(cx)) {
       return div();
     }
 
     const t = theme();
-    const p = this.resolvedProps();
+    const p = this.resolveOnce();
     const login = parseLoginToast(p.body);
     const command = login ? login.command : null;
     const text = (value) => p.fitHeight

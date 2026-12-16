@@ -10,12 +10,48 @@ def patch_agents(source):
     )
     edits = [
         (
+            'import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";',
+            'import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, checking, window, layout } from "herdr";',
+        ),
+        (
             '    this.folded = new Set();\n',
             '''    this.folded = new Set();
     this.dragGroup = null;
     this.dragGroupOver = null;
     this.dragGroupMoved = false;
+    this._ageTimer = null;
+    this._lastAgentOrderKey = null;
 ''',
+        ),
+        (
+            '''    cx.timer.every(30000, (cx) => cx.notify());
+  }''',
+            '''    if (!checking()) this.armAgeTimer(cx);
+  }
+
+  armAgeTimer(cx) {
+    if (this._ageTimer || checking() || window()?.visible === false) return;
+    const tick = (cx) => {
+      this._ageTimer = null;
+      if (window()?.visible === false) return;
+      if (agents().length) cx.notify();
+      this._ageTimer = cx.timer.after(30000, tick);
+    };
+    this._ageTimer = cx.timer.after(30000, tick);
+  }''',
+        ),
+        (
+            '  migratePins(all) {\n',
+            '  migratePins(all) {\n    if (!this.pendingPins.length) return;\n',
+        ),
+        (
+            '''  render(cx) {
+    const t = theme();
+    if (props()?.sortMenu) return this.sortMenu(t);''',
+            '''  render(cx) {
+    const t = theme();
+    if (props()?.sortMenu) return this.sortMenu(t);
+    this.armAgeTimer(cx);''',
         ),
         (
             '''function icon(p, size, color) {
@@ -91,15 +127,28 @@ def patch_agents(source):
         bucket.push(k);
       }
     }
+    const treeByAddr = new Map();
+    const getTree = (addr) => {
+      let subs = treeByAddr.get(addr);
+      if (!subs) {
+        subs = this.tree(liveKidsByParent, addr);
+        treeByAddr.set(addr, subs);
+      }
+      return subs;
+    };
     this.migratePins(all);''',
         ),
         (
             'const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));',
-            'const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(liveKidsByParent, a.address).map((s) => s.t.address)));',
+            'const nested = new Set(collapsed ? [] : list.flatMap((a) => getTree(a.address).map((s) => s.t.address)));',
         ),
         (
             'const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));',
-            'const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(liveKidsByParent, a.address).map((s) => kidRank(s.t)))]));',
+            'const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...getTree(a.address).map((s) => kidRank(s.t)))]));',
+        ),
+        (
+            '    setAgentOrder(list.map((a) => a.address));\n',
+            '',
         ),
         (
             '  subRow(t, s, shown, compact) {',
@@ -169,7 +218,7 @@ def patch_agents(source):
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };''',
             '''    const withKids = (a, i, groupSpace = null) => {
-      const subs = collapsed ? [] : this.tree(liveKidsByParent, a.address);
+      const subs = collapsed ? [] : getTree(a.address);
       const r = row(a, i, subs, groupSpace);
       if (this.folded.has(a.address)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, groupSpace))];
@@ -180,9 +229,20 @@ def patch_agents(source):
             '    const row = (a, i, subs = [], groupSpace = null) => {',
         ),
         (
-            '''        .on_click(() => run("pane.focus", { pane: a.pane }))
+            '''        .on_hover((on, cx) => {
+          if (on) this.hovered = a.address;
+          else if (this.hovered === a.address) this.hovered = null;
+          cx.notify();
+        })
+        .on_click(() => run("pane.focus", { pane: a.pane }))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)''',
-            '''        .on_mouse_move((_e, cx) => {
+            '''        .on_hover((on, cx) => {
+          const next = on ? a.address : (this.hovered === a.address ? null : this.hovered);
+          if (next === this.hovered) return;
+          this.hovered = next;
+          cx.notify();
+        })
+        .on_mouse_move((_e, cx) => {
           if (groupSpace && this.dragGroup !== null && this.dragGroupOver !== groupSpace) {
             this.dragGroupOver = groupSpace;
             this.dragGroupMoved = true;
@@ -199,11 +259,22 @@ def patch_agents(source):
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)''',
         ),
         (
-            '    const label = (a) => labels.get(a.address);',
+            '''    const label = (a) => labels.get(a.address);
+    const detail = new Map(list.map(a => [a.address, /^\\d+$/.test(label(a)) ? null : label(a)]));
+    const seen = {};
+    for (const a of list) { const k = `${a.space_name}\\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
+    for (const a of list) {
+      if (detail.get(a.address) == null && seen[`${a.space_name}\\u0000`] > 1) detail.set(a.address, label(a));
+    }''',
             '''    const raw = new Map(all.map(item => [item.address, item]));
     this.sessionTitles ??= new Map();
     for (const addr of this.sessionTitles.keys()) if (!raw.has(addr)) this.sessionTitles.delete(addr);
-    const label = (a) => sessionLabel(a, raw.get(a.address), labels.get(a.address), this.sessionTitles);''',
+    const label = (a) => sessionLabel(a, raw.get(a.address), labels.get(a.address), this.sessionTitles);
+    const machineAliases = shared("machine.aliases");''',
+        ),
+        (
+            '      const more = detail.get(a.address);',
+            '      const more = null;',
         ),
         (
             'const name = full ? a.space_name || label(a) : more ?? (/^\\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));',
@@ -219,7 +290,7 @@ def patch_agents(source):
         ),
         (
             '.when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))',
-            '.tooltip([name, a.space_name, machine ? machineDisplayName(machine, shared("machine.aliases")) : null].filter(Boolean).join(" · "))',
+            '.tooltip([name, a.space_name, machine ? machineDisplayName(machine, machineAliases) : null].filter(Boolean).join(" · "))',
         ),
         (
             '.when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))',
@@ -285,7 +356,12 @@ def patch_agents(source):
     this.finishGroupDrag = finishGroupDrag;
     if (!byPriority) {
       list = groups.flatMap((g) => g.members);
-      setAgentOrder(list.map((a) => a.address));
+    }
+    const nextOrder = list.map((a) => a.address);
+    const nextOrderKey = nextOrder.join("\\0");
+    if (nextOrderKey !== this._lastAgentOrderKey) {
+      this._lastAgentOrderKey = nextOrderKey;
+      setAgentOrder(nextOrder);
     }''',
         ),
         (
@@ -454,6 +530,27 @@ def patch_agents(source):
         (
             '.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows))',
             '.child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(8).overflow_y_scrollbar().mode("always").on_mouse_up("left", (_e, cx) => { if (this.dragGroup !== null) this.finishGroupDrag?.(this.dragGroupOver, cx); }).on_window_mouse_up("left", (_e, cx) => { if (this.dragGroup === null) return; cx.timer.after(0, (cx) => { if (this.dragGroup === null) return; this.dragGroup = null; this.dragGroupOver = null; this.dragGroupMoved = false; cx.notify(); }); }).children(rows))',
+        ),
+        (
+            '''                .on_click(toggleSidebar)
+                .child("»"),
+            ),
+        ),
+      );
+  }
+}''',
+            '''                .on_click(toggleSidebar)
+                .child("»"),
+            ),
+        ),
+      );
+  }
+
+  close() {
+    try { this._ageTimer?.cancel?.(); } catch {}
+    this._ageTimer = null;
+  }
+}''',
         ),
     ]
     for before, after in edits:

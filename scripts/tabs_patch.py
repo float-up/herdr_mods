@@ -13,16 +13,36 @@ def patch_tabs(source):
     init_before = '  init() {\n'
     init_after = (
         '  init(_props, cx) {\n'
-        '    startTerminalOpenWatcher(cx);\n'
-        '    startModsUpdateWatcher(cx);\n'
+        '    this._openWatcher = startTerminalOpenWatcher(cx);\n'
+        '    this._updateWatcher = startModsUpdateWatcher(cx);\n'
         '    this.copyToast = createCopyToastWatcher();\n'
+        '    this._wasHidden = false;\n'
     )
     if source.count(init_before) != 1:
         raise ValueError('Installed Tabs version is incompatible with terminal open-file watcher: ' + init_before.strip())
     source = source.replace(init_before, init_after, 1)
 
+    # Neutralize upstream syncPanel() so switching spaces never auto-shows the hidden
+    # official `files`/`changes` panel (which would keep 500ms/10s polling zombies alive).
+    sync_before = '  syncPanel(space, panel, body, enabled) {\n'
+    if source.count(sync_before) == 1:
+        source = source.replace(sync_before, '  syncPanel() {\n    return;\n  }\n  _legacySyncPanel(space, panel, body, enabled) {\n', 1)
+
     render_before = '  render() {\n'
-    render_after = '  render(cx) {\n    consumeTerminalOpenRequests(cx);\n'
+    render_after = (
+        '  close() {\n'
+        '    this._openWatcher?.cancel();\n'
+        '    this._openWatcher = null;\n'
+        '    this._updateWatcher?.cancel();\n'
+        '    this._updateWatcher = null;\n'
+        '    try { this.scroll?.release?.(); } catch {}\n'
+        '    this.scroll = null;\n'
+        '  }\n\n'
+        '  render(cx) {\n'
+        '    const _vis = window()?.visible !== false;\n'
+        '    if (_vis && this._wasHidden) { this._wasHidden = false; consumeTerminalOpenRequests(cx, { force: true }); }\n'
+        '    else if (!_vis) { this._wasHidden = true; }\n'
+    )
     if source.count(render_before) != 1:
         raise ValueError('Installed Tabs version is incompatible with terminal open-file listener: ' + render_before.strip())
     source = source.replace(render_before, render_after, 1)

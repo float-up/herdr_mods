@@ -6,6 +6,7 @@ import {
   CLIPBOARD_CHECK_DELAYS_MS,
   DOUBLE_CLICK_BASELINE_WINDOW_MS,
   canShowCopyToast,
+  clipboardFingerprint,
   detectCopiedText,
   formatCopyToast,
   isPointInsideBounds,
@@ -24,6 +25,7 @@ function safeReadClipboard(cx) {
 }
 
 export function createCopyToastWatcher() {
+  const isChecking = checking();
   let press = {
     active: false,
     startX: 0,
@@ -66,15 +68,17 @@ export function createCopyToastWatcher() {
 
   return {
     onMouseDownOut(event, cx) {
-      if (checking() || event?.button !== 'left') return;
+      if (isChecking || event?.button !== 'left') return;
+      const focus = focused();
+      if (!focus?.terminal) return;
       const now = Date.now();
       const clickCount = Number(event?.click_count ?? 1);
-      const currentClipboard = safeReadClipboard(cx);
-      let baseline = currentClipboard;
+      const currentFp = clipboardFingerprint(safeReadClipboard(cx));
+      let baseline = currentFp;
       if (clickCount >= 2 && now - lastSingleAt <= DOUBLE_CLICK_BASELINE_WINDOW_MS) {
         baseline = lastSingleBaseline;
       } else {
-        lastSingleBaseline = currentClipboard;
+        lastSingleBaseline = currentFp;
         lastSingleAt = now;
       }
       press = {
@@ -85,12 +89,13 @@ export function createCopyToastWatcher() {
         clickCount,
         shift: Boolean(event?.modifiers?.shift),
         baseline,
-        startSelection: selectionKey(focused()?.selection),
+        startSelection: selectionKey(focus?.selection),
       };
     },
 
     onWindowMouseMove(event, cx) {
-      if (checking()) return;
+      // Zero FFI fast-exit during normal pointer movement (60-120Hz).
+      if (isChecking) return;
       if (event?.pressed_button !== 'left') {
         if (press.active) resetPress();
         return;
@@ -99,6 +104,8 @@ export function createCopyToastWatcher() {
       const y = event?.position?.y ?? 0;
       if (!press.active) {
         if (isPointInsideBounds(event?.local_position, event?.bounds)) return;
+        const focus = focused();
+        if (!focus?.terminal) return;
         press = {
           active: true,
           startX: x,
@@ -106,8 +113,8 @@ export function createCopyToastWatcher() {
           moved: false,
           clickCount: 1,
           shift: Boolean(event?.modifiers?.shift),
-          baseline: safeReadClipboard(cx),
-          startSelection: selectionKey(focused()?.selection),
+          baseline: clipboardFingerprint(safeReadClipboard(cx)),
+          startSelection: selectionKey(focus?.selection),
         };
         return;
       }
@@ -117,7 +124,7 @@ export function createCopyToastWatcher() {
     },
 
     onWindowMouseUp(event, cx) {
-      if (checking()) return;
+      if (isChecking) return;
       const snapshot = press;
       resetPress();
       if (!snapshot.active) return;
@@ -127,7 +134,8 @@ export function createCopyToastWatcher() {
       if (!canShowCopyToast(win, focus)) return;
 
       if (!isSelectionReleaseGesture(snapshot, event)) {
-        lastSingleBaseline = safeReadClipboard(cx);
+        // Baseline was already captured on mouse-down; avoid redundant NSPasteboard IPC on plain clicks.
+        lastSingleBaseline = snapshot.baseline;
         lastSingleAt = Date.now();
         return;
       }
@@ -145,14 +153,19 @@ export function createCopyToastWatcher() {
         startSelection,
       });
       if (immediate !== null) {
-        lastSingleBaseline = immediate;
+        lastSingleBaseline = clipboardFingerprint(immediate);
         lastSingleAt = Date.now();
         showToast(immediate);
         return;
       }
 
+      // Only remote SSH terminals (machine/tN) or tmux/TUI apps need delayed OSC 52 checks.
+      const delays = String(focus?.terminal ?? '').includes('/')
+        ? CLIPBOARD_CHECK_DELAYS_MS
+        : CLIPBOARD_CHECK_DELAYS_MS.slice(0, 2);
+
       cx.spawn(async (asyncCx) => {
-        for (const delayMs of CLIPBOARD_CHECK_DELAYS_MS) {
+        for (const delayMs of delays) {
           await asyncCx.sleep(delayMs);
           if (seq !== checkSeq) return;
           const liveWin = window();
@@ -165,7 +178,7 @@ export function createCopyToastWatcher() {
             startSelection,
           });
           if (copied !== null) {
-            lastSingleBaseline = copied;
+            lastSingleBaseline = clipboardFingerprint(copied);
             lastSingleAt = Date.now();
             showToast(copied);
             return;

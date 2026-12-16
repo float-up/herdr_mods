@@ -44,7 +44,7 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("finishMachineDrag", patched)
         self.assertIn("on_window_mouse_up", patched)
         self.assertIn("buildTabCwds", patched)
-        self.assertIn("const minInterval = fast ? 0 : (visible ? 1200 : 4000);", patched)
+        self.assertIn("this.armTimers(cx);", patched)
         self.assertIn("if (changed) cx.notify();", patched)
 
     def test_patch_agents_adds_space_group_dividers_and_aligns_font_size(self):
@@ -61,12 +61,14 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn('bg(t.dim + "48")', patched)
         self.assertIn(".text_size(12.5)", patched)
         self.assertIn("icon(a.program, 15, t.foreground)", patched)
-        self.assertIn('machineDisplayName(machine, shared("machine.aliases"))', patched)
+        self.assertIn('const machineAliases = shared("machine.aliases");', patched)
+        self.assertIn("machineDisplayName(machine, machineAliases)", patched)
         self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, (g) => g.space)", patched)
         self.assertIn("finishGroupDrag", patched)
         self.assertIn("on_window_mouse_up", patched)
         self.assertIn("const liveKidsByParent = new Map();", patched)
-        self.assertIn("this.tree(liveKidsByParent, a.address)", patched)
+        self.assertIn("this.tree(liveKidsByParent, addr)", patched)
+        self.assertIn("getTree(a.address)", patched)
 
     def test_patch_chrome_refines_sidebar_brand_and_footer(self):
         upstream = HERDR_HOME / "mods/workspace-chrome/main.js"
@@ -161,7 +163,8 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn('.child("Shortcuts")', patched)
         self.assertIn("shortcutsHelp: true", patched)
         self.assertIn("renderShortcutsDialog", patched)
-        self.assertIn('machineDisplayName(space?.machine, shared("machine.aliases"))', patched)
+        self.assertIn('const machineAliases = shared("machine.aliases");', patched)
+        self.assertIn("machineDisplayName(space?.machine, machineAliases)", patched)
         self.assertNotIn("const list = agents();", patched)
 
     def test_patch_tabs_snapshots_panes_once_per_render(self):
@@ -195,8 +198,8 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn('mod: "sheet-side-aliases"', patched_main)
         self.assertIn("renameMachineDialog", patched_spaces)
         self.assertIn("machineDisplayName(m, aliases)", patched_spaces)
-        self.assertIn("machineDisplayName(name, readMachineAliases())", patched_menus)
-        self.assertIn("machineDisplayName(machine, readMachineAliases())", patched_agents)
+        self.assertIn("machineDisplayName(name, aliases)", patched_menus)
+        self.assertIn("machineDisplayName(machine, aliases ?? readMachineAliases())", patched_agents)
         self.assertIn("applyOrder([null, ...remote], savedMachineOrder, machineOrderKey)", patched_spaces)
         self.assertIn("finishMachineDrag", patched_spaces)
         self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, g => g.space)", patched_agents)
