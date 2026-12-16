@@ -28,10 +28,16 @@ let mockGpuiTheme = {
   radius: { md: 6 },
 };
 const setThemeCalls = [];
+const mockShared = new Map();
 const vmSandbox = {
   View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, findSpotlightMutedColor,
   buildLineOffsets, offsetToLine, splitFilePath,
   checking: () => false,
+  shared: key => (mockShared.has(key) ? mockShared.get(key) : null),
+  setShared: (key, value) => {
+    if (value === null || value === undefined) mockShared.delete(key);
+    else mockShared.set(key, value);
+  },
   theme: () => mockHerdrTheme,
   set_theme: next => {
     setThemeCalls.push(JSON.parse(JSON.stringify(next)));

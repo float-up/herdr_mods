@@ -44,7 +44,7 @@ import {
 } from './git-info.js';
 import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
 import {
-  EDITOR_MOD, OPEN_REQUEST_KEY, editorToken, normalizeAbsPath, parentDirOf, baseNameOf,
+  EDITOR_MOD, OPEN_REQUEST_KEY, EDITOR_ROOTS_KEY, editorToken, normalizeAbsPath, parentDirOf, baseNameOf,
 } from './editor-router.js';
 import {
   PER_FOLDER_LIMIT, TOTAL_ENTRIES_LIMIT, under, relativeToRoot,
@@ -649,7 +649,27 @@ export default class SearchFiles extends View {
     this.scheduleDraftFlush(cx);
   }
 
+  syncRootContext() {
+    if (checking()) return;
+    const live = this.livePane();
+    if (!live || live.pane === this.excludePane || !this.root) return;
+    const pane = live.pane;
+    const on = this.on ?? null;
+    const prev = shared(EDITOR_ROOTS_KEY);
+    const map = prev && typeof prev === 'object' ? prev : {};
+    const cur = map[pane];
+    if (cur && cur.root === this.root && (cur.on ?? null) === on) return;
+    const liveIds = new Set(panes().filter(p => p.mod === EDITOR_MOD).map(p => p.pane));
+    const next = {};
+    for (const [id, entry] of Object.entries(map)) {
+      if (liveIds.has(id) && entry && typeof entry.root === 'string') next[id] = entry;
+    }
+    next[pane] = { root: this.root, on };
+    setShared(EDITOR_ROOTS_KEY, next);
+  }
+
   syncPaneTitle() {
+    this.syncRootContext();
     const live = this.livePane();
     if (!live || live.pane === this.excludePane) return;
     const pane = live.pane;
@@ -905,6 +925,14 @@ export default class SearchFiles extends View {
       else this.saveSpaceSession(this.targetSpace);
     }
     if (this.paneId && CLAIMED_PANES.get(this.paneId) === this) CLAIMED_PANES.delete(this.paneId);
+    if (this.paneId && !checking()) {
+      const prev = shared(EDITOR_ROOTS_KEY);
+      if (prev && typeof prev === 'object' && Object.prototype.hasOwnProperty.call(prev, this.paneId)) {
+        const next = { ...prev };
+        delete next[this.paneId];
+        setShared(EDITOR_ROOTS_KEY, Object.keys(next).length ? next : null);
+      }
+    }
     this.findHistory?.remember(this.findQuery);
     this.findHistoryTimer?.cancel();
     this.cancelFindSearch();
@@ -1435,6 +1463,7 @@ export default class SearchFiles extends View {
     if (!sameMachine || ancestors === null) {
       this.on = buf.on ?? null;
       this.root = normalizeAbsPath(parentDirOf(buf.path) || '/');
+      this.syncRootContext();
       this.refreshTree(cx, true, { revealPath: buf.path });
       return;
     }

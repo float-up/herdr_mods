@@ -3,6 +3,7 @@
 
 export const EDITOR_MOD = 'code-search-files';
 export const OPEN_REQUEST_KEY = 'code-search.open-file';
+export const EDITOR_ROOTS_KEY = 'code-search-files.roots';
 
 export function editorToken() {
   return Array.from({ length: 4 }, () => Math.floor(Math.random() * 0x100000000)
