@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import * as find from '../mods/code-search-files/find.js';
-import { buildLineOffsets, offsetToLine, splitFilePath } from '../mods/code-search-files/git-info.js';
+import {
+  GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES,
+  buildLineOffsets, offsetToLine, splitFilePath, parseCommitInfo,
+} from '../mods/code-search-files/git-info.js';
 import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
 import * as drafts from '../mods/code-search-files/drafts.js';
@@ -14,6 +20,10 @@ const {
   watchBatchMatchesFile,
   remapCursorRange,
   classifyDiskChange,
+  resolvePathFromBase,
+  parseGitDirOutput,
+  formatGitHeadSig,
+  readLocalGitHeadSig,
   probeRemoteFileStat,
 } = fileSync;
 
@@ -121,7 +131,8 @@ const mainSource = readFileSync(new URL('../mods/code-search-files/main.js', imp
 function createHarness({ readTextFile, exec, watchFolder, windowState = { visible: true, active: true } }) {
   const sandbox = {
     View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, findSpotlightMutedColor,
-    buildLineOffsets, offsetToLine, splitFilePath,
+    GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES,
+    buildLineOffsets, offsetToLine, splitFilePath, parseCommitInfo,
     checking: () => false,
     theme: () => ({ background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted: '#b2bacb' }),
     settings: () => ({ font_size: 12 }),
@@ -174,6 +185,8 @@ function createHarness({ readTextFile, exec, watchFolder, windowState = { visibl
     updateDraftFor() {},
     recomputeFind() {},
     loadFullBlame() {},
+    loadSingleLineBlame() {},
+    scheduleReviewLookup() {},
   });
   return {
     view,
@@ -235,7 +248,16 @@ function makeBuffer(overrides = {}) {
     changeDebounceTimer: null,
     recoverableDraft: null,
     inGitRepo: false,
+    gitCommit: null,
+    gitDir: null,
+    gitCommonDir: null,
+    gitHeadSig: null,
+    gitHeadStale: false,
+    gitHeadCheckInFlight: false,
+    nextGitHeadCheckAt: 0,
+    gitRefreshInFlight: false,
     blameData: null,
+    blameFallbackSingle: false,
     ...overrides,
   };
   return { buf, getFocusCalls: () => focusCalls, setEditorValue: v => { editorValue = v; } };
@@ -346,4 +368,205 @@ test('Window refocus triggers immediate external sync check', async () => {
   await h.flush();
   assert.equal(reads, 1);
   assert.equal(buf.text, 'line1\nrefocused\nline3\n');
+});
+
+test('Git dir/HEAD helpers resolve worktrees, loose refs, packed refs, and detached HEAD with zero subprocesses', async () => {
+  assert.equal(resolvePathFromBase('/repo/src/sub', '../../.git'), '/repo/.git');
+  assert.equal(resolvePathFromBase('/repo', '.git'), '/repo/.git');
+  assert.deepEqual(
+    parseGitDirOutput('/repo/.git/worktrees/wt1\n/repo/.git\n', '/repo-wt1/src'),
+    { gitDir: '/repo/.git/worktrees/wt1', gitCommonDir: '/repo/.git' },
+  );
+  assert.equal(formatGitHeadSig('ref: refs/heads/main\n', 'abc1234\n'), 'ref:refs/heads/main:abc1234');
+  assert.equal(formatGitHeadSig('ref: refs/heads/main\n', null), 'ref:refs/heads/main:?');
+  assert.equal(formatGitHeadSig('deadbeef0123456789\n', null), 'detached:deadbeef0123456789');
+
+  const files = new Map([
+    ['/repo/.git/worktrees/wt1/HEAD', 'ref: refs/heads/feat/x\n'],
+    ['/repo/.git/refs/heads/feat/x', '1111222233334444555566667777888899990000\n'],
+  ]);
+  const sig = await readLocalGitHeadSig('/repo/.git/worktrees/wt1', '/repo/.git', {
+    readTextFile: async p => files.get(p) ?? null,
+  });
+  assert.equal(sig, 'ref:refs/heads/feat/x:1111222233334444555566667777888899990000');
+
+  // Remote probe piggybacks GIT line without extra SSH execs
+  const remoteRes = await probeRemoteFileStat('/repo/a.txt', 'dev', {
+    gitDir: '/repo/.git',
+    gitCommonDir: '/repo/.git',
+    exec: async (_cmd, args) => {
+      assert.equal(args[args.length - 2], '/repo/.git');
+      return { code: 0, stdout: 'OK 1700000001 42 999\nGIT ref:refs/heads/main:aaaa1111\n' };
+    },
+  });
+  assert.deepEqual(remoteRes, {
+    kind: 'stat',
+    sig: '1700000001 42 999',
+    gitSig: 'ref:refs/heads/main:aaaa1111',
+  });
+});
+
+test('Local Git HEAD change refreshes blame only when this file commit changed, with zero subprocesses while idle', async () => {
+  let headSha = '1111111111111111111111111111111111111111';
+  let fileCommitOut = '1111111111111111111111111111111111111111\x1fAlice\x1f1m\x1finit\n';
+  let gitExecCalls = 0;
+  let fullBlameCalls = 0;
+  const h = createHarness({
+    readTextFile: async p => {
+      if (p === '/repo/.git/HEAD') return 'ref: refs/heads/main\n';
+      if (p === '/repo/.git/refs/heads/main') return `${headSha}\n`;
+      return null;
+    },
+    exec: async () => {
+      gitExecCalls++;
+      return { code: 0, stdout: fileCommitOut, stderr: '' };
+    },
+  });
+  h.view.loadFullBlame = () => { fullBlameCalls++; };
+  const { buf } = makeBuffer({
+    inGitRepo: true,
+    gitDir: '/repo/.git',
+    gitCommonDir: '/repo/.git',
+    gitHeadSig: `ref:refs/heads/main:${headSha}`,
+    gitCommit: parseCommitInfo(fileCommitOut),
+  });
+  h.view.buffers.push(buf);
+  h.view.activeBufferId = buf.id;
+
+  // 1. Idle (HEAD unchanged) -> 0 git subprocesses, 0 blame reloads
+  h.view.checkLocalGitHead(buf, h.cx);
+  await h.flush();
+  assert.equal(gitExecCalls, 0);
+  assert.equal(fullBlameCalls, 0);
+
+  // 2. Unrelated commit (HEAD changes, but git log -n 1 for this file still returns old SHA) -> 0 blame reloads
+  headSha = '2222222222222222222222222222222222222222';
+  h.view.checkLocalGitHead(buf, h.cx);
+  await h.flush();
+  assert.equal(gitExecCalls, 1);
+  assert.equal(fullBlameCalls, 0);
+
+  // 3. Commit touching this file -> updates buf.gitCommit and reloads blame
+  headSha = '3333333333333333333333333333333333333333';
+  fileCommitOut = '3333333333333333333333333333333333333333\x1fAlice\x1fjust now\x1ffix a.txt\n';
+  h.view.checkLocalGitHead(buf, h.cx);
+  await h.flush();
+  assert.equal(gitExecCalls, 2);
+  assert.equal(fullBlameCalls, 1);
+  assert.equal(buf.gitCommit.sha, '3333333333333333333333333333333333333333');
+});
+
+test('Remote SSH buffer refreshes git blame on commit even when file stat is unchanged', async () => {
+  const statSig = '1700000001 2026-12-15 10:00:01.000 +0800 18 1234';
+  let reads = 0;
+  let fullBlameCalls = 0;
+  const h = createHarness({
+    readTextFile: async () => { reads++; return 'line1\nline2\nline3\n'; },
+    exec: async (cmd) => {
+      if (cmd === 'sh') {
+        return { code: 0, stdout: `OK ${statSig}\nGIT ref:refs/heads/main:bbbb2222\n` };
+      }
+      return { code: 0, stdout: 'bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\x1fBob\x1fnow\x1fcommit over ssh\n', stderr: '' };
+    },
+  });
+  h.view.loadFullBlame = () => { fullBlameCalls++; };
+  const { buf } = makeBuffer({
+    on: 'devbox',
+    remoteStatSig: statSig,
+    inGitRepo: true,
+    gitDir: '/repo/.git',
+    gitCommonDir: '/repo/.git',
+    gitHeadSig: 'ref:refs/heads/main:aaaa1111',
+    gitCommit: { committed: false },
+  });
+  h.view.buffers.push(buf);
+  h.view.activeBufferId = buf.id;
+
+  h.view.checkBufferExternalChange(buf, h.cx);
+  await h.flush();
+
+  assert.equal(reads, 0);
+  assert.equal(fullBlameCalls, 1);
+  assert.equal(buf.gitHeadSig, 'ref:refs/heads/main:bbbb2222');
+  assert.equal(buf.gitCommit.sha, 'bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222');
+});
+
+test('Dirty buffer defers Git refresh until clean, and fallback single-line blame invalidates cache', async () => {
+  let execCalls = 0;
+  let singleBlameCalls = 0;
+  const h = createHarness({
+    readTextFile: async () => null,
+    exec: async () => {
+      execCalls++;
+      return { code: 0, stdout: 'cccc3333cccc3333cccc3333cccc3333cccc3333\x1fBob\x1fnow\x1flarge file\n', stderr: '' };
+    },
+  });
+  h.view.loadSingleLineBlame = () => { singleBlameCalls++; };
+  const largeText = 'x\n'.repeat(MAX_FULL_BLAME_LINES + 5);
+  const { buf } = makeBuffer({
+    text: largeText,
+    savedText: largeText,
+    lineOffsets: buildLineOffsets(largeText),
+    dirty: true,
+    inGitRepo: true,
+    gitDir: '/repo/.git',
+    gitHeadSig: 'ref:refs/heads/main:aaaa1111',
+    gitCommit: { committed: true, sha: 'aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111' },
+    blameData: { commits: new Map(), lines: { 2: { sha: 'aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111' } } },
+    blameFallbackSingle: true,
+  });
+  h.view.buffers.push(buf);
+  h.view.activeBufferId = buf.id;
+
+  // Dirty buffer records stale flag without running git
+  h.view.handleGitHeadSig(buf, 'ref:refs/heads/main:cccc3333', h.cx);
+  await h.flush();
+  assert.equal(execCalls, 0);
+  assert.equal(buf.gitHeadStale, true);
+
+  // Once clean, refresh invalidates stale single-line blame cache and reloads current line
+  buf.dirty = false;
+  h.view.refreshBufferGitInfo(buf, h.cx);
+  await h.flush();
+  assert.equal(execCalls, 1);
+  assert.equal(buf.blameData, null);
+  assert.equal(singleBlameCalls, 1);
+});
+
+test('probeRemoteFileStat shell script detects real git commit and detached HEAD in POSIX sh', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'herdr-file-sync-git-'));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: tmp, encoding: 'utf8' }).trim();
+    const runSh = async (cmd, args) => ({
+      code: 0,
+      stdout: execFileSync(cmd, args, { encoding: 'utf8' }),
+    });
+    git('init', '-b', 'main');
+    git('config', 'user.email', 'dev@example.com');
+    git('config', 'user.name', 'Dev');
+    const filePath = path.join(tmp, 'demo.txt');
+    writeFileSync(filePath, 'hello\n');
+    const gitDir = path.join(tmp, '.git');
+
+    // Before first commit (unborn HEAD)
+    const before = await probeRemoteFileStat(filePath, 'mock-ssh', { exec: runSh, gitDir, gitCommonDir: gitDir });
+    assert.equal(before.kind, 'stat');
+    assert.equal(before.gitSig, 'ref:refs/heads/main:?');
+
+    // After git add + git commit (file content unchanged, HEAD changes)
+    git('add', 'demo.txt');
+    git('commit', '-m', 'init');
+    const sha1 = git('rev-parse', 'HEAD');
+    const afterCommit = await probeRemoteFileStat(filePath, 'mock-ssh', { exec: runSh, gitDir, gitCommonDir: gitDir });
+    assert.equal(afterCommit.kind, 'stat');
+    assert.equal(afterCommit.sig, before.sig);
+    assert.equal(afterCommit.gitSig, `ref:refs/heads/main:${sha1}`);
+
+    // Detached HEAD
+    git('checkout', '--detach', 'HEAD');
+    const detached = await probeRemoteFileStat(filePath, 'mock-ssh', { exec: runSh, gitDir, gitCommonDir: gitDir });
+    assert.equal(detached.gitSig, `detached:${sha1}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

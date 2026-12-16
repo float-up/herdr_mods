@@ -6,6 +6,7 @@ import { offsetToLine } from './git-info.js';
 export const REMOTE_SYNC_INTERVAL_MS = 2000;
 export const LOCAL_WATCH_FALLBACK_INTERVAL_MS = 5000;
 export const LOCAL_NOWATCH_INTERVAL_MS = 2000;
+export const LOCAL_GIT_HEAD_INTERVAL_MS = 2000;
 export const MAX_SYNC_BACKOFF_MS = 15000;
 
 function stripTrailingSlash(path) {
@@ -134,31 +135,125 @@ export function classifyDiskChange({
   return { action: 'conflict' };
 }
 
+function firstLine(text) {
+  if (typeof text !== 'string' || !text) return '';
+  const idx = text.indexOf('\n');
+  return (idx >= 0 ? text.slice(0, idx) : text).trim();
+}
+
+export function resolvePathFromBase(baseDir, rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
+  const trimmed = rawPath.trim();
+  const combined = trimmed.startsWith('/')
+    ? trimmed
+    : `${stripTrailingSlash(baseDir || '/')}/${trimmed}`;
+  const parts = [];
+  for (const seg of combined.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length) parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return `/${parts.join('/')}`;
+}
+
+export function parseGitDirOutput(stdout, baseDir) {
+  const lines = String(stdout ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  const gitDir = resolvePathFromBase(baseDir, lines[0]);
+  if (!gitDir) return null;
+  const gitCommonDir = resolvePathFromBase(baseDir, lines[1] || lines[0]) || gitDir;
+  return { gitDir, gitCommonDir };
+}
+
+export function formatGitHeadSig(headText, refText = null) {
+  const head = firstLine(headText);
+  if (!head) return null;
+  if (head.startsWith('ref: ')) {
+    const ref = head.slice(5).trim();
+    if (!ref) return null;
+    const sha = firstLine(refText);
+    return `ref:${ref}:${sha || '?'}`;
+  }
+  return `detached:${head}`;
+}
+
+/**
+ * Zero-subprocess local Git HEAD signature reader.
+ * Reads at most 2 tiny files (<gitDir>/HEAD and the loose ref file).
+ */
+export async function readLocalGitHeadSig(gitDir, gitCommonDir, { readTextFile }) {
+  if (!gitDir || !readTextFile) return null;
+  try {
+    const headText = await readTextFile(`${gitDir}/HEAD`, { on: null });
+    const head = firstLine(headText);
+    if (!head) return null;
+    if (!head.startsWith('ref: ')) {
+      return `detached:${head}`;
+    }
+    const ref = head.slice(5).trim();
+    if (!ref || ref.startsWith('/') || ref.includes('..')) return null;
+    let refText = await readTextFile(`${gitDir}/${ref}`, { on: null }).catch(() => null);
+    if (!refText && gitCommonDir && gitCommonDir !== gitDir) {
+      refText = await readTextFile(`${gitCommonDir}/${ref}`, { on: null }).catch(() => null);
+    }
+    return formatGitHeadSig(headText, refText);
+  } catch {
+    return null;
+  }
+}
+
 const REMOTE_STAT_SCRIPT = [
-  'p="$1"',
-  'if [ ! -e "$p" ]; then printf "MISSING\\n"; exit 0; fi',
-  'if out=$(stat -L -c "%Y %y %s %i" -- "$p" 2>/dev/null); then printf "OK %s\\n" "$out"',
+  'p="$1"; gd="$2"; cd="$3"',
+  'if [ ! -e "$p" ]; then printf "MISSING\\n"',
+  'elif out=$(stat -L -c "%Y %y %s %i" -- "$p" 2>/dev/null); then printf "OK %s\\n" "$out"',
   'elif out=$(stat -L -f "%Fm %z %i" -- "$p" 2>/dev/null); then printf "OK %s\\n" "$out"',
   'elif out=$(stat -L -f "%m %z %i" -- "$p" 2>/dev/null); then printf "OK %s\\n" "$out"',
   'else printf "UNSUPPORTED\\n"; fi',
-].join('; ');
+  'if [ -n "$gd" ] && [ -r "$gd/HEAD" ]; then',
+  '  _h=""; IFS= read -r _h < "$gd/HEAD" 2>/dev/null',
+  '  case "$_h" in',
+  '    "ref: "*) _r=${_h#ref: }; _s=""',
+  '      if [ -r "$gd/$_r" ]; then IFS= read -r _s < "$gd/$_r" 2>/dev/null',
+  '      elif [ -n "$cd" ] && [ "$cd" != "$gd" ] && [ -r "$cd/$_r" ]; then IFS= read -r _s < "$cd/$_r" 2>/dev/null; fi',
+  '      printf "GIT ref:%s:%s\\n" "$_r" "${_s:-?}" ;;',
+  '    ?*) printf "GIT detached:%s\\n" "$_h" ;;',
+  '  esac',
+  'fi',
+].join('\n');
 
 /**
- * Lightweight remote file metadata probe for SSH buffers.
- * Avoids transferring full file contents over SSH when nothing changed.
+ * Lightweight remote file metadata (and optional Git HEAD) probe for SSH buffers.
+ * Piggybacks Git HEAD check in the same shell invocation with zero extra SSH calls or git forks.
  */
-export async function probeRemoteFileStat(path, on, { exec }) {
+export async function probeRemoteFileStat(path, on, { exec, gitDir = null, gitCommonDir = null }) {
   if (!path || !exec) return { kind: 'unsupported' };
   try {
-    const res = await exec('sh', ['-c', REMOTE_STAT_SCRIPT, 'herdr-stat', path], { on, timeout: 4000 });
+    const args = ['-c', REMOTE_STAT_SCRIPT, 'herdr-stat', path];
+    if (gitDir) args.push(gitDir, gitCommonDir || '');
+    const res = await exec('sh', args, { on, timeout: 4000 });
     if (!res || res.code !== 0) return { kind: 'error' };
-    const out = (res.stdout ?? '').trim();
-    if (out === 'MISSING') return { kind: 'missing' };
-    if (out.startsWith('OK ')) {
-      const sig = out.slice(3).trim();
-      if (sig) return { kind: 'stat', sig };
+    const lines = String(res.stdout ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const first = lines[0] ?? '';
+    let result;
+    if (first === 'MISSING') {
+      result = { kind: 'missing' };
+    } else if (first.startsWith('OK ')) {
+      const sig = first.slice(3).trim();
+      result = sig ? { kind: 'stat', sig } : { kind: 'unsupported' };
+    } else {
+      result = { kind: 'unsupported' };
     }
-    return { kind: 'unsupported' };
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].startsWith('GIT ')) {
+        const gitSig = lines[i].slice(4).trim();
+        if (gitSig) result.gitSig = gitSig;
+        break;
+      }
+    }
+    return result;
   } catch {
     return { kind: 'error' };
   }
