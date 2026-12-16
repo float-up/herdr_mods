@@ -140,6 +140,7 @@ const MAX_BUFFERS = 16;
 const FILES_KEY_CONTEXT = 'CodeSearchFiles || (CodeSearchFiles > Input) || (CodeSearchFiles > SearchKeywordHistory > Input)';
 const FILES_SHORTCUTS = [
   ['cmd-f', 'find'], ['ctrl-f', 'find'],
+  ['cmd-shift-f', 'global-search'], ['ctrl-shift-f', 'global-search'],
   ['cmd-g', 'find-next'], ['f3', 'find-next'], ['shift-f3', 'find-prev'],
   ['escape', 'escape'], ['cmd-s', 'save'], ['ctrl-s', 'save'],
   ['cmd-w', 'close-panel'], ['cmd-l', 'copy-path'], ['cmd-e', 'toggle-explorer'],
@@ -708,6 +709,10 @@ export default class SearchFiles extends View {
     }
     if (command === 'toggle-explorer') {
       this.toggleExplorer(cx);
+      return true;
+    }
+    if (command === 'global-search') {
+      try { run('mod.open', { name: 'code-search' }); } catch { /* ignore */ }
       return true;
     }
     if (!this.file) return false;

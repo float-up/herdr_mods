@@ -649,3 +649,15 @@ test('draft debounce merges rapid changes and reuses the supplied document snaps
   assert.equal(tasks.length, 1);
   assert.equal([...view.draftChanges.values()][0].draftText, 'second');
 });
+
+test('global-search command opens code-search even when Editor Input context has focus', () => {
+  for (const file of [null, '/repo/a.js']) {
+    actions.length = 0;
+    const view = new SearchFiles();
+    Object.assign(view, { file });
+    assert.equal(view.handleCommand('global-search', {}), true);
+    assert.deepEqual(JSON.parse(JSON.stringify(actions)), [{ command: 'mod.open', args: { name: 'code-search' } }]);
+  }
+  assert.match(source, /\['cmd-shift-f',\s*'global-search'\]/);
+  assert.match(source, /\['ctrl-shift-f',\s*'global-search'\]/);
+});
