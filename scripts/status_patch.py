@@ -73,20 +73,47 @@ def patch_status(source):
       .child(div().flex_1())
       .child(
         h_flex()
-          .id("shortcuts-help")
-          .h(22)
-          .px(7)
-          .gap(5)
+          .gap(4)
           .items_center()
-          .rounded(5)
-          .cursor_pointer()
-          .text_size(11.5)
-          .text_color(t.dim)
-          .hover(s => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("Herdr Mods shortcuts")
-          .on_click(() => openOverlay({ mod: "remote-status", kind: "dialog", width: 540, height: 520, props: { shortcutsHelp: true } }))
-          .child(svg("mods/remote-status/keyboard.svg").size(13).flex_none())
-          .child("Shortcuts"),
+          .child(
+            (() => {
+              const up = shared("herdr.modsUpdater.state.v1");
+              const hasUpdate = Boolean(up?.latest?.hasUpdate && up.latest.latestCommit && up.latest.latestCommit !== up.skippedCommit);
+              return h_flex()
+                .id("mods-update-check")
+                .h(22)
+                .px(7)
+                .gap(5)
+                .items_center()
+                .rounded(5)
+                .cursor_pointer()
+                .text_size(11.5)
+                .text_color(t.dim)
+                .hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("检查 Herdr Mods 更新")
+                .on_click(() => openOverlay({ mod: "mods-updater", kind: "dialog", modal: true, width: 520, height: 340, props: { forceRefresh: true } }))
+                .child(svg("mods/remote-status/update.svg").size(13).flex_none())
+                .child("Mods Updates")
+                .when(hasUpdate, el => el.child(div().size(5).rounded_full().bg(t.accent)));
+            })(),
+          )
+          .child(
+            h_flex()
+              .id("shortcuts-help")
+              .h(22)
+              .px(7)
+              .gap(5)
+              .items_center()
+              .rounded(5)
+              .cursor_pointer()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Herdr Mods shortcuts")
+              .on_click(() => openOverlay({ mod: "remote-status", kind: "dialog", width: 540, height: 520, props: { shortcutsHelp: true } }))
+              .child(svg("mods/remote-status/keyboard.svg").size(13).flex_none())
+              .child("Shortcuts"),
+          ),
       );''',
         1,
     )
