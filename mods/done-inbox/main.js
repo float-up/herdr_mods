@@ -111,13 +111,17 @@ export default class DoneInbox extends View {
 
   syncFromAgents() {
     if (checking()) return;
+    const allAgents = agents();
+    // Fast-path: when no agent is currently in `done` state, skip the expensive
+    // full-list `terminals()` and `spaces()` host-to-JS copies.
+    if (!Array.isArray(allAgents) || !allAgents.some((a) => a?.status === "done")) return;
     const currentItems = shared(DONE_INBOX_ITEMS_KEY);
     const currentSeen = shared(DONE_INBOX_SEEN_KEY);
     const synced = syncDoneAgentsIntoInbox(
       currentItems,
       currentSeen,
       {
-        agents: agents(),
+        agents: allAgents,
         terminals: terminals(),
         spaces: spaces(),
         sessionLabel,

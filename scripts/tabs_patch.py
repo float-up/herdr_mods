@@ -27,12 +27,37 @@ def patch_tabs(source):
         raise ValueError('Installed Tabs version is incompatible with terminal open-file listener: ' + render_before.strip())
     source = source.replace(render_before, render_after, 1)
 
+    # Snapshot panes() once per render instead of calling panes() 2x per tab
+    # and 4x for the Files/Changes toolbar buttons (huge win with many SSH tabs).
+    lead_before = (
+        '    const item = (c, i) => {\n'
+        '      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);\n'
+    )
+    lead_after = (
+        '    const allPanes = panes();\n'
+        '    const leadByTab = new Map();\n'
+        '    for (const p of allPanes) {\n'
+        '      const cur = leadByTab.get(p.tab);\n'
+        '      if (!cur || (!cur.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);\n'
+        '    }\n'
+        '    const filesActive = isFilesPaneActive(selected, allPanes);\n'
+        '    const changesActive = isChangesTabActive(selected, allPanes);\n'
+        '    const item = (c, i) => {\n'
+        '      const lead = leadByTab.get(c.id);\n'
+    )
+    has_cached_panes = source.count(lead_before) == 1
+    if has_cached_panes:
+        source = source.replace(lead_before, lead_after, 1)
+
+    files_active_expr = 'filesActive' if has_cached_panes else 'isFilesPaneActive()'
+    changes_active_expr = 'changesActive' if has_cached_panes else 'isChangesTabActive()'
+
     files_before = '.when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))'
     files_after = (
         '.when(enabled.includes("files"), el => el.child('
         'h_flex().id("panel-files").h(28).px(8).gap(5).flex_none().items_center().rounded(6)'
-        '.text_size(12).bg(isFilesPaneActive() ? t.selected : t.chrome)'
-        '.text_color(isFilesPaneActive() ? t.foreground : t.muted)'
+        f'.text_size(12).bg({files_active_expr} ? t.selected : t.chrome)'
+        f'.text_color({files_active_expr} ? t.foreground : t.muted)'
         '.hover(s => s.bg(t.hover)).on_mouse_down("left", stop)'
         '.on_click(() => toggleFilesPane())'
         '.child(svg("mods/files/file.svg").size(14)).child("Files")))'
@@ -45,8 +70,8 @@ def patch_tabs(source):
     after = (
         '.when(enabled.includes("changes"), el => el.child('
         'h_flex().id("panel-changes").h(28).px(8).gap(5).flex_none().items_center().rounded(6)'
-        '.text_size(12).bg(isChangesTabActive() ? t.selected : t.chrome)'
-        '.text_color(isChangesTabActive() ? t.foreground : t.muted)'
+        f'.text_size(12).bg({changes_active_expr} ? t.selected : t.chrome)'
+        f'.text_color({changes_active_expr} ? t.foreground : t.muted)'
         '.hover(s => s.bg(t.hover)).on_mouse_down("left", stop)'
         '.on_click(() => openChangesTab())'
         '.child(svg("mods/changes/changes.svg").size(14)).child("Changes")))'

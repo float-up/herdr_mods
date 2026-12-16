@@ -29,6 +29,100 @@ def patch_spaces(source):
 ''',
         ),
         (
+            '''function place(s, ps) {
+  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+}''',
+            '''function buildTabCwds(ps) {
+  const map = new Map();
+  for (const p of ps) if (p.cwd && !map.has(p.tab)) map.set(p.tab, p.cwd);
+  return map;
+}
+function place(s, ps) {
+  if (ps instanceof Map) {
+    for (const c of s.tabs ?? []) {
+      const cwd = ps.get(c.id);
+      if (cwd) return cwd;
+    }
+    return s.folder;
+  }
+  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+}''',
+        ),
+        (
+            '''  checkNew(cx) {
+    const now = Date.now();
+    const sp = spaces();
+    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
+    const due = this.due(now, sp, panes());
+    if (due.size) this.refreshGit(due, cx);
+    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+  }''',
+            '''  checkNew(cx) {
+    const now = Date.now();
+    const visible = window()?.visible !== false;
+    const fast = visible && (Boolean(this.ordering) || now < (this._fastCheckUntil ?? 0));
+    const minInterval = fast ? 0 : (visible ? 1200 : 4000);
+    if (minInterval > 0 && now - (this._lastCheckAt ?? 0) < minInterval) return;
+    this._lastCheckAt = now;
+    const sp = spaces();
+    let hasUnshown = false;
+    for (const s of sp) {
+      if (!this.shown.has(s.id)) {
+        this.born[s.id] ??= now;
+        hasUnshown = true;
+      }
+    }
+    if (hasUnshown) this._fastCheckUntil = now + 2000;
+    const due = this.due(now, sp, panes());
+    if (due.size) this.refreshGit(due, cx);
+    if (hasUnshown || this.orderingDue(now)) cx.notify();
+  }''',
+        ),
+        (
+            '''    const at = {};
+    for (const s of sp) at[s.id] = where(s, ps);''',
+            '''    const tabCwds = buildTabCwds(ps);
+    const at = {};
+    for (const s of sp) at[s.id] = where(s, tabCwds);''',
+        ),
+        (
+            '''  refreshMachines(cx) {
+    cx.spawn(async cx => {
+      try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
+      cx.notify();
+    });
+  }''',
+            '''  refreshMachines(cx) {
+    if (window()?.visible === false && this.machines.length > 0) return;
+    cx.spawn(async cx => {
+      let changed = false;
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        if (r.code === 0) {
+          const next = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+          if (JSON.stringify(next) !== JSON.stringify(this.machines)) {
+            this.machines = next;
+            changed = true;
+          }
+        }
+      } catch {}
+      if (changed) cx.notify();
+    });
+  }''',
+        ),
+        (
+            '''    const sp = spaces(), ps = panes();
+    const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
+    for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
+    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));''',
+            '''    const sp = spaces(), tabCwds = buildTabCwds(panes());
+    const ready = (w) => this.shown.has(w.id) || where(w, tabCwds) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
+    for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
+    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, tabCwds)] ?? null }));''',
+        ),
+        (
             'const rowHeight = ({ tree }) => (tree ? 28 : 30);',
             'const rowHeight = ({ tree }) => (tree ? 26 : 28);',
         ),

@@ -16,7 +16,10 @@ function findNode(node, id) {
   return null;
 }
 
-export function isChangesTabActive() {
+export function isChangesTabActive(activeTabId, allPanes) {
+  if (activeTabId !== undefined && Array.isArray(allPanes)) {
+    return Boolean(activeTabId) && allPanes.some(p => p.tab === activeTabId && p.mod === 'git-changes');
+  }
   const space = spaces().find(s => s.active);
   const activeTab = space?.tabs?.find(tab => tab.active);
   if (!activeTab) return false;

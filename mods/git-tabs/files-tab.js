@@ -1,7 +1,10 @@
 import { spaces, panes, focused, layout, run, setShared, notify } from 'herdr';
-import { isEditorOpenInTab, toggleFilesPanelInTab } from './editor-router.js';
+import { EDITOR_MOD, isEditorOpenInTab, toggleFilesPanelInTab } from './editor-router.js';
 
-export function isFilesPaneActive() {
+export function isFilesPaneActive(activeTabId, allPanes) {
+  if (activeTabId !== undefined && Array.isArray(allPanes)) {
+    return Boolean(activeTabId) && allPanes.some(p => p.tab === activeTabId && p.mod === EDITOR_MOD);
+  }
   return isEditorOpenInTab({ spaces, panes });
 }
 
