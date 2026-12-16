@@ -7,12 +7,14 @@ def patch_tabs(source):
         'import { toggleFilesPane, isFilesPaneActive } from "./files-tab.js";\n'
         'import { consumeTerminalOpenRequests, startTerminalOpenWatcher } from "./open-file-listener.js";\n'
         'import { createCopyToastWatcher } from "./copy-toast-watcher.js";\n'
+        'import { startModsUpdateWatcher } from "./mods-updater-watcher.js";\n'
         + source
     )
     init_before = '  init() {\n'
     init_after = (
         '  init(_props, cx) {\n'
         '    startTerminalOpenWatcher(cx);\n'
+        '    startModsUpdateWatcher(cx);\n'
         '    this.copyToast = createCopyToastWatcher();\n'
     )
     if source.count(init_before) != 1:

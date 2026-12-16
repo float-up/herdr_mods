@@ -26,6 +26,7 @@
 | Agents 会话标题侧边栏 | — | — | `session-agents` |
 | 便签本（悬浮窗，自动存到 ~/Documents/herdr_sticky_notes） | `⌘⇧N`；窗内 `⌘N` 新建 / `Esc`·`⌘W` 完成 | 便签本 / Sticky Notes | `sticky-notes` |
 | 临时终端（当前本机或 SSH 目录） | `⌘⇧\` 打开/唤回；窗内 `⌘W` 隐藏，点 `✕` 销毁 | 临时悬浮终端 / Scratch Terminal | `scratch-terminal` + `scratch-close` |
+| 每日更新检测与一键更新 | — | Herdr Mods 更新 | `mods-updater` + `git-tabs` |
 
 ### 1. 代码文本搜索（`code-search`）
 - 自动绑定打开面板时的机器（SSH 或本机）、当前目录与 space/tab；可在“筛选”中修改搜索目录。

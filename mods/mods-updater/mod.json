@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Herdr Mods 更新",
+  "about": "查看 Herdr Mods 最新提交详情、一键更新或省略此版本",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "modal": true,
+    "width": 520,
+    "height": 340
+  }
+}

@@ -25,6 +25,7 @@ from spaces_patch import patch_spaces
 from status_patch import patch_status
 from tabs_patch import patch_tabs
 from themes_installer import PREVIEW_SVG, apply_cupertino_layout, install_themes
+from update_meta import write_install_meta
 
 parser = argparse.ArgumentParser(description="Install Herdr Mods and the hopen CLI.")
 parser.add_argument(
@@ -38,7 +39,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'code-search-files', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'code-search-files', 'mods-updater', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -163,6 +164,8 @@ if cli_args.only:
         shutil.copy2(notes_source / name, notes_destination / name)
     (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
     subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
+    if cli_args.only == 'mods-updater':
+        write_install_meta(repo_root, home)
     print(f'Installed {cli_args.only} only; other modules, keys and layouts unchanged.')
     raise SystemExit(0)
 
@@ -263,6 +266,19 @@ for name in ('main.js', 'model.js', 'downloader.js', 'mod.json'):
     shutil.copy2(dl_source / name, dl_destination / name)
 (dl_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(dl_destination)], check=True)
+
+updater_source = source.parent / 'mods-updater'
+updater_destination = home / 'mods/mods-updater'
+subprocess.run(['herdr-app', 'check', str(updater_source)], check=True)
+if updater_destination.exists():
+    if not (updater_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('mods-updater name already taken; refusing to overwrite')
+    shutil.copytree(updater_destination, backup / 'mods-updater')
+updater_destination.mkdir(parents=True, exist_ok=True)
+for name in ('model.js', 'mod.json', 'main.js'):
+    shutil.copy2(updater_source / name, updater_destination / name)
+(updater_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(updater_destination)], check=True)
 
 notes_source = source.parent / 'sticky-notes'
 notes_destination = home / 'mods/sticky-notes'
@@ -428,6 +444,8 @@ else:
 patched_tabs = patch_tabs((tabs_mod / 'upstream.js').read_text())
 for name in ('changes-tab.js', 'files-tab.js', 'open-file-model.js', 'open-file-listener.js', 'copy-toast-model.js', 'copy-toast-watcher.js'):
     shutil.copy2(source.parent / 'git-tabs' / name, tabs_mod / name)
+shutil.copy2(source.parent / 'mods-updater' / 'model.js', tabs_mod / 'mods-updater-model.js')
+shutil.copy2(source.parent / 'mods-updater' / 'watcher.js', tabs_mod / 'mods-updater-watcher.js')
 shutil.copy2(router_source, tabs_mod / 'editor-router.js')
 (tabs_mod / 'main.js').write_text(patched_tabs)
 subprocess.run(['herdr-app', 'check', str(tabs_mod)], check=True)
@@ -447,7 +465,7 @@ else:
         patch_status(refreshed_status)
         (status_mod / 'upstream.js').write_text(refreshed_status)
 patched_status = patch_status((status_mod / 'upstream.js').read_text())
-for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg'):
+for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg', 'update.svg'):
     shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
 shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', status_mod / 'machine-aliases.js')
 (status_mod / 'main.js').write_text(patched_status)
@@ -647,5 +665,6 @@ sync_cli(hget_source, include_remote=not cli_args.skip_remote_cli, backup_dir=ba
 sync_cli(agy_title_sync_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 sync_agy_hooks(include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
 sync_codex_copy(include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
+write_install_meta(repo_root, home)
 print("Installed:", destination)
 print("Backup:", backup)
