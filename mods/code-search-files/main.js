@@ -23,10 +23,13 @@ import {
   REMOTE_SYNC_INTERVAL_MS,
   LOCAL_WATCH_FALLBACK_INTERVAL_MS,
   LOCAL_NOWATCH_INTERVAL_MS,
+  LOCAL_GIT_HEAD_INTERVAL_MS,
   MAX_SYNC_BACKOFF_MS,
   watchBatchMatchesFile,
   remapCursorRange,
   classifyDiskChange,
+  parseGitDirOutput,
+  readLocalGitHeadSig,
   probeRemoteFileStat,
 } from './file-sync.js';
 import { editorSyntax, editorLanguageFor, findSpotlightMutedColor } from './syntax.js';
@@ -55,6 +58,7 @@ import {
 } from './drafts.js';
 
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
+const GIT_DIR_CACHE = globalThis[Symbol.for('herdr.filesGitDir.v1')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
 const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v2')] ??= new Map();
 const TAB_SESSIONS = globalThis[Symbol.for('herdr.codeEditor.tabSessions.v1')] ??= new Map();
@@ -277,6 +281,13 @@ function createBuffer(req, root) {
     gitCommit: null,
     gitCommitLoading: true,
     inGitRepo: false,
+    gitDir: null,
+    gitCommonDir: null,
+    gitHeadSig: null,
+    gitHeadStale: false,
+    gitHeadCheckInFlight: false,
+    nextGitHeadCheckAt: 0,
+    gitRefreshInFlight: false,
     remoteInfo: null,
     blameData: null,
     blameRows: EMPTY_BLAME_ROWS,
@@ -1127,23 +1138,123 @@ export default class SearchFiles extends View {
   syncActiveBufferIfDue(cx, { visible, active, refocused }) {
     if (!visible || this._closed) return;
     const buf = this.activeBuffer();
-    if (!buf || buf.text === null || buf.loading || buf.saving || buf.syncInFlight) return;
+    if (!buf || buf.text === null || buf.loading || buf.saving) return;
+    const now = Date.now();
     if (refocused) {
-      this.checkBufferExternalChange(buf, cx);
+      if (!buf.syncInFlight) this.checkBufferExternalChange(buf, cx);
+      if (!buf.on && buf.gitDir) this.checkLocalGitHead(buf, cx);
       return;
     }
     if (!active) return;
-    if (Date.now() >= (buf.nextSyncAt || 0)) {
+    if (!buf.syncInFlight && now >= (buf.nextSyncAt || 0)) {
       this.checkBufferExternalChange(buf, cx);
+    }
+    if (!buf.on && buf.gitDir && !buf.gitHeadCheckInFlight && now >= (buf.nextGitHeadCheckAt || 0)) {
+      this.checkLocalGitHead(buf, cx);
     }
   }
 
   seedRemoteStatSig(buf, serial, cx) {
     if (!buf?.on || !buf.path) return;
     cx?.spawn?.(async () => {
-      const stat = await probeRemoteFileStat(buf.path, buf.on, { exec });
+      const stat = await probeRemoteFileStat(buf.path, buf.on, {
+        exec,
+        gitDir: buf.gitDir,
+        gitCommonDir: buf.gitCommonDir,
+      });
       if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
       if (stat.kind === 'stat') buf.remoteStatSig = stat.sig;
+      if (stat.gitSig && buf.gitHeadSig === null) buf.gitHeadSig = stat.gitSig;
+    });
+  }
+
+  checkLocalGitHead(buf, cx) {
+    if (this._closed || !buf || buf.on || !buf.gitDir || buf.text === null || buf.loading || buf.saving || buf.gitHeadCheckInFlight) return;
+    const serial = buf.serial;
+    buf.gitHeadCheckInFlight = true;
+    cx?.spawn?.(async cx => {
+      try {
+        const sig = await readLocalGitHeadSig(buf.gitDir, buf.gitCommonDir, { readTextFile });
+        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.saving) return;
+        if (sig) this.handleGitHeadSig(buf, sig, cx);
+      } finally {
+        if (this.buffers.includes(buf)) {
+          buf.gitHeadCheckInFlight = false;
+          buf.nextGitHeadCheckAt = Date.now() + LOCAL_GIT_HEAD_INTERVAL_MS;
+        }
+      }
+    });
+  }
+
+  handleGitHeadSig(buf, nextSig, cx, { blameAlreadyTriggered = false } = {}) {
+    if (!buf || !nextSig) return;
+    if (buf.gitHeadSig === null) {
+      buf.gitHeadSig = nextSig;
+      return;
+    }
+    if (buf.gitHeadSig === nextSig) return;
+    buf.gitHeadSig = nextSig;
+    if (this.treeContext) {
+      this.treeContext.dirtyAt = Date.now() + 1;
+    }
+    if (buf.dirty) {
+      buf.gitHeadStale = true;
+      return;
+    }
+    buf.gitHeadStale = false;
+    this.refreshBufferGitInfo(buf, cx, { blameAlreadyTriggered });
+  }
+
+  refreshBufferGitInfo(buf, cx, { blameAlreadyTriggered = false, forceBlame = false } = {}) {
+    if (this._closed || !buf?.target || buf.loading || buf.saving) return;
+    if (buf.gitRefreshInFlight) {
+      buf.gitHeadStale = true;
+      return;
+    }
+    buf.gitHeadStale = false;
+    const serial = buf.serial;
+    const prevCommit = buf.gitCommit;
+    const prevSha = prevCommit?.committed ? prevCommit.sha : null;
+    buf.gitRefreshInFlight = true;
+    cx?.spawn?.(async cx => {
+      try {
+        const result = await exec('git', [
+          ...GIT_READ_FLAGS, 'log', '-n', '1', '--format=%H%x1f%an%x1f%ar%x1f%s', '--', buf.target.name,
+        ], { cwd: buf.target.dir, on: buf.on, timeout: 5000 });
+        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+        const nextCommit = result.code === 0 ? parseCommitInfo(result.stdout) : null;
+        if (result.code === 0) buf.inGitRepo = true;
+        buf.gitCommit = nextCommit;
+        const nextSha = nextCommit?.committed ? nextCommit.sha : null;
+        const fileCommitChanged = prevSha !== nextSha || (prevCommit === null && nextCommit !== null);
+        if (!buf.dirty) {
+          const canFullBlame = this.blameMode
+            || (buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && (buf.text?.length ?? 0) <= MAX_FULL_BLAME_BYTES);
+          if (!blameAlreadyTriggered && (forceBlame || fileCommitChanged || (this.blameMode && !buf.blameData))) {
+            if (canFullBlame) {
+              this.loadFullBlame(buf, serial, cx, true);
+            } else {
+              buf.blameData = null;
+              this.loadSingleLineBlame(buf, buf.cursorLine, serial, cx);
+            }
+          } else if (blameAlreadyTriggered && buf.blameFallbackSingle && fileCommitChanged) {
+            buf.blameData = null;
+            this.loadSingleLineBlame(buf, buf.cursorLine, serial, cx);
+          }
+        }
+        if (nextCommit?.committed) this.scheduleReviewLookup(buf, cx, 50);
+        cx.notify();
+      } catch {
+        // Non-fatal: keep existing git info on transient exec error.
+      } finally {
+        if (this.buffers.includes(buf)) {
+          buf.gitRefreshInFlight = false;
+          if (buf.gitHeadStale && !buf.dirty && !this._closed && serial === buf.serial) {
+            buf.gitHeadStale = false;
+            this.refreshBufferGitInfo(buf, cx);
+          }
+        }
+      }
     });
   }
 
@@ -1223,14 +1334,21 @@ export default class SearchFiles extends View {
       try {
         let diskText;
         let nextRemoteSig;
+        let remoteGitSig = null;
         if (buf.on) {
-          const stat = await probeRemoteFileStat(buf.path, buf.on, { exec });
+          const stat = await probeRemoteFileStat(buf.path, buf.on, {
+            exec,
+            gitDir: buf.gitDir,
+            gitCommonDir: buf.gitCommonDir,
+          });
           if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.saving) return;
           if (stat.kind === 'error') {
             backoffMs = Math.min(MAX_SYNC_BACKOFF_MS, Math.max(REMOTE_SYNC_INTERVAL_MS * 2, (Date.now() - started) * 3));
             return;
           }
+          remoteGitSig = stat.gitSig ?? null;
           if (stat.kind === 'stat' && buf.remoteStatSig !== null && stat.sig === buf.remoteStatSig) {
+            if (remoteGitSig) this.handleGitHeadSig(buf, remoteGitSig, cx);
             return;
           }
           if (stat.kind === 'missing') {
@@ -1309,6 +1427,11 @@ export default class SearchFiles extends View {
           buf.externalChange = true;
           buf.externalDiskText = diskText;
           cx.notify();
+        }
+        if (remoteGitSig) {
+          this.handleGitHeadSig(buf, remoteGitSig, cx, {
+            blameAlreadyTriggered: decision.action === 'auto-reload',
+          });
         }
       } catch {
         // Non-fatal: transient read/network error; back off and retry on next due tick.
@@ -1661,7 +1784,20 @@ export default class SearchFiles extends View {
         buf.saveConflict = false;
         buf.saveError = null;
         buf.remoteStatSig = null;
+        buf.gitHeadSig = null;
+        buf.gitHeadStale = false;
+        buf.gitHeadCheckInFlight = false;
+        buf.gitRefreshInFlight = false;
         buf.nextSyncAt = Date.now() + (buf.on ? REMOTE_SYNC_INTERVAL_MS : LOCAL_WATCH_FALLBACK_INTERVAL_MS);
+        buf.nextGitHeadCheckAt = Date.now() + LOCAL_GIT_HEAD_INTERVAL_MS;
+        if (buf.target) {
+          const cachedGit = GIT_DIR_CACHE.get(`${buf.on ?? ''}\0${buf.target.dir}`);
+          if (cachedGit) {
+            buf.gitDir = cachedGit.gitDir;
+            buf.gitCommonDir = cachedGit.gitCommonDir;
+            buf.inGitRepo = true;
+          }
+        }
         buf.lineOffsets = buildLineOffsets(text);
         buf.cursorLine = Math.max(1, Math.min(buf.lineOffsets.length, buf.cursorLine));
         buf.recoverableDraft = lookupRecoverableDraft(this.drafts, buf.on, buf.path, text);
@@ -1743,6 +1879,7 @@ export default class SearchFiles extends View {
         }
       });
       this.loadRemoteInfo(buf, serial, cx);
+      this.loadGitDirAndHead(buf, serial, cx);
     } else {
       buf.gitCommitLoading = false;
     }
@@ -1781,6 +1918,7 @@ export default class SearchFiles extends View {
     if (this.treeOpen) this.revealFileInTree(buf, cx);
     this.syncActiveFileWatch(cx);
     this.checkBufferExternalChange(buf, cx);
+    if (!buf.on && buf.gitDir) this.checkLocalGitHead(buf, cx);
     this.saveSpaceSession();
     this.syncPaneTitle();
     cx.notify();
@@ -1891,6 +2029,32 @@ export default class SearchFiles extends View {
         buf.remoteInfo = info;
         if (info) this.scheduleReviewLookup(buf, cx, 20);
         cx.notify();
+      } catch { /* Non-fatal */ }
+    });
+  }
+
+  loadGitDirAndHead(buf, serial, cx) {
+    if (!buf?.target) return;
+    const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}`;
+    cx.spawn(async () => {
+      try {
+        let info = GIT_DIR_CACHE.has(cacheKey) ? GIT_DIR_CACHE.get(cacheKey) : undefined;
+        if (info === undefined) {
+          const res = await exec('git', [...GIT_READ_FLAGS, 'rev-parse', '--git-dir', '--git-common-dir'],
+            { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
+          if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+          info = res?.code === 0 ? parseGitDirOutput(res.stdout, buf.target.dir) : null;
+          putBounded(GIT_DIR_CACHE, cacheKey, info, 64);
+        }
+        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || !info) return;
+        buf.gitDir = info.gitDir;
+        buf.gitCommonDir = info.gitCommonDir;
+        buf.inGitRepo = true;
+        if (!buf.on && buf.gitHeadSig === null) {
+          const sig = await readLocalGitHeadSig(info.gitDir, info.gitCommonDir, { readTextFile });
+          if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+          if (sig && buf.gitHeadSig === null) buf.gitHeadSig = sig;
+        }
       } catch { /* Non-fatal */ }
     });
   }
@@ -2191,6 +2355,10 @@ export default class SearchFiles extends View {
         this.pendingAction = null;
         notify = true;
       }
+      if (wasDirty && !nextDirty && buf.gitHeadStale) {
+        buf.gitHeadStale = false;
+        this.refreshBufferGitInfo(buf, cx);
+      }
       if (this.findOpen && this.activeBufferId === buf.id) {
         this.recomputeFind(cx, { text: value, skipNotify: true });
         notify = true;
@@ -2267,9 +2435,11 @@ export default class SearchFiles extends View {
         });
         if (this.treeContext) this.treeContext.dirtyAt = Date.now() + 1;
         if (buf.inGitRepo && buf.target && !buf.dirty) {
+          buf.gitHeadStale = false;
           if (buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && currentText.length <= MAX_FULL_BLAME_BYTES) {
             this.loadFullBlame(buf, serial, cx, true);
           } else {
+            buf.blameData = null;
             this.loadSingleLineBlame(buf, buf.cursorLine, serial, cx);
           }
         }
