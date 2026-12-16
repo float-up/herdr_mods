@@ -18,7 +18,9 @@ const SEEN_LIMIT = 48;
 const SEEN_STATE = globalThis[Symbol.for('herdr.terminalOpenFile.seen.v1')] ??= {
   loaded: false,
   ids: new Set(),
+  lastScanAt: 0,
 };
+const MIN_SCAN_INTERVAL_MS = 400;
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -146,8 +148,12 @@ async function applyRequest(term, request) {
   await clearLabelIfSame(term.address, request.id, OPEN_FILE_LABEL);
 }
 
-export function consumeTerminalOpenRequests(cx) {
+export function consumeTerminalOpenRequests(cx, options = null) {
   if (checking() || !cx) return;
+  const now = Date.now();
+  const minIntervalMs = options?.force ? 0 : (options?.minIntervalMs ?? MIN_SCAN_INTERVAL_MS);
+  if (minIntervalMs > 0 && now - (SEEN_STATE.lastScanAt ?? 0) < minIntervalMs) return;
+  SEEN_STATE.lastScanAt = now;
   const seen = loadSeenIds();
   const allTerms = terminals();
   const pendingOpen = collectPendingOpenRequests(allTerms, seen);
@@ -163,20 +169,20 @@ export function consumeTerminalOpenRequests(cx) {
 }
 
 // Arbitrary custom terminal labels update `terminals()` in memory without
-// forcing a mod redraw. Poll every 200ms while visible and back off to 2000ms
+// forcing a mod redraw. Poll every 500ms while visible and back off to 2000ms
 // while hidden/minimized (labels persist in herdr-core until cleared, and
 // Tabs.render() immediately consumes on visibility wakeup).
 export function startTerminalOpenWatcher(cx) {
   if (checking() || !cx) return;
   let hiddenTicks = 0;
-  cx.timer.every(200, cx => {
+  cx.timer.every(500, cx => {
     if (window()?.visible === false) {
       hiddenTicks++;
-      if (hiddenTicks < 10) return;
+      if (hiddenTicks < 4) return;
       hiddenTicks = 0;
     } else {
       hiddenTicks = 0;
     }
-    consumeTerminalOpenRequests(cx);
+    consumeTerminalOpenRequests(cx, { minIntervalMs: MIN_SCAN_INTERVAL_MS });
   });
 }

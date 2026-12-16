@@ -29,12 +29,21 @@ function levelColor(level, t) {
 function activeRemoteTarget(space) {
   const f = focused();
   if (!shouldPollRemote(space, f, window())) return null;
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const tabIds = new Set((space.tabs ?? []).map(tab => tab.id));
-  const fallback = panes().find(p => tabIds.has(p.tab) && p.cwd);
+  let cwd = f?.cwd || '';
+  if (!cwd) {
+    const allPanes = panes();
+    const pane = f?.pane ? allPanes.find(p => p.pane === f.pane) : null;
+    if (pane?.cwd) {
+      cwd = pane.cwd;
+    } else {
+      const tabIds = new Set((space.tabs ?? []).map(tab => tab.id));
+      const fallback = allPanes.find(p => tabIds.has(p.tab) && p.cwd);
+      cwd = fallback?.cwd || space.folder || '';
+    }
+  }
   return {
     machine: space.machine,
-    cwd: pane?.cwd || f?.cwd || fallback?.cwd || space.folder || '',
+    cwd,
   };
 }
 

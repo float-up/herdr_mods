@@ -49,6 +49,13 @@ def patch_status(source):
         1,
     )
 
+    unused_agents_anchor = (
+        '    const list = agents();\n'
+        '    const needs = list.filter(a => a.status === "blocked").length;\n'
+    )
+    if source.count(unused_agents_anchor) == 1:
+        source = source.replace(unused_agents_anchor, '', 1)
+
     bar_anchor = 'return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)'
     if source.count(bar_anchor) != 1:
         raise ValueError('Installed workspace-status version is incompatible (status bar container missing)')

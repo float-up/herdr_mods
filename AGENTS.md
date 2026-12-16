@@ -78,7 +78,7 @@ Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.j
 - **便签**：按打开时的稳定 Space ID 归属，旧无归属便签只迁移一次；默认本 Space，可显示其他 Space。关闭编辑器或整个 overlay 都保存，Esc 先关编辑器再退出。保存到自动创建的 `~/Documents/herdr_sticky_notes/`；冲突另存，改名/迁移仅清理未被外部改过的旧文件。Delete/Backspace 仅在卡片选择态弹确认，Enter 确认，Esc/外部点击/取消撤销；删除先保存再移除索引，**保留本地文件、不进废纸篓**。索引/草稿在 `appHome()/data/sticky-notes/`，不用按 overlay 分仓的 localStorage，不扫 Documents，最多 300 张；尺寸以 `mod.json` 为准（当前 68%×72%）。
 - **Agent 关闭保护**：按当前 program/有效状态判断；`program.shell=true` 优先排除，quit 后残留的 `pane.app` 不能触发确认。同 Tab 其他分屏仍有 Agent 则继续保护。确认锁定原 tab ID 且执行前检查存在；Enter/确认才关闭，Esc/外部点击/再次 Cmd+W/销毁仅取消。
 - **Agent 标题与侧栏**：Codex 等用实时终端标题；agy 的 `report.msg` 不是标题。只按明确 conversation ID 读服务或有界 annotations 元数据，不读聊天历史、不猜 cwd/最近会话。标题与缓存绑定会话、终端创建时间及前台 PID，旧 worker 校验身份后才写入；无标题回退手动名/程序名，不新增轮询。保留当前极简侧栏与细线图标，字号由补丁维护（主列表 12.5px、子 Agent 12px），不改终端全局字体。
-- **hopen/hget**：经 `hc label` 同步请求，不用 OSC 7501 或 SSH 转发。顶栏 200ms 纯内存扫描、按请求 ID 去重并清 label，不能因窗口后台跳过；空闲不重绘。CLI 同步检查所有权，不覆盖第三方文件。下载保持确认、4 MiB 二进制分片、取消清 `.part`、目录临时包 finally 清理、避重名原子落盘。
+- **hopen/hget**：经 `hc label` 同步请求，不用 OSC 7501 或 SSH 转发。顶栏 500ms（后台 2000ms）纯内存扫描、按请求 ID 去重并清 label，不能因窗口后台跳过；空闲不重绘。CLI 同步检查所有权，不覆盖第三方文件。下载保持确认、4 MiB 二进制分片、取消清 `.part`、目录临时包 finally 清理、避重名原子落盘。
 - **通知/完成信箱**：只替换可确定的来源字段，保留事件标题和正文，不按当前焦点猜来源。前后台完成通知进入持久化 done-inbox，按 address+seq 去重，确认写 seen；不因超时消失，仍遵守有界存储（items 100、seen 200）。普通 Toast 在信箱上方显示并按原超时消失；堆叠动画用原生 transition。后台系统通知保留唤起和跳回目标能力。
 - **资源监控/复制提示**：资源采样仅可见且聚焦 SSH Space 时运行，单飞、退避，失焦/本机停止；优先 cgroup 配额与 Working Set。复制提示使用被动鼠标事件，无后台轮询；Codex 配置保留注释、尊重显式 `never`，不伪造 TERM_PROGRAM。
 

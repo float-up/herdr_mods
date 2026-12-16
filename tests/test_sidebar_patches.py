@@ -17,6 +17,7 @@ from sheet_side_patch import (
 )
 from spaces_patch import patch_spaces
 from status_patch import patch_status
+from tabs_patch import patch_tabs
 
 
 HERDR_HOME = Path(os.environ.get("HERDR_APP_HOME", Path.home() / ".config/herdr-app"))
@@ -42,6 +43,9 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("applyOrder([null, ...remote], savedMachineOrder, machineOrderKey)", patched)
         self.assertIn("finishMachineDrag", patched)
         self.assertIn("on_window_mouse_up", patched)
+        self.assertIn("buildTabCwds", patched)
+        self.assertIn("const minInterval = fast ? 0 : (visible ? 1200 : 4000);", patched)
+        self.assertIn("if (changed) cx.notify();", patched)
 
     def test_patch_agents_adds_space_group_dividers_and_aligns_font_size(self):
         upstream = HERDR_HOME / "mods/session-agents/upstream.js"
@@ -61,6 +65,8 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, (g) => g.space)", patched)
         self.assertIn("finishGroupDrag", patched)
         self.assertIn("on_window_mouse_up", patched)
+        self.assertIn("const liveKidsByParent = new Map();", patched)
+        self.assertIn("this.tree(liveKidsByParent, a.address)", patched)
 
     def test_patch_chrome_refines_sidebar_brand_and_footer(self):
         upstream = HERDR_HOME / "mods/workspace-chrome/main.js"
@@ -156,6 +162,18 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn("shortcutsHelp: true", patched)
         self.assertIn("renderShortcutsDialog", patched)
         self.assertIn('machineDisplayName(space?.machine, shared("machine.aliases"))', patched)
+        self.assertNotIn("const list = agents();", patched)
+
+    def test_patch_tabs_snapshots_panes_once_per_render(self):
+        upstream = HERDR_HOME / "mods/tabs/main.js"
+        if not upstream.is_file():
+            self.skipTest("Installed Herdr tabs mod not found")
+        patched = patch_tabs(upstream.read_text())
+        self.assertIn("const allPanes = panes();", patched)
+        self.assertIn("const lead = leadByTab.get(c.id);", patched)
+        self.assertIn("const filesActive = isFilesPaneActive(selected, allPanes);", patched)
+        self.assertIn("const changesActive = isChangesTabActive(selected, allPanes);", patched)
+        self.assertNotIn("panes().find(p => p.tab === c.id", patched)
 
     def test_patch_picker_displays_machine_aliases(self):
         upstream = HERDR_HOME / "mods/picker/main.js"

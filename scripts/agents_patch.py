@@ -55,6 +55,53 @@ def patch_agents(source):
       .text_size(12)''',
         ),
         (
+            '''  tree(all, addr, lead = []) {
+    const kids = all.filter((k) => k.parent === addr && k.state === "live");
+    return kids.flatMap((k, i) => {
+      const last = i === kids.length - 1;
+      return [
+        { t: k, lines: [...lead, last ? "└" : "├"] },
+        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
+      ];
+    });
+  }''',
+            '''  tree(all, addr, lead = []) {
+    const kids = all instanceof Map
+      ? (all.get(addr) ?? [])
+      : all.filter((k) => k.parent === addr && k.state === "live");
+    if (!kids.length) return [];
+    return kids.flatMap((k, i) => {
+      const last = i === kids.length - 1;
+      return [
+        { t: k, lines: [...lead, last ? "└" : "├"] },
+        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
+      ];
+    });
+  }''',
+        ),
+        (
+            '''    const all = terminals();
+    this.migratePins(all);''',
+            '''    const all = terminals();
+    const liveKidsByParent = new Map();
+    for (const k of all) {
+      if (k.parent && k.state === "live") {
+        let bucket = liveKidsByParent.get(k.parent);
+        if (!bucket) { bucket = []; liveKidsByParent.set(k.parent, bucket); }
+        bucket.push(k);
+      }
+    }
+    this.migratePins(all);''',
+        ),
+        (
+            'const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));',
+            'const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(liveKidsByParent, a.address).map((s) => s.t.address)));',
+        ),
+        (
+            'const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));',
+            'const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(liveKidsByParent, a.address).map((s) => kidRank(s.t)))]));',
+        ),
+        (
             '  subRow(t, s, shown, compact) {',
             '  subRow(t, s, shown, compact, groupSpace = null) {',
         ),
@@ -122,7 +169,7 @@ def patch_agents(source):
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };''',
             '''    const withKids = (a, i, groupSpace = null) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
+      const subs = collapsed ? [] : this.tree(liveKidsByParent, a.address);
       const r = row(a, i, subs, groupSpace);
       if (this.folded.has(a.address)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, groupSpace))];
