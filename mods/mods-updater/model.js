@@ -2,9 +2,82 @@
 
 export const UPDATER_STATE_KEY = 'herdr.modsUpdater.state.v1';
 export const META_REL_PATH = 'data/mods-updater/install-meta.json';
+export const RUN_STATE_REL_PATH = 'data/mods-updater/run-state.json';
+export const UPDATER_LABEL_KEY = 'herdr.modsUpdater';
+export const UPDATER_LABEL_VALUE = '1';
 export const DAILY_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const FAILURE_RETRY_MS = 2 * 60 * 60 * 1000;
 export const MANUAL_REFRESH_STALE_MS = 5 * 60 * 1000;
+
+export const UPDATE_TERMINAL_SCRIPT = [
+  'RUN_ID="$1"',
+  'STATUS_FILE="$2"',
+  'REPO_PATH="$3"',
+  'REMOTE="$4"',
+  'BRANCH="$5"',
+  'APP_HOME="$6"',
+  'SKIP_REMOTE_CLI="${7:-0}"',
+  'WAIT_FOR_ENTER="${8:-1}"',
+  'mkdir -p "$(dirname "$STATUS_FILE")"',
+  'write_status() {',
+  '  tmp="${STATUS_FILE}.tmp.$$"',
+  '  printf \'{"runId":"%s","status":"%s","step":"%s","exitCode":%d,"updatedAt":%s000}\\n\' "$RUN_ID" "$1" "$2" "$3" "$(date +%s)" > "$tmp" && mv -f "$tmp" "$STATUS_FILE"',
+  '}',
+  'wait_to_close() {',
+  '  if [ "$WAIT_FOR_ENTER" = "1" ]; then',
+  '    IFS= read -r _ || true',
+  '  fi',
+  '}',
+  'printf \'\\033[1;36m==============================================================\\033[0m\\n\'',
+  'printf \'\\033[1m  Herdr Mods 一键更新\\033[0m\\n\'',
+  'printf \'  仓库: %s\\n\' "$REPO_PATH"',
+  'printf \'  目标: %s/%s\\n\' "$REMOTE" "$BRANCH"',
+  'printf \'\\033[1;36m==============================================================\\033[0m\\n\\n\'',
+  'write_status "running" "pull" 0',
+  'printf \'\\033[1;36m==> [1/2] 拉取最新代码\\033[0m\\n\'',
+  'printf \'\\033[2m$ git pull --ff-only %s %s\\033[0m\\n\\n\' "$REMOTE" "$BRANCH"',
+  'if ! cd "$REPO_PATH"; then',
+  '  rc=$?',
+  '  write_status "error" "cd" "$rc"',
+  '  printf \'\\n\\033[1;31m✗ 无法进入仓库目录 (exit %d)\\033[0m\\n\' "$rc"',
+  '  printf \'\\033[2m按 Enter 键，或点击右上角「关闭」退出此窗口…\\033[0m\'',
+  '  wait_to_close',
+  '  exit "$rc"',
+  'fi',
+  'git pull --ff-only "$REMOTE" "$BRANCH"',
+  'rc=$?',
+  'if [ "$rc" -ne 0 ]; then',
+  '  write_status "error" "pull" "$rc"',
+  '  printf \'\\n\\033[1;31m✗ git pull --ff-only 失败 (exit %d)\\033[0m\\n\' "$rc"',
+  '  printf \'\\033[2m请查看上方日志；按 Enter 键或点击右上角「关闭」退出此窗口…\\033[0m\'',
+  '  wait_to_close',
+  '  exit "$rc"',
+  'fi',
+  'write_status "running" "install" 0',
+  'printf \'\\n\\033[1;36m==> [2/2] 重新安装 Herdr Mods\\033[0m\\n\'',
+  'if [ "$SKIP_REMOTE_CLI" = "1" ]; then',
+  '  printf \'\\033[2m$ python3 scripts/install.py --skip-remote-cli\\033[0m\\n\\n\'',
+  '  HERDR_APP_HOME="$APP_HOME" python3 scripts/install.py --skip-remote-cli',
+  'else',
+  '  printf \'\\033[2m$ python3 scripts/install.py\\033[0m\\n\\n\'',
+  '  HERDR_APP_HOME="$APP_HOME" python3 scripts/install.py',
+  'fi',
+  'rc=$?',
+  'if [ "$rc" -ne 0 ]; then',
+  '  write_status "error" "install" "$rc"',
+  '  printf \'\\n\\033[1;31m✗ 安装脚本执行失败 (exit %d)\\033[0m\\n\' "$rc"',
+  '  printf \'\\033[2m请查看上方日志；按 Enter 键或点击右上角「关闭」退出此窗口…\\033[0m\'',
+  '  wait_to_close',
+  '  exit "$rc"',
+  'fi',
+  'write_status "ok" "done" 0',
+  'printf \'\\n\\033[1;32m==============================================================\\033[0m\\n\'',
+  'printf \'\\033[1;32m  ✓ Herdr Mods 已更新并重新安装完成\\033[0m\\n\'',
+  'printf \'  按 Enter 键，或点击右上角「完成并关闭」退出此窗口\\n\'',
+  'printf \'\\033[1;32m==============================================================\\033[0m\\n\'',
+  'wait_to_close',
+  'exit 0',
+].join('\n');
 
 const FIELD_SEP = '\x1f';
 const GIT_LOG_FORMAT = '%H%x1f%h%x1f%s%x1f%an%x1f%cs%x1f%b';
@@ -18,6 +91,7 @@ export function normalizeState(raw) {
     lastNotifiedAt: typeof s.lastNotifiedAt === 'number' && Number.isFinite(s.lastNotifiedAt) ? s.lastNotifiedAt : 0,
     lastNotifiedCommit: typeof s.lastNotifiedCommit === 'string' && s.lastNotifiedCommit ? s.lastNotifiedCommit : null,
     skippedCommit: typeof s.skippedCommit === 'string' && s.skippedCommit ? s.skippedCommit : null,
+    lastCompletedRunId: typeof s.lastCompletedRunId === 'string' && s.lastCompletedRunId ? s.lastCompletedRunId : null,
     latest: s.latest && typeof s.latest === 'object' ? s.latest : null,
   };
 }
@@ -138,13 +212,14 @@ export function markSkipped(rawState, commit) {
   };
 }
 
-export function markUpdated(rawState, updatedMeta, now = Date.now()) {
+export function markUpdated(rawState, updatedMeta, now = Date.now(), runId = null) {
   const state = normalizeState(rawState);
   return {
     ...state,
     lastCheckedAt: now,
     lastAttemptAt: now,
     skippedCommit: null,
+    lastCompletedRunId: typeof runId === 'string' && runId ? runId : state.lastCompletedRunId,
     latest: updatedMeta
       ? {
           hasUpdate: false,
@@ -250,11 +325,130 @@ export async function checkForUpdates(meta, execFn, now = Date.now()) {
   };
 }
 
-export async function runOneClickUpdate(meta, execFn, onProgress) {
-  if (!meta) return { ok: false, error: '未找到安装元数据，无法自动更新。' };
-  const { repoPath, remote, branch } = meta;
+export function createRunId(now = Date.now()) {
+  return `${now}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
-  onProgress?.('正在检查本地仓库状态…');
+export function parseRunAddress(stdout) {
+  const lines = String(stdout ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  let data;
+  try {
+    data = JSON.parse(lines[lines.length - 1]);
+  } catch {
+    return null;
+  }
+  const raw = typeof data?.address === 'string' ? data.address.trim() : '';
+  return raw || null;
+}
+
+export function parseRunState(raw, expectedRunId = null) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== 'object') return null;
+  const runId = typeof data.runId === 'string' ? data.runId.trim() : '';
+  if (!runId) return null;
+  if (expectedRunId && runId !== expectedRunId) return null;
+  const status = data.status === 'ok' || data.status === 'error' || data.status === 'running'
+    ? data.status
+    : 'running';
+  const step = typeof data.step === 'string' ? data.step.trim() : '';
+  const exitCode = Number.isInteger(data.exitCode) ? data.exitCode : 0;
+  const updatedAt = typeof data.updatedAt === 'number' && Number.isFinite(data.updatedAt) ? data.updatedAt : 0;
+  return { runId, status, step, exitCode, updatedAt };
+}
+
+export function buildUpdateTerminalRunArgs({
+  meta,
+  runId,
+  statusFile,
+  appHomeDir,
+  skipRemoteCli = false,
+  waitForEnter = true,
+}) {
+  const repoPath = meta?.repoPath ?? '';
+  const remote = meta?.remote || 'origin';
+  const branch = meta?.branch || 'main';
+  return [
+    'run',
+    '--json',
+    '--bg',
+    '--rm',
+    '--no-parent',
+    '--no-notify',
+    '--cwd',
+    repoPath,
+    '--label',
+    `${UPDATER_LABEL_KEY}=${UPDATER_LABEL_VALUE}`,
+    '--label',
+    `${UPDATER_LABEL_KEY}.run=${runId}`,
+    '--',
+    '/bin/sh',
+    '-c',
+    UPDATE_TERMINAL_SCRIPT,
+    'mods-updater',
+    String(runId),
+    String(statusFile),
+    String(repoPath),
+    String(remote),
+    String(branch),
+    String(appHomeDir ?? ''),
+    skipRemoteCli ? '1' : '0',
+    waitForEnter ? '1' : '0',
+  ];
+}
+
+export function describeRunnerStep({ status, step, exitCode, remote = 'origin', branch = 'main', shortCommit = '' }) {
+  if (status === 'ok') {
+    return {
+      badge: '更新完成',
+      tone: 'green',
+      detail: shortCommit
+        ? `当前版本 ${shortCommit} · 按 Enter 或点击「完成并关闭」退出`
+        : '已完成重新安装 · 按 Enter 或点击「完成并关闭」退出',
+    };
+  }
+  if (status === 'error') {
+    const failedLabel = step === 'pull'
+      ? 'git pull --ff-only 失败'
+      : step === 'cd'
+        ? '无法进入仓库目录'
+        : '安装脚本执行失败';
+    return {
+      badge: `失败 (${exitCode || 1})`,
+      tone: 'red',
+      detail: `${failedLabel} · 请查看下方终端日志，按 Enter 或点击「关闭」退出`,
+    };
+  }
+  if (step === 'install') {
+    return {
+      badge: '安装中',
+      tone: 'accent',
+      detail: '$ python3 scripts/install.py',
+    };
+  }
+  if (step === 'pull') {
+    return {
+      badge: '拉取中',
+      tone: 'accent',
+      detail: `$ git pull --ff-only ${remote} ${branch}`,
+    };
+  }
+  return {
+    badge: '启动中',
+    tone: 'accent',
+    detail: '正在启动更新终端…',
+  };
+}
+
+export async function checkWorkspaceClean(meta, execFn) {
+  if (!meta) return { ok: false, error: '未找到安装元数据，无法自动更新。' };
+  const { repoPath } = meta;
   const statusCall = await safeExec(execFn, 'git', ['-C', repoPath, 'status', '--porcelain', '--untracked-files=no'], { timeout: 5000 });
   if (!statusCall.ok) {
     return { ok: false, error: statusCall.error || '无法读取本地 Git 仓库状态' };
@@ -270,6 +464,16 @@ export async function runOneClickUpdate(meta, execFn, onProgress) {
       error: '本地仓库存在未提交的改动，为避免覆盖，请手动更新。',
     };
   }
+  return { ok: true };
+}
+
+export async function runOneClickUpdate(meta, execFn, onProgress) {
+  if (!meta) return { ok: false, error: '未找到安装元数据，无法自动更新。' };
+  const { repoPath, remote, branch } = meta;
+
+  onProgress?.('正在检查本地仓库状态…');
+  const cleanRes = await checkWorkspaceClean(meta, execFn);
+  if (!cleanRes.ok) return cleanRes;
 
   onProgress?.(`正在拉取 ${remote}/${branch}…`);
   const pullCall = await safeExec(execFn, 'git', ['-C', repoPath, 'pull', '--ff-only', remote, branch], { timeout: 30000 });

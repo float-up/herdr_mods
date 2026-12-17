@@ -1,12 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   DAILY_INTERVAL_MS,
   FAILURE_RETRY_MS,
+  UPDATER_LABEL_KEY,
+  UPDATER_LABEL_VALUE,
+  UPDATE_TERMINAL_SCRIPT,
   buildManualUpdateCommand,
+  buildUpdateTerminalRunArgs,
   buildUpdateToast,
   checkForUpdates,
+  checkWorkspaceClean,
+  describeRunnerStep,
   isDailyCheckDue,
   markAttempted,
   markCheckSucceeded,
@@ -15,6 +24,8 @@ import {
   markUpdated,
   normalizeMeta,
   parseGitLatestOutput,
+  parseRunAddress,
+  parseRunState,
   runOneClickUpdate,
   shouldNotifyUpdate,
 } from '../mods/mods-updater/model.js';
@@ -192,4 +203,148 @@ test('mods-updater dialog passes live on_click cx to startUpdate and refresh', (
   assert.match(src, /renderFooter\s*\(\s*t\s*,\s*p\s*\)/);
   assert.match(src, /btn\('mods-updater-apply'[\s\S]*?\(_e,\s*cx\)\s*=>\s*this\.startUpdate\(cx\)/);
   assert.match(src, /btn\('mods-updater-recheck'[\s\S]*?\(_e,\s*cx\)\s*=>\s*this\.refresh\(cx,\s*true\)/);
+  // Runner mode must return early from init() before bootstrap() so hot-reloads never jump back to checking.
+  assert.match(src, /if\s*\(this\.mode === 'runner'\)[\s\S]*?return;\s*\}/);
+});
+
+test('terminal runner helpers build argv, parse address/state, and guard runId', () => {
+  const meta = normalizeMeta({
+    repo_path: "/tmp/repo with space's",
+    commit: '1111111111111111111111111111111111111111',
+    branch: 'main',
+    remote: 'origin',
+  });
+  const args = buildUpdateTerminalRunArgs({
+    meta,
+    runId: '1700-abc123',
+    statusFile: '/tmp/app-home/data/mods-updater/run-state.json',
+    appHomeDir: '/tmp/app-home',
+  });
+  assert.equal(args[0], 'run');
+  assert.ok(args.includes('--bg'));
+  assert.ok(args.includes('--rm'));
+  assert.ok(args.includes(`${UPDATER_LABEL_KEY}=${UPDATER_LABEL_VALUE}`));
+  const sepIdx = args.indexOf('--');
+  assert.equal(args[sepIdx + 1], '/bin/sh');
+  assert.equal(args[sepIdx + 2], '-c');
+  assert.equal(args[sepIdx + 3], UPDATE_TERMINAL_SCRIPT);
+  assert.equal(args[sepIdx + 4], 'mods-updater');
+  assert.equal(args[sepIdx + 5], '1700-abc123');
+  assert.equal(args[sepIdx + 7], "/tmp/repo with space's");
+
+  assert.equal(parseRunAddress('{"address":"t9a","state":"live"}\n'), 't9a');
+  assert.equal(parseRunAddress('not json'), null);
+
+  const rawState = JSON.stringify({ runId: 'run-2', status: 'running', step: 'install', exitCode: 0, updatedAt: 1234 });
+  assert.equal(parseRunState(rawState, 'run-1'), null);
+  assert.deepEqual(parseRunState(rawState, 'run-2'), {
+    runId: 'run-2',
+    status: 'running',
+    step: 'install',
+    exitCode: 0,
+    updatedAt: 1234,
+  });
+
+  assert.equal(describeRunnerStep({ status: 'running', step: 'pull', remote: 'origin', branch: 'main' }).detail, '$ git pull --ff-only origin main');
+  assert.equal(describeRunnerStep({ status: 'running', step: 'install' }).detail, '$ python3 scripts/install.py');
+  assert.equal(describeRunnerStep({ status: 'ok', shortCommit: 'abcdef0' }).tone, 'green');
+  assert.equal(describeRunnerStep({ status: 'error', step: 'install', exitCode: 2 }).tone, 'red');
+
+  const updated = markUpdated(null, meta, 9999, 'run-2');
+  assert.equal(updated.lastCompletedRunId, 'run-2');
+});
+
+test('UPDATE_TERMINAL_SCRIPT executes real git pull + install.py and writes atomic run-state', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-updater-script-'));
+  try {
+    const bare = path.join(root, 'origin.git');
+    const seed = path.join(root, 'seed');
+    const repo = path.join(root, 'repo');
+    const appHomeDir = path.join(root, 'app-home');
+    const statusFile = path.join(appHomeDir, 'data/mods-updater/run-state.json');
+
+    execFileSync('git', ['init', '--bare', bare], { stdio: 'ignore' });
+    execFileSync('git', ['clone', bare, seed], { stdio: 'ignore' });
+    execFileSync('git', ['-C', seed, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', seed, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', seed, 'checkout', '-b', 'main'], { stdio: 'ignore' });
+    fs.mkdirSync(path.join(seed, 'scripts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(seed, 'scripts/install.py'),
+      'import os, sys\nprint("fake install v1", os.environ.get("HERDR_APP_HOME"))\n',
+    );
+    execFileSync('git', ['-C', seed, 'add', '.']);
+    execFileSync('git', ['-C', seed, 'commit', '-m', 'init v1'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', seed, 'push', '-u', 'origin', 'main'], { stdio: 'ignore' });
+
+    execFileSync('git', ['clone', '-b', 'main', bare, repo], { stdio: 'ignore' });
+
+    // Commit v2 on origin with a working install.py
+    fs.writeFileSync(
+      path.join(seed, 'scripts/install.py'),
+      'import os\nprint("fake install v2 home=" + os.environ.get("HERDR_APP_HOME", ""))\n',
+    );
+    execFileSync('git', ['-C', seed, 'add', '.']);
+    execFileSync('git', ['-C', seed, 'commit', '-m', 'feat: v2'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', seed, 'push', 'origin', 'main'], { stdio: 'ignore' });
+
+    const out = execFileSync('/bin/sh', [
+      '-c',
+      UPDATE_TERMINAL_SCRIPT,
+      'mods-updater',
+      'run-ok-1',
+      statusFile,
+      repo,
+      'origin',
+      'main',
+      appHomeDir,
+      '0',
+      '0',
+    ], { encoding: 'utf8' });
+
+    assert.match(out, /\$ git pull --ff-only origin main/);
+    assert.match(out, /\$ python3 scripts\/install\.py/);
+    assert.match(out, new RegExp(`fake install v2 home=${appHomeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.match(out, /已更新并重新安装完成/);
+
+    const okState = parseRunState(fs.readFileSync(statusFile, 'utf8'), 'run-ok-1');
+    assert.equal(okState.status, 'ok');
+    assert.equal(okState.step, 'done');
+    assert.equal(okState.exitCode, 0);
+
+    // Commit v3 with a failing install.py and verify error status file
+    fs.writeFileSync(path.join(seed, 'scripts/install.py'), 'import sys\nprint("boom")\nsys.exit(2)\n');
+    execFileSync('git', ['-C', seed, 'add', '.']);
+    execFileSync('git', ['-C', seed, 'commit', '-m', 'chore: broken install'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', seed, 'push', 'origin', 'main'], { stdio: 'ignore' });
+
+    let failedExit = 0;
+    let failOut = '';
+    try {
+      execFileSync('/bin/sh', [
+        '-c',
+        UPDATE_TERMINAL_SCRIPT,
+        'mods-updater',
+        'run-fail-2',
+        statusFile,
+        repo,
+        'origin',
+        'main',
+        appHomeDir,
+        '0',
+        '0',
+      ], { encoding: 'utf8' });
+    } catch (err) {
+      failedExit = err.status;
+      failOut = String(err.stdout || '');
+    }
+    assert.equal(failedExit, 2);
+    assert.match(failOut, /安装脚本执行失败 \(exit 2\)/);
+    const errState = parseRunState(fs.readFileSync(statusFile, 'utf8'), 'run-fail-2');
+    assert.equal(errState.status, 'error');
+    assert.equal(errState.step, 'install');
+    assert.equal(errState.exitCode, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
