@@ -178,18 +178,34 @@ export async function readInstallMeta(readTextFile, appHomeDir) {
   }
 }
 
+async function safeExec(execFn, cmd, args, opts) {
+  try {
+    return { ok: true, res: await execFn(cmd, args, opts) };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err || `${cmd} 执行失败`) };
+  }
+}
+
 export async function checkForUpdates(meta, execFn, now = Date.now()) {
   if (!meta) return { ok: false, reason: 'no-meta', error: '未找到安装元数据，请先运行 python3 scripts/install.py。' };
   const { repoPath, remote, branch, commit: installedCommit, shortCommit: installedShort, subject: installedSubject } = meta;
   const remoteRef = `${remote}/${branch}`;
 
-  const fetchRes = await execFn('git', ['-C', repoPath, 'fetch', '--quiet', remote, branch], { timeout: 15000 });
+  const fetchCall = await safeExec(execFn, 'git', ['-C', repoPath, 'fetch', '--quiet', remote, branch], { timeout: 15000 });
+  if (!fetchCall.ok) {
+    return { ok: false, reason: 'fetch-failed', error: fetchCall.error || `无法拉取 ${remoteRef}` };
+  }
+  const fetchRes = fetchCall.res;
   if (!fetchRes || fetchRes.code !== 0) {
     const detail = (fetchRes?.stderr || fetchRes?.stdout || '').trim();
     return { ok: false, reason: 'fetch-failed', error: detail || `无法拉取 ${remoteRef}` };
   }
 
-  const latestRes = await execFn('git', ['-C', repoPath, 'log', '-1', `--format=${GIT_LOG_FORMAT}`, remoteRef], { timeout: 5000 });
+  const latestCall = await safeExec(execFn, 'git', ['-C', repoPath, 'log', '-1', `--format=${GIT_LOG_FORMAT}`, remoteRef], { timeout: 5000 });
+  if (!latestCall.ok) {
+    return { ok: false, reason: 'log-failed', error: latestCall.error || `无法读取 ${remoteRef} 提交信息` };
+  }
+  const latestRes = latestCall.res;
   if (!latestRes || latestRes.code !== 0) {
     return { ok: false, reason: 'log-failed', error: (latestRes?.stderr || '').trim() || `无法读取 ${remoteRef} 提交信息` };
   }
@@ -200,7 +216,8 @@ export async function checkForUpdates(meta, execFn, now = Date.now()) {
 
   let behindCount = 0;
   if (latest.commit !== installedCommit) {
-    const countRes = await execFn('git', ['-C', repoPath, 'rev-list', '--count', `${installedCommit}..${remoteRef}`], { timeout: 5000 });
+    const countCall = await safeExec(execFn, 'git', ['-C', repoPath, 'rev-list', '--count', `${installedCommit}..${remoteRef}`], { timeout: 5000 });
+    const countRes = countCall.ok ? countCall.res : null;
     if (countRes && countRes.code === 0) {
       const parsed = Number.parseInt(String(countRes.stdout || '').trim(), 10);
       behindCount = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
@@ -238,7 +255,11 @@ export async function runOneClickUpdate(meta, execFn, onProgress) {
   const { repoPath, remote, branch } = meta;
 
   onProgress?.('正在检查本地仓库状态…');
-  const statusRes = await execFn('git', ['-C', repoPath, 'status', '--porcelain', '--untracked-files=no'], { timeout: 5000 });
+  const statusCall = await safeExec(execFn, 'git', ['-C', repoPath, 'status', '--porcelain', '--untracked-files=no'], { timeout: 5000 });
+  if (!statusCall.ok) {
+    return { ok: false, error: statusCall.error || '无法读取本地 Git 仓库状态' };
+  }
+  const statusRes = statusCall.res;
   if (!statusRes || statusRes.code !== 0) {
     return { ok: false, error: (statusRes?.stderr || '').trim() || '无法读取本地 Git 仓库状态' };
   }
@@ -251,7 +272,11 @@ export async function runOneClickUpdate(meta, execFn, onProgress) {
   }
 
   onProgress?.(`正在拉取 ${remote}/${branch}…`);
-  const pullRes = await execFn('git', ['-C', repoPath, 'pull', '--ff-only', remote, branch], { timeout: 30000 });
+  const pullCall = await safeExec(execFn, 'git', ['-C', repoPath, 'pull', '--ff-only', remote, branch], { timeout: 30000 });
+  if (!pullCall.ok) {
+    return { ok: false, error: pullCall.error || 'git pull --ff-only 失败（可能存在分叉或网络问题），请手动更新。' };
+  }
+  const pullRes = pullCall.res;
   if (!pullRes || pullRes.code !== 0) {
     const detail = (pullRes?.stderr || pullRes?.stdout || '').trim();
     return {
@@ -261,7 +286,11 @@ export async function runOneClickUpdate(meta, execFn, onProgress) {
   }
 
   onProgress?.('正在重新安装 Herdr Mods…');
-  const installRes = await execFn('python3', ['scripts/install.py'], { cwd: repoPath, timeout: 120000 });
+  const installCall = await safeExec(execFn, 'python3', ['scripts/install.py'], { cwd: repoPath, timeout: 120000 });
+  if (!installCall.ok) {
+    return { ok: false, error: installCall.error || '安装脚本执行失败' };
+  }
+  const installRes = installCall.res;
   if (!installRes || installRes.code !== 0) {
     const detail = (installRes?.stderr || installRes?.stdout || '').trim();
     const tail = detail ? detail.split('\n').slice(-6).join('\n') : '安装脚本执行失败';

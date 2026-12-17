@@ -131,26 +131,37 @@ export default class ModsUpdaterDialog extends View {
     }
 
     cx.spawn(async (taskCx) => {
-      const meta = this.meta ?? await readInstallMeta(readTextFile, appHome());
-      if (gen !== this.requestGen) return;
-      this.meta = meta;
-      const res = await checkForUpdates(meta, exec, Date.now());
-      if (gen !== this.requestGen) return;
-      if (!res.ok) {
+      try {
+        const meta = this.meta ?? await readInstallMeta(readTextFile, appHome());
+        if (gen !== this.requestGen) return;
+        this.meta = meta;
+        const res = await checkForUpdates(meta, exec, Date.now());
+        if (gen !== this.requestGen) return;
+        if (!res.ok) {
+          if (!this.info) {
+            this.phase = 'error';
+            this.error = res.error || '检查更新失败';
+          } else {
+            this.phase = 'ready';
+          }
+          taskCx.notify();
+          return;
+        }
+        this.info = res.info;
+        this.phase = 'ready';
+        this.error = null;
+        setShared(UPDATER_STATE_KEY, markCheckSucceeded(shared(UPDATER_STATE_KEY), res.info, Date.now()));
+        taskCx.notify();
+      } catch (err) {
+        if (gen !== this.requestGen) return;
         if (!this.info) {
           this.phase = 'error';
-          this.error = res.error || '检查更新失败';
+          this.error = String(err?.message || err || '检查更新失败');
         } else {
           this.phase = 'ready';
         }
         taskCx.notify();
-        return;
       }
-      this.info = res.info;
-      this.phase = 'ready';
-      this.error = null;
-      setShared(UPDATER_STATE_KEY, markCheckSucceeded(shared(UPDATER_STATE_KEY), res.info, Date.now()));
-      taskCx.notify();
     });
   }
 
@@ -173,39 +184,46 @@ export default class ModsUpdaterDialog extends View {
     cx.notify();
 
     cx.spawn(async (taskCx) => {
-      const meta = this.meta ?? await readInstallMeta(readTextFile, appHome());
-      if (gen !== this.requestGen) return;
-      this.meta = meta;
-
-      const res = await runOneClickUpdate(meta, exec, (msg) => {
+      try {
+        const meta = this.meta ?? await readInstallMeta(readTextFile, appHome());
         if (gen !== this.requestGen) return;
-        this.statusText = msg;
-        taskCx.notify();
-      });
-      if (gen !== this.requestGen) return;
+        this.meta = meta;
 
-      if (!res.ok) {
+        const res = await runOneClickUpdate(meta, exec, (msg) => {
+          if (gen !== this.requestGen) return;
+          this.statusText = msg;
+          taskCx.notify();
+        });
+        if (gen !== this.requestGen) return;
+
+        if (!res.ok) {
+          this.phase = 'error';
+          this.error = res.error || '自动更新失败';
+          taskCx.notify();
+          return;
+        }
+
+        const freshMeta = await readInstallMeta(readTextFile, appHome());
+        if (gen !== this.requestGen) return;
+        this.meta = freshMeta ?? this.meta;
+        const nextState = markUpdated(shared(UPDATER_STATE_KEY), this.meta, Date.now());
+        setShared(UPDATER_STATE_KEY, nextState);
+        this.info = nextState.latest;
+        this.phase = 'done';
+        this.statusText = '已更新并重新安装完成';
+        notify({
+          title: 'Herdr Mods 已更新',
+          body: this.meta?.shortCommit ? `当前版本 ${this.meta.shortCommit}` : '已完成重新安装',
+          level: 'success',
+          timeout: 6000,
+        });
+        taskCx.notify();
+      } catch (err) {
+        if (gen !== this.requestGen) return;
         this.phase = 'error';
-        this.error = res.error || '自动更新失败';
+        this.error = String(err?.message || err || '自动更新失败');
         taskCx.notify();
-        return;
       }
-
-      const freshMeta = await readInstallMeta(readTextFile, appHome());
-      if (gen !== this.requestGen) return;
-      this.meta = freshMeta ?? this.meta;
-      const nextState = markUpdated(shared(UPDATER_STATE_KEY), this.meta, Date.now());
-      setShared(UPDATER_STATE_KEY, nextState);
-      this.info = nextState.latest;
-      this.phase = 'done';
-      this.statusText = '已更新并重新安装完成';
-      notify({
-        title: 'Herdr Mods 已更新',
-        body: this.meta?.shortCommit ? `当前版本 ${this.meta.shortCommit}` : '已完成重新安装',
-        level: 'success',
-        timeout: 6000,
-      });
-      taskCx.notify();
     });
   }
 
@@ -439,7 +457,7 @@ export default class ModsUpdaterDialog extends View {
       );
   }
 
-  renderFooter(t, p, cx) {
+  renderFooter(t, p) {
     const hasUpdate = Boolean(this.info?.hasUpdate) && this.phase === 'ready';
 
     const btn = (id, label, primary, disabled, onClick) =>
@@ -475,7 +493,7 @@ export default class ModsUpdaterDialog extends View {
             el.child(btn('mods-updater-skip', '省略此版本', false, false, () => this.skipCurrentVersion())),
           )
           .when(!hasUpdate && this.phase !== 'updating' && this.phase !== 'checking', (el) =>
-            el.child(btn('mods-updater-recheck', '重新检查', false, false, () => this.refresh(cx, true))),
+            el.child(btn('mods-updater-recheck', '重新检查', false, false, (_e, cx) => this.refresh(cx, true))),
           ),
       )
       .child(
@@ -483,12 +501,12 @@ export default class ModsUpdaterDialog extends View {
           .gap(8)
           .child(btn('mods-updater-later', hasUpdate ? '稍后' : '关闭', false, this.phase === 'updating', () => this.dismiss()))
           .when(hasUpdate, (el) =>
-            el.child(btn('mods-updater-apply', '一键更新', true, false, () => this.startUpdate(cx))),
+            el.child(btn('mods-updater-apply', '一键更新', true, false, (_e, cx) => this.startUpdate(cx))),
           ),
       );
   }
 
-  render(cx) {
+  render() {
     const t = theme();
     const p = palette(t);
     return v_flex()
@@ -502,6 +520,6 @@ export default class ModsUpdaterDialog extends View {
       })
       .child(this.renderHeader(t, p))
       .child(this.renderBody(t, p))
-      .child(this.renderFooter(t, p, cx));
+      .child(this.renderFooter(t, p));
   }
 }
