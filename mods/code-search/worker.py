@@ -21,81 +21,134 @@ LEASE = 8
 MAX_FILES = 200
 
 
-def fuzzy_score(path, query):
-    """Ordered subsequences per whitespace token; basename/contiguous wins."""
-    path = path.casefold()
-    base = path.rsplit('/', 1)[-1]
-    tokens = query.casefold().split()
-    score = -len(path) * 0.01
+_COMMON_RANK = {c: i for i, c in enumerate("jqxzvkbywfgpmucldhrsnioate/_.-0123456789")}
+
+
+def _subsequence(value, token):
+    position = -1
+    first = -1
+    find = value.find
+    for char in token:
+        position = find(char, position + 1)
+        if position < 0:
+            return None
+        if first < 0:
+            first = position
+    return position - first + 1 - len(token)
+
+
+def _score_tokens(path, tokens, req_chars=()):
+    folded = path.lower() if path.isascii() else path.casefold()
+    for ch in req_chars:
+        if ch not in folded:
+            return None
+    slash = folded.rfind('/')
+    base = folded[slash + 1:] if slash >= 0 else folded
+    score = -len(folded) * 0.01
     for token in tokens:
         if token == base:
             score += 1000
         elif token in base:
             score += 600 + (80 if base.startswith(token) else 0) - len(base)
-        elif token in path:
-            score += 250 - path.index(token)
+        elif token in folded:
+            score += 250 - folded.find(token)
         else:
-            def subsequence(value):
-                position = -1
-                first = -1
-                for char in token:
-                    position = value.find(char, position + 1)
-                    if position < 0:
-                        return None
-                    if first < 0:
-                        first = position
-                return position - first + 1 - len(token)
-            gap = subsequence(base)
+            gap = _subsequence(base, token)
             if gap is not None:
                 score += 160 - gap
             else:
-                gap = subsequence(path)
+                gap = _subsequence(folded, token)
                 if gap is None:
                     return None
                 score += 60 - gap
     return score
 
 
+def fuzzy_score(path, query):
+    """Ordered subsequences per whitespace token; basename/contiguous wins."""
+    tokens = tuple(query.casefold().split())
+    return _score_tokens(path, tokens)
+
+
 class FileMatches:
     def __init__(self, query):
         self.query = query
+        self.tokens = tuple(query.casefold().split())
+        # Deduplicated required chars sorted rarest-first for fast C-level pre-rejection.
+        seen = []
+        seen_set = set()
+        for tok in self.tokens:
+            for ch in tok:
+                if ch not in seen_set:
+                    seen_set.add(ch)
+                    seen.append(ch)
+        seen.sort(key=lambda c: _COMMON_RANK.get(c, -1))
+        self.req_chars = tuple(seen)
         self.buffer = bytearray()
         self.heap = []
         self.scanned = self.matches = 0
+        self._dirty = True
+        self._cached_snapshot = []
 
     def feed(self, chunk):
-        self.buffer.extend(chunk)
-        while True:
-            end = self.buffer.find(0)
-            if end < 0:
-                break
-            raw = bytes(self.buffer[:end])
-            del self.buffer[:end + 1]
-            self.scanned += 1
+        if self.buffer:
+            data = bytes(self.buffer) + chunk
+            self.buffer.clear()
+        else:
+            data = chunk
+        parts = data.split(b'\x00')
+        tail = parts.pop()
+        if tail:
+            if len(tail) > 65536:
+                raise ValueError('Oversized filename record')
+            self.buffer.extend(tail)
+        if not parts:
+            return
+        tokens = self.tokens
+        req_chars = self.req_chars
+        heap = self.heap
+        heappush = heapq.heappush
+        heapreplace = heapq.heapreplace
+        max_files = MAX_FILES
+        scanned = self.scanned
+        matches = self.matches
+        dirty = self._dirty
+        for raw in parts:
+            scanned += 1
             try:
-                path = raw.decode('utf-8', 'strict')
+                path = raw.decode('utf-8')
             except UnicodeDecodeError:
                 continue  # Never open a replacement-character path by mistake.
-            score = fuzzy_score(path, self.query)
-            if score is None:
-                continue
-            self.matches += 1
+            if not tokens:
+                score = -len(path) * 0.01
+            else:
+                score = _score_tokens(path, tokens, req_chars)
+                if score is None:
+                    continue
+            matches += 1
             entry = (score, path)
-            if len(self.heap) < MAX_FILES:
-                heapq.heappush(self.heap, entry)
-            elif entry > self.heap[0]:
-                heapq.heapreplace(self.heap, entry)
-        if len(self.buffer) > 65536:
-            raise ValueError('Oversized filename record')
+            if len(heap) < max_files:
+                heappush(heap, entry)
+                dirty = True
+            elif entry > heap[0]:
+                heapreplace(heap, entry)
+                dirty = True
+        self.scanned = scanned
+        self.matches = matches
+        self._dirty = dirty
 
     def snapshot(self):
+        if not self._dirty:
+            return self._cached_snapshot
         rows, size = [], 0
         for score, path in sorted(self.heap, reverse=True):
             row = {'path': path, 'line': 1, 'column': 1, 'score': score}
-            size += len(json.dumps(row, ensure_ascii=True))
+            size += (len(path) + 52) if path.isascii() else len(json.dumps(row, ensure_ascii=True))
             if size > 512 * 1024:
                 break
             rows.append(row)
+        self._cached_snapshot = rows
+        self._dirty = False
         return rows
 
 
@@ -156,23 +209,30 @@ class Parser:
         self.path = None
 
     def feed(self, chunk):
-        self.buffer.extend(chunk)
-        while True:
+        if self.buffer:
+            buf = bytes(self.buffer) + chunk
+            self.buffer.clear()
+        else:
+            buf = chunk
+        pos = 0
+        length = len(buf)
+        find = buf.find
+        while pos < length:
             if self.path is None:
-                end = self.buffer.find(0)
+                end = find(b"\x00", pos)
                 if end < 0:
                     break
-                raw_path = bytes(self.buffer[:end])
-                del self.buffer[:end + 1]
+                raw_path = buf[pos:end]
+                pos = end + 1
                 try:
-                    self.path = raw_path.decode("utf-8", "strict")
+                    self.path = raw_path.decode("utf-8")
                 except UnicodeDecodeError:
                     self.path = False  # Skip non-UTF-8 filename record cleanly.
-            end = self.buffer.find(b"\n")
+            end = find(b"\n", pos)
             if end < 0:
                 break
-            record = bytes(self.buffer[:end])
-            del self.buffer[:end + 1]
+            record = buf[pos:end]
+            pos = end + 1
             path, self.path = self.path, None
             if path is False:
                 continue
@@ -189,10 +249,12 @@ class Parser:
             start = 0 if text.startswith(b"[Omitted long line") else max(0, col - 1 - 100)
             snippet = text[start:start + 700].decode("utf-8", "replace").rstrip("\r")
             yield {"path": path, "line": lineno, "column": col,
-                   "text": ("…" if start else "") + snippet,
-                   "offset": len(text[start:col - 1].decode("utf-8", "replace")) + bool(start)}
-        if len(self.buffer) > 64 * 1024:
-            raise ValueError("Unexpected oversized ripgrep record")
+                   "text": ("…" if start else "") + snippet}
+        if pos < length:
+            rem = length - pos
+            if rem > 64 * 1024:
+                raise ValueError("Unexpected oversized ripgrep record")
+            self.buffer.extend(buf[pos:])
 
 
 def run(token, options):
@@ -283,33 +345,43 @@ def run(token, options):
                         if not files and rows:
                             queue.extendleft(reversed(rows))
                 elif not done:
-                    try:
-                        chunk = os.read(key.fileobj.fileno(), 32768)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                    elif key.data == "err":
-                        error = (error + chunk.decode("utf-8", "replace"))[:4096]
-                    elif files:
+                    fd = key.fileobj.fileno()
+                    for _ in range(16):
+                        if done:
+                            break
                         try:
-                            files.feed(chunk)
-                        except Exception as exc:
-                            error = str(exc)
-                            stop("error")
-                    else:
-                        try:
-                            for row in parser.feed(chunk):
-                                size = len(json.dumps(row, ensure_ascii=True))
-                                if count >= MAX_RESULTS or total + size > MAX_BYTES:
-                                    stop("limit")
-                                    break
-                                count += 1
-                                total += size
-                                queue.append(row)
-                        except Exception as exc:
-                            error = str(exc)
-                            stop("error")
+                            chunk = os.read(fd, 65536)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            break
+                        if key.data == "err":
+                            error = (error + chunk.decode("utf-8", "replace"))[:4096]
+                        elif files:
+                            try:
+                                files.feed(chunk)
+                            except Exception as exc:
+                                error = str(exc)
+                                stop("error")
+                        else:
+                            try:
+                                for row in parser.feed(chunk):
+                                    p_s = row["path"]
+                                    t_s = row["text"]
+                                    if p_s.isascii() and t_s.isascii() and total < MAX_BYTES - 65536:
+                                        size = len(p_s) + len(t_s) + 64
+                                    else:
+                                        size = len(json.dumps(row, ensure_ascii=True))
+                                    if count >= MAX_RESULTS or total + size > MAX_BYTES:
+                                        stop("limit")
+                                        break
+                                    count += 1
+                                    total += size
+                                    queue.append(row)
+                            except Exception as exc:
+                                error = str(exc)
+                                stop("error")
             pipes = any(k.data in ("out", "err") for k in selector.get_map().values())
             if not done and not pipes and proc.poll() is not None:
                 done = True

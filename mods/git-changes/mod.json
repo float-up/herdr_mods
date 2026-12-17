@@ -2,7 +2,7 @@
   "place": "none",
   "title": "Changes",
   "focusable": true,
-  "overlay": { "kind": "popup", "width": 1, "height": 1 },
+  "overlay": { "kind": "popup", "frame": "none", "width": 2, "height": 2 },
   "palette": [
     {
       "title": "查看 Git 改动 / Git Changes",

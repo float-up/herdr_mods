@@ -183,7 +183,8 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         if not upstream.is_file():
             self.skipTest("Installed Herdr picker mod not found")
         patched = patch_picker(upstream.read_text())
-        self.assertIn('machineDisplayName(r.machine, shared("machine.aliases"))', patched)
+        self.assertIn('const machineAliases = shared("machine.aliases");', patched)
+        self.assertIn('machineDisplayName(r.machine, machineAliases)', patched)
 
     def test_patch_sheet_side_supports_machine_aliases(self):
         sheet_side = HERDR_HOME / "mods/sheet-side"

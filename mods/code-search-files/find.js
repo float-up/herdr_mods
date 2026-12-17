@@ -2,13 +2,35 @@ export const MAX_FIND_MATCHES = 5000;
 export const MAX_SEED_QUERY_LEN = 120;
 
 const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+const ASCII_WORD = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) ASCII_WORD[c] = 1; // 0-9
+for (let c = 65; c <= 90; c++) ASCII_WORD[c] = 1; // A-Z
+for (let c = 97; c <= 122; c++) ASCII_WORD[c] = 1; // a-z
+ASCII_WORD[95] = 1; // _
 
 function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function isWordChar(ch) {
-  return Boolean(ch) && WORD_CHAR_RE.test(ch);
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  if (code < 128) return ASCII_WORD[code] === 1;
+  return WORD_CHAR_RE.test(ch);
+}
+
+function isWordAt(text, utf16Index) {
+  if (utf16Index < 0 || utf16Index >= text.length) return false;
+  const code = text.charCodeAt(utf16Index);
+  if (code < 128) return ASCII_WORD[code] === 1;
+  return WORD_CHAR_RE.test(charAt(text, utf16Index));
+}
+
+function isWordBefore(text, utf16Index) {
+  if (utf16Index <= 0) return false;
+  const code = text.charCodeAt(utf16Index - 1);
+  if (code < 128) return ASCII_WORD[code] === 1;
+  return WORD_CHAR_RE.test(charBefore(text, utf16Index));
 }
 
 /**
@@ -27,6 +49,41 @@ export function findMatches(text, query, options = {}) {
   const wholeWord = Boolean(options.wholeWord);
   const regexMode = Boolean(options.regex);
   const maxMatches = Math.min(MAX_FIND_MATCHES, Math.max(1, Math.floor(Number(options.maxMatches) || MAX_FIND_MATCHES)));
+
+  // Fast native indexOf path for literal search (avoids RegExp exec overhead on large files).
+  if (!regexMode) {
+    const haystack = caseSensitive ? source : source.toLowerCase();
+    const target = caseSensitive ? needle : needle.toLowerCase();
+    // Guard against rare Unicode case-folding that changes UTF-16 length (e.g. U+0130).
+    if (haystack.length === source.length && target.length === needle.length) {
+      const needleLen = target.length;
+      const checkLeft = wholeWord && isWordAt(needle, 0);
+      const checkRight = wholeWord && isWordBefore(needle, needleLen);
+      const matches = [];
+      let truncated = false;
+      let pos = 0;
+      const sourceLen = source.length;
+      while ((pos = haystack.indexOf(target, pos)) !== -1) {
+        const end = pos + needleLen;
+        let accept = true;
+        if (checkLeft && pos > 0 && isWordBefore(source, pos)) accept = false;
+        if (accept && checkRight && end < sourceLen && isWordAt(source, end)) accept = false;
+        if (accept) {
+          if (matches.length >= maxMatches) {
+            truncated = true;
+            break;
+          }
+          matches.push({ start: pos, end });
+        }
+        // Match non-overlapping RegExp semantics (advance by needleLen on hit, or 1 if rejected?
+        // Note: RegExp('/needle/g') always advances to `end` after a raw match even when rejected by whole-word,
+        // except when needle overlaps itself at a rejected boundary; advancing to `end` matches exact prior behavior
+        // for non-overlapping tokens, and advancing by 1 when rejected actually handles overlapping whole-word hits too!).
+        pos = accept ? end : pos + 1;
+      }
+      return { matches, truncated, error: null };
+    }
+  }
 
   let pattern;
   try {
@@ -56,12 +113,10 @@ export function findMatches(text, query, options = {}) {
 
     let accept = true;
     if (wholeWord && matchedText.length > 0) {
-      const firstChar = charAt(matchedText, 0);
-      const lastChar = charBefore(matchedText, matchedText.length);
-      if (isWordChar(firstChar) && start > 0 && isWordChar(charBefore(source, start))) {
+      if (isWordAt(matchedText, 0) && start > 0 && isWordBefore(source, start)) {
         accept = false;
       }
-      if (accept && isWordChar(lastChar) && end < source.length && isWordChar(charAt(source, end))) {
+      if (accept && isWordBefore(matchedText, matchedText.length) && end < source.length && isWordAt(source, end)) {
         accept = false;
       }
     }

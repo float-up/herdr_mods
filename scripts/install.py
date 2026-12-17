@@ -43,6 +43,12 @@ parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-se
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
+BACKUP_IGNORE = shutil.ignore_patterns('gpui-kit.d.ts', 'herdr.d.ts', 'jsconfig.json', '__pycache__', '*.pyc')
+
+
+def backup_mod_dir(src, dst):
+    """Copy an installed mod into backup/staging without duplicating huge generated .d.ts files."""
+    shutil.copytree(src, dst, ignore=BACKUP_IGNORE)
 hopen_source = repo_root / "bin" / "hopen"
 hget_source = repo_root / "bin" / "hget"
 agy_title_sync_source = repo_root / "bin" / "herdr-agy-title-sync"
@@ -114,7 +120,7 @@ if cli_args.only in ('file-search', 'code-search', 'code-search-files'):
     with tempfile.TemporaryDirectory(prefix='herdr-recent-files-') as tmp:
         for name, destination in destinations.items():
             bundle = Path(tmp) / name
-            shutil.copytree(destination, bundle)
+            backup_mod_dir(destination, bundle)
             if name == 'code-search-files':
                 for stale in obsolete_editor_files:
                     if (bundle / stale).exists():
@@ -131,7 +137,7 @@ if cli_args.only in ('file-search', 'code-search', 'code-search-files'):
                 shutil.copy2(source / 'main.js', bundle / 'search-base.js')
             subprocess.run(['herdr-app', 'check', str(bundle)], check=True)
         for name, destination in destinations.items():
-            shutil.copytree(destination, backup / name)
+            backup_mod_dir(destination, backup / name)
             if name == 'code-search-files':
                 for stale in obsolete_editor_files:
                     if (destination / stale).exists():
@@ -158,7 +164,7 @@ if cli_args.only:
     subprocess.run(['herdr-app', 'check', str(notes_source)], check=True)
     backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     if notes_destination.exists():
-        shutil.copytree(notes_destination, backup / cli_args.only)
+        backup_mod_dir(notes_destination, backup / cli_args.only)
     notes_destination.mkdir(parents=True, exist_ok=True)
     for name in ('model.js',) + (('persistence.js',) if cli_args.only == 'sticky-notes' else ()) + ('mod.json', 'main.js'):
         shutil.copy2(notes_source / name, notes_destination / name)
@@ -180,7 +186,7 @@ install_keys(home, backup)
 if destination.exists():
     if not (destination / ".herdr-code-search-owned").exists():
         raise SystemExit("Mod name is already taken; refusing to overwrite")
-    shutil.copytree(destination, backup / "code-search")
+    backup_mod_dir(destination, backup / "code-search")
 with tempfile.TemporaryDirectory(prefix="herdr-code-search-") as temporary_bundle:
     bundle = Path(temporary_bundle)
     for file in source.iterdir():
@@ -199,7 +205,7 @@ file_destination = home / 'mods/file-search'
 if file_destination.exists():
     if not (file_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('file-search name already taken; refusing to overwrite')
-    shutil.copytree(file_destination, backup / 'file-search')
+    backup_mod_dir(file_destination, backup / 'file-search')
 with tempfile.TemporaryDirectory(prefix='herdr-file-search-') as temporary_bundle:
     bundle = Path(temporary_bundle)
     for name in ('main.js', 'mod.json'):
@@ -221,7 +227,7 @@ panel_destination = home / 'mods/files-panel'
 if panel_destination.exists():
     if not (panel_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('files-panel name already taken; refusing to overwrite')
-    shutil.copytree(panel_destination, backup / 'files-panel')
+    backup_mod_dir(panel_destination, backup / 'files-panel')
 with tempfile.TemporaryDirectory(prefix='herdr-files-panel-') as temporary_bundle:
     bundle = Path(temporary_bundle)
     for name in ('main.js', 'mod.json'):
@@ -240,7 +246,7 @@ git_destination = home / 'mods/git-changes'
 if git_destination.exists():
     if not (git_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('git-changes name already taken; refusing to overwrite')
-    shutil.copytree(git_destination, backup / 'git-changes')
+    backup_mod_dir(git_destination, backup / 'git-changes')
 with tempfile.TemporaryDirectory(prefix='herdr-git-changes-') as temporary_bundle:
     bundle = Path(temporary_bundle)
     for name in ('main.js', 'model.js', 'mod.json'):
@@ -260,7 +266,7 @@ subprocess.run(['herdr-app', 'check', str(dl_source)], check=True)
 if dl_destination.exists():
     if not (dl_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('remote-download name already taken; refusing to overwrite')
-    shutil.copytree(dl_destination, backup / 'remote-download')
+    backup_mod_dir(dl_destination, backup / 'remote-download')
 dl_destination.mkdir(parents=True, exist_ok=True)
 for name in ('main.js', 'model.js', 'downloader.js', 'mod.json'):
     shutil.copy2(dl_source / name, dl_destination / name)
@@ -273,7 +279,7 @@ subprocess.run(['herdr-app', 'check', str(updater_source)], check=True)
 if updater_destination.exists():
     if not (updater_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('mods-updater name already taken; refusing to overwrite')
-    shutil.copytree(updater_destination, backup / 'mods-updater')
+    backup_mod_dir(updater_destination, backup / 'mods-updater')
 updater_destination.mkdir(parents=True, exist_ok=True)
 for name in ('model.js', 'mod.json', 'main.js'):
     shutil.copy2(updater_source / name, updater_destination / name)
@@ -286,7 +292,7 @@ subprocess.run(['herdr-app', 'check', str(notes_source)], check=True)
 if notes_destination.exists():
     if not (notes_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('sticky-notes name already taken; refusing to overwrite')
-    shutil.copytree(notes_destination, backup / 'sticky-notes')
+    backup_mod_dir(notes_destination, backup / 'sticky-notes')
 notes_destination.mkdir(parents=True, exist_ok=True)
 for name in ('model.js', 'persistence.js', 'mod.json', 'main.js'):
     shutil.copy2(notes_source / name, notes_destination / name)
@@ -299,7 +305,7 @@ subprocess.run(['herdr-app', 'check', str(scratch_source)], check=True)
 if scratch_destination.exists():
     if not (scratch_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('scratch-terminal name already taken; refusing to overwrite')
-    shutil.copytree(scratch_destination, backup / 'scratch-terminal')
+    backup_mod_dir(scratch_destination, backup / 'scratch-terminal')
 scratch_destination.mkdir(parents=True, exist_ok=True)
 for name in ('main.js', 'model.js', 'mod.json'):
     shutil.copy2(scratch_source / name, scratch_destination / name)
@@ -312,7 +318,7 @@ subprocess.run(['herdr-app', 'check', str(scratch_close_source)], check=True)
 if scratch_close_destination.exists():
     if not (scratch_close_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('scratch-close name already taken; refusing to overwrite')
-    shutil.copytree(scratch_close_destination, backup / 'scratch-close')
+    backup_mod_dir(scratch_close_destination, backup / 'scratch-close')
 scratch_close_destination.mkdir(parents=True, exist_ok=True)
 for name in ('main.js', 'model.js', 'mod.json'):
     shutil.copy2(scratch_close_source / name, scratch_close_destination / name)
@@ -330,7 +336,7 @@ toast_destination = home / 'mods/system-toast'
 if toast_destination.exists():
     if not (toast_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('system-toast name already taken; refusing to overwrite')
-    shutil.copytree(toast_destination, backup / 'system-toast')
+    backup_mod_dir(toast_destination, backup / 'system-toast')
 with tempfile.TemporaryDirectory(prefix='herdr-system-toast-') as temporary_toast:
     toast_bundle = Path(temporary_toast)
     for name in ('main.js', 'model.js', 'mod.json'):
@@ -351,7 +357,7 @@ inbox_destination = home / 'mods/done-inbox'
 if inbox_destination.exists():
     if not (inbox_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('done-inbox name already taken; refusing to overwrite')
-    shutil.copytree(inbox_destination, backup / 'done-inbox')
+    backup_mod_dir(inbox_destination, backup / 'done-inbox')
 with tempfile.TemporaryDirectory(prefix='herdr-done-inbox-') as temporary_inbox:
     inbox_bundle = Path(temporary_inbox)
     for name in ('main.js', 'model.js', 'mod.json'):
@@ -374,7 +380,7 @@ if not agents_mod.exists():
 elif not (agents_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('session-agents name already taken; refusing to overwrite')
 else:
-    shutil.copytree(agents_mod, backup / 'session-agents')
+    backup_mod_dir(agents_mod, backup / 'session-agents')
 patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
 shutil.copy2(source.parent / 'session-agents/codex.svg', agents_mod / 'codex.svg')
@@ -391,7 +397,7 @@ if not spaces_mod.exists():
 elif not (spaces_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('compact-spaces name already taken; refusing to overwrite')
 else:
-    shutil.copytree(spaces_mod, backup / 'compact-spaces')
+    backup_mod_dir(spaces_mod, backup / 'compact-spaces')
 patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
 for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'group-order.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
     shutil.copy2(source.parent / 'compact-spaces' / name, spaces_mod / name)
@@ -406,7 +412,7 @@ if not chrome_mod.exists():
 elif not (chrome_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('sidebar-chrome name already taken; refusing to overwrite')
 else:
-    shutil.copytree(chrome_mod, backup / 'sidebar-chrome')
+    backup_mod_dir(chrome_mod, backup / 'sidebar-chrome')
     shipped_chrome = home / 'mods/workspace-chrome/main.js'
     if shipped_chrome.is_file():
         refreshed_chrome = shipped_chrome.read_text().replace('mods/workspace-chrome/', 'mods/sidebar-chrome/')
@@ -424,7 +430,7 @@ if not picker_mod.exists():
 elif not (picker_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('smart-picker name already taken; refusing to overwrite')
 else:
-    shutil.copytree(picker_mod, backup / 'smart-picker')
+    backup_mod_dir(picker_mod, backup / 'smart-picker')
 patched_picker = patch_picker((picker_mod / 'upstream.js').read_text())
 shutil.copy2(source.parent / 'session-agents/names.js', picker_mod / 'names.js')
 shutil.copy2(source.parent / 'smart-picker/tab-label.js', picker_mod / 'tab-label.js')
@@ -440,7 +446,7 @@ if not tabs_mod.exists():
 elif not (tabs_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('git-tabs name already taken; refusing to overwrite')
 else:
-    shutil.copytree(tabs_mod, backup / 'git-tabs')
+    backup_mod_dir(tabs_mod, backup / 'git-tabs')
 patched_tabs = patch_tabs((tabs_mod / 'upstream.js').read_text())
 for name in ('changes-tab.js', 'files-tab.js', 'open-file-model.js', 'open-file-listener.js', 'copy-toast-model.js', 'copy-toast-watcher.js'):
     shutil.copy2(source.parent / 'git-tabs' / name, tabs_mod / name)
@@ -458,7 +464,7 @@ if not status_mod.exists():
 elif not (status_mod / '.herdr-code-search-owned').exists():
     raise SystemExit('remote-status name already taken; refusing to overwrite')
 else:
-    shutil.copytree(status_mod, backup / 'remote-status')
+    backup_mod_dir(status_mod, backup / 'remote-status')
     shipped_status = home / 'mods/workspace-status/main.js'
     if shipped_status.is_file():
         refreshed_status = shipped_status.read_text().replace('mods/workspace-status/', 'mods/remote-status/')
@@ -481,7 +487,7 @@ if (home / 'mods/sheet-side').exists():
     elif not (sheet_side_mod / '.herdr-code-search-owned').exists():
         raise SystemExit('sheet-side-aliases name already taken; refusing to overwrite')
     else:
-        shutil.copytree(sheet_side_mod, backup / 'sheet-side-aliases')
+        backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
     for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'group-order.js'):
         shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
     (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
@@ -495,7 +501,7 @@ files_source = editor_source
 if files_mod.exists():
     if not (files_mod / '.herdr-code-search-owned').exists():
         raise SystemExit('code-search-files name already taken; refusing to overwrite')
-    shutil.copytree(files_mod, backup / 'code-search-files')
+    backup_mod_dir(files_mod, backup / 'code-search-files')
 syntax_marker = home / 'bin' / '.herdr-syntax-owned'
 syntax_bin = home / 'bin' / 'herdr-syntax'
 if syntax_marker.exists():
@@ -541,6 +547,7 @@ def find(node, name):
             return result
 
 # Clone shipped layouts before applying our sidebar/chrome/link_handlers enhancements.
+layout_dirty = False
 if layout_name in ('main', 'terminals', 'win98'):
     candidate = layout_name + '-code-search'
     number = 2
@@ -553,14 +560,14 @@ if layout_name in ('main', 'terminals', 'win98'):
     preview = home / 'layouts' / (candidate + '.svg')
     preview.write_text(PREVIEW_SVG)
     tree['preview'] = 'layouts/' + candidate + '.svg'
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 # Restore the right-hand Files drawer to the clean shipped `files` mod: our
 # standalone `code-search-files` now opens as native Mod Panes / Mod Tabs.
 files_node = find(tree, 'files')
 if files_node and files_node.get('content', {}).get('mod') == 'code-search-files':
     files_node['content'] = {'mod': 'files', 'props': {'bare': True}}
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 # Enable terminal Cmd/Ctrl-click file link handling for local & SSH terminals.
 link_handlers = tree.get('link_handlers')
@@ -569,49 +576,43 @@ if not isinstance(link_handlers, list):
 if 'code-search-files' not in link_handlers:
     link_handlers.append('code-search-files')
     tree['link_handlers'] = link_handlers
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 agents_node = find(tree, 'agents')
 if agents_node and agents_node.get('content', {}).get('mod') == 'agents':
     agents_node['content']['mod'] = 'session-agents'
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 spaces_node = find(tree, 'spaces')
 if spaces_node and spaces_node.get('content', {}).get('mod') in ('spaces', 'compact-spaces'):
-    changed_spaces = False
     if spaces_node['content'].get('mod') == 'spaces':
         spaces_node['content']['mod'] = 'compact-spaces'
-        changed_spaces = True
+        layout_dirty = True
     if isinstance(spaces_node.get('min'), (int, float)) and spaces_node['min'] > 76:
         spaces_node['min'] = 76
-        changed_spaces = True
-    if changed_spaces:
-        subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+        layout_dirty = True
 
-changed_chrome = False
 for chrome_id in ('brand', 'sidebar-footer'):
     chrome_node = find(tree, chrome_id)
     if chrome_node and chrome_node.get('content', {}).get('mod') == 'workspace-chrome':
         chrome_node['content']['mod'] = 'sidebar-chrome'
-        changed_chrome = True
+        layout_dirty = True
 footer_node = find(tree, 'sidebar-footer')
 if footer_node and footer_node.get('content', {}).get('mod') == 'sidebar-chrome':
     size = footer_node.get('size')
     if isinstance(size, dict) and size.get('px') in (60, 69):
         size['px'] = 64
-        changed_chrome = True
-if changed_chrome:
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+        layout_dirty = True
 
 tabs_node = find(tree, 'tabs')
 if tabs_node and tabs_node.get('content', {}).get('mod') == 'tabs':
     tabs_node['content']['mod'] = 'git-tabs'
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 status_node = find(tree, 'status')
 if status_node and status_node.get('content', {}).get('mod') == 'workspace-status':
     status_node['content']['mod'] = 'remote-status'
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 if (home / 'mods/sheet-side-aliases').exists():
     def replace_sheet_side(node):
@@ -626,16 +627,16 @@ if (home / 'mods/sheet-side-aliases').exists():
                     changed = True
         return changed
     if replace_sheet_side(tree):
-        subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+        layout_dirty = True
 
 panel_node = find(tree, 'panel')
 if panel_node and isinstance(panel_node.get('max'), (int, float)) and panel_node['max'] < 1200:
     panel_node['max'] = 1200
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 if tree.get('toast') in (None, '', 'toast'):
     tree['toast'] = 'system-toast'
-    subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+    layout_dirty = True
 
 work_body = find(tree, 'work-body')
 if work_body is not None:
@@ -650,13 +651,16 @@ if work_body is not None:
             'align': 'end',
         })
         work_body['floating'] = floating
-        subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
+        layout_dirty = True
 
 install_themes(repo_root, home, backup_dir=backup)
 if apply_cupertino_layout(tree, home=home, force_theme=False):
     preview = home / 'layouts' / (layout_path.stem + '.svg')
     preview.write_text(PREVIEW_SVG)
     tree['preview'] = 'layouts/' + layout_path.stem + '.svg'
+    layout_dirty = True
+
+if layout_dirty:
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 subprocess.run(["herdr-app", "check", str(destination)], check=True)

@@ -4,13 +4,46 @@ import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle } from "gpui-base
 import { exec, home, appHome, readTextFile, writeTextFile, theme, settings, checking, closeOverlay, nextCommand, props as modProps, focused, spaces, keys } from "herdr";
 import {
   COLORS, MAX_NOTES, noteFileName, baseName, parseIndex, serializeIndex,
-  assignLegacySpace, visibleNotes, gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp,
+  assignLegacySpace, visibleNotes, gridColumns, moveGridSelection, firstLine, previewBody, relativeTime, dateStamp, countCodePoints,
 } from "./model.js";
 
 const DRAFT_DELAY_MS = 900;
 const CARD_HEIGHT = 196;
 const GAP = 14;
+const LOAD_CONCURRENCY = 8;
 let stickyBoundKeysSig = null;
+
+async function mapBounded(items, concurrency, fn) {
+  const results = new Array(items.length);
+  if (!items.length) return results;
+  let next = 0;
+  const workers = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }));
+  return results;
+}
+
+function getNotePreview(note) {
+  if (note.unloaded) {
+    return { title: baseName(note.path) || '便签', previewLines: ['加载中…'] };
+  }
+  if (note.unavailable) {
+    return { title: baseName(note.path), previewLines: ['暂不可读 · 打开卡片重试'] };
+  }
+  if (note._previewText === note.text && note._previewCache) {
+    return note._previewCache;
+  }
+  const title = firstLine(note.text) || '（空白便签）';
+  const body = previewBody(note.text);
+  const previewLines = body ? body.split('\n') : [''];
+  note._previewText = note.text;
+  note._previewCache = { title, previewLines };
+  return note._previewCache;
+}
 
 function ensureStickyKeysBound(cx, bindings) {
   let sig = 'default';
@@ -33,9 +66,15 @@ export default class StickyNotes extends View {
     this.notes = [];
     const allSpaces = spaces();
     this.space = allSpaces.find(s => s.id === focused()?.space) ?? allSpaces.find(s => s.active) ?? null;
+    this.spaceNames = new Map(allSpaces.map(s => [s.id, s.name]));
+    this._spaceNamesAt = Date.now();
     this.showOtherSpaces = false;
+    this.otherSpacesLoaded = false;
+    this.otherSpacesLoading = false;
+    this.stateDirEnsured = false;
     this.editing = null;
     this.editor = null;
+    this._editorMetaCache = null;
     this.loading = true;
     this.message = '';
     this.size = { width: 1100, height: 760 };
@@ -86,24 +125,53 @@ export default class StickyNotes extends View {
 
   // ---------- persistence ----------
 
-  async load() {
+  async ensureStateDir() {
+    if (this.stateDirEnsured) return;
     await exec('mkdir', ['-p', this.stateDir]).catch(() => null);
-    this.indexText = await readTextFile(`${this.stateDir}/index.json`);
+    this.stateDirEnsured = true;
+  }
+
+  async readNoteEntry(entry) {
+    try { return { text: await readTextFile(entry.path) }; }
+    catch (error) { return { error: String(error) }; }
+  }
+
+  async load() {
+    this.indexText = await readTextFile(`${this.stateDir}/index.json`).catch(() => null);
+    if (this.indexText !== null) this.stateDirEnsured = true;
     const entries = parseIndex(this.indexText);
     const migrated = assignLegacySpace(entries, this.space);
-    const texts = await Promise.all(entries.map(async entry => {
-      try { return { text: await readTextFile(entry.path) }; }
-      catch (error) { return { error: String(error) }; }
-    }));
-    this.notes = entries.map((entry, i) => texts[i].error
-      ? { ...entry, text: '', saved: null, unavailable: texts[i].error }
-      : texts[i].text == null ? null : { ...entry, text: texts[i].text, saved: texts[i].text })
-      .filter(Boolean);
-    const missing = entries.length - this.notes.length;
-    // A draft survives a crash or forced quit while a note was open.
-    this.draftText = await readTextFile(`${this.stateDir}/draft.json`);
+    // Read crash-recovery draft first so we know if an other-space note needs immediate recovery.
+    this.draftText = await readTextFile(`${this.stateDir}/draft.json`).catch(() => null);
     let draft = null;
     try { draft = this.draftText ? JSON.parse(this.draftText) : null; } catch { draft = null; }
+    const activeSpaceId = this.space?.id ?? null;
+    const eagerEntries = [];
+    const deferredEntries = [];
+    for (const entry of entries) {
+      if (this.showOtherSpaces || !activeSpaceId || entry.space === activeSpaceId || (draft && draft.id === entry.id)) {
+        eagerEntries.push(entry);
+      } else {
+        deferredEntries.push(entry);
+      }
+    }
+    const eagerResults = await mapBounded(eagerEntries, LOAD_CONCURRENCY, entry => this.readNoteEntry(entry));
+    const loadedNotes = [];
+    let missing = 0;
+    for (let i = 0; i < eagerEntries.length; i++) {
+      const entry = eagerEntries[i];
+      const res = eagerResults[i];
+      if (res.error) loadedNotes.push({ ...entry, text: '', saved: null, unavailable: res.error });
+      else if (res.text == null) missing++;
+      else {
+        const note = { ...entry, text: res.text, saved: res.text };
+        getNotePreview(note);
+        loadedNotes.push(note);
+      }
+    }
+    const deferredNotes = deferredEntries.map(entry => ({ ...entry, text: '', saved: null, unloaded: true }));
+    this.otherSpacesLoaded = deferredNotes.length === 0;
+    this.notes = [...loadedNotes, ...deferredNotes];
     if (draft && typeof draft.text === 'string') {
       let note = this.notes.find(n => n.id === draft.id);
       if (!note && draft.text.trim()) {
@@ -111,13 +179,57 @@ export default class StickyNotes extends View {
         assignLegacySpace([note], this.space);
         this.notes.push(note);
       }
-      if (note && !note.unavailable && draft.text !== note.text) { note.text = draft.text; await this.save(note); }
+      if (note && !note.unavailable && draft.text !== note.text) {
+        note.text = draft.text;
+        note._previewCache = null;
+        await this.save(note);
+      }
     }
     if (!this.notes.some(n => n.id === draft?.id && n.unavailable)) await this.clearDraft();
     if (missing || migrated) await this.writeIndex();
     if (missing) this.message = `${missing} 个便签文件已不在原位置，已从列表移除`;
     const unavailable = this.notes.filter(n => n.unavailable).length;
     if (unavailable) this.message = `${unavailable} 个便签暂不可读，已保留卡片；打开卡片可重试`;
+  }
+
+  loadOtherSpaceNotes(cx) {
+    if (this.otherSpacesLoaded || this.otherSpacesLoading) return;
+    const targets = this.notes.filter(n => n.unloaded && n.path);
+    if (!targets.length) {
+      this.otherSpacesLoaded = true;
+      return;
+    }
+    this.otherSpacesLoading = true;
+    cx.spawn(async cx => {
+      try {
+        const results = await mapBounded(targets, LOAD_CONCURRENCY, note => this.readNoteEntry(note));
+        const missingSet = new Set();
+        for (let i = 0; i < targets.length; i++) {
+          const note = targets[i];
+          const res = results[i];
+          if (!this.notes.includes(note)) continue;
+          note.unloaded = false;
+          if (res.error) {
+            note.unavailable = res.error;
+          } else if (res.text == null) {
+            missingSet.add(note);
+          } else {
+            note.text = res.text;
+            note.saved = res.text;
+            note._previewCache = null;
+            getNotePreview(note);
+          }
+        }
+        if (missingSet.size) {
+          this.notes = this.notes.filter(n => !missingSet.has(n));
+          await this.writeIndex().catch(() => null);
+        }
+        this.otherSpacesLoaded = true;
+      } finally {
+        this.otherSpacesLoading = false;
+        cx.notify();
+      }
+    });
   }
 
   newId() {
@@ -127,6 +239,7 @@ export default class StickyNotes extends View {
   async writeIndex() {
     const text = serializeIndex(this.notes) + '\n';
     if (text === this.indexText) return;
+    await this.ensureStateDir();
     try {
       await writeTextFile(`${this.stateDir}/index.json`, text, this.indexText);
     } catch {
@@ -140,6 +253,7 @@ export default class StickyNotes extends View {
   async writeDraft(note, text) {
     const value = JSON.stringify({ id: note.id, created: note.created, color: note.color, space: note.space, spaceName: note.spaceName, text });
     try {
+      await this.ensureStateDir();
       const current = await readTextFile(`${this.stateDir}/draft.json`);
       await writeTextFile(`${this.stateDir}/draft.json`, value, current);
       this.draftText = value;
@@ -147,6 +261,10 @@ export default class StickyNotes extends View {
   }
 
   async clearDraft() {
+    if (this.draftText === null || this.draftText === '') {
+      this.draftText = '';
+      return;
+    }
     try {
       const current = await readTextFile(`${this.stateDir}/draft.json`);
       if (current != null && current !== '') await writeTextFile(`${this.stateDir}/draft.json`, '', current);
@@ -194,7 +312,7 @@ export default class StickyNotes extends View {
 
   openEditor(note, cx) {
     if (this.confirmDeleteId || this.deletingId) return;
-    if (note.unavailable) {
+    if (note.unloaded || note.unavailable) {
       if (note.retrying) return;
       note.retrying = true;
       cx.spawn(async cx => {
@@ -202,21 +320,28 @@ export default class StickyNotes extends View {
           const text = await readTextFile(note.path);
           if (text === null) throw new Error('文件仍不在原位置');
           if (!this.notes.includes(note)) return;
+          note.unloaded = false;
           note.text = note.saved = text;
           let draft;
           try { draft = JSON.parse(this.draftText); } catch { /* No draft. */ }
           if (draft?.id === note.id && typeof draft.text === 'string') note.text = draft.text;
           note.unavailable = null;
+          note._previewCache = null;
+          getNotePreview(note);
           this.message = '';
           this.openEditor(note, cx);
-        } catch (error) { this.message = `便签读取失败，可再次打开重试：${error}`; }
-        finally { note.retrying = false; cx.notify(); }
+        } catch (error) {
+          note.unloaded = false;
+          note.unavailable = String(error);
+          this.message = `便签读取失败，可再次打开重试：${error}`;
+        } finally { note.retrying = false; cx.notify(); }
       });
       return;
     }
     if (this.editing === note) return;
     if (this.editing) this.closeEditor(cx);
     this.editing = note;
+    this._editorMetaCache = null;
     this.editor = TextareaState.new({ value: note.text, rows: this.editorRows(), placeholder: '写点什么… 首行将作为文件名（最多 45 字）' });
     this.editor.set_soft_wrap(true);
     this.editor.set_rows(this.editorRows());
@@ -227,7 +352,6 @@ export default class StickyNotes extends View {
         if (this.editor !== editor || this.editing !== note) return;
         const text = editor.value();
         cx.spawn(async () => { await this.writeDraft(note, text); });
-        cx.notify();
       });
       cx.notify();
     });
@@ -247,6 +371,8 @@ export default class StickyNotes extends View {
     this.draftTimer?.cancel();
     this.draftTimer = null;
     note.text = editor.value();
+    note._previewCache = null;
+    this._editorMetaCache = null;
     this.selectedNoteId = note.id;
     this.editing = null; this.editor = null;
     this.closedEditorAt = Date.now();
@@ -384,14 +510,13 @@ export default class StickyNotes extends View {
         .child(div().w_full().truncate().text_size(13).text_color(t.foreground).child(firstLine(note?.text) || '便签'))
         .child(div().text_size(12).text_color(t.muted).child('先保存到本地便签文件夹，再移除卡片。文件保留。'))
         .child(h_flex().justify_end().gap(10)
-          .child(this.button('note-delete-cancel', '取消  Esc', cx => this.cancelDelete(cx)))
-          .child(this.button('note-delete-confirm', '确认删除  Enter', cx => this.confirmDelete(cx), { danger: true }))));
+          .child(this.button(t, 'note-delete-cancel', '取消  Esc', cx => this.cancelDelete(cx)))
+          .child(this.button(t, 'note-delete-confirm', '确认删除  Enter', cx => this.confirmDelete(cx), { danger: true }))));
   }
 
   // ---------- UI ----------
 
-  button(id, text, fn, { primary = false, danger = false, enabled = true } = {}) {
-    const t = theme();
+  button(t, id, text, fn, { primary = false, danger = false, enabled = true } = {}) {
     return div().id(id).px(12).h(30).flex_none().flex().items_center().rounded(7).text_size(12)
       .bg(primary ? t.solid : danger ? t.blocked : t.surface)
       .text_color(primary ? t.solid_foreground : danger ? t.background : t.muted)
@@ -401,8 +526,7 @@ export default class StickyNotes extends View {
 
   card(note, width, t, active, selected) {
     const color = COLORS[note.color % COLORS.length];
-    const title = note.unavailable ? baseName(note.path) : firstLine(note.text) || '（空白便签）';
-    const body = note.unavailable ? '暂不可读 · 打开卡片重试' : previewBody(note.text);
+    const { title, previewLines } = getNotePreview(note);
     const highlighted = active || selected;
     const confirming = this.confirmDeleteId === note.id;
     return v_flex().id(`note-${note.id}`).w(width).h(CARD_HEIGHT).flex_none().overflow_hidden().rounded(10)
@@ -422,7 +546,7 @@ export default class StickyNotes extends View {
         .when(this.showOtherSpaces, el => el.child(div().w_full().truncate().text_size(10).text_color(t.accent)
           .child(this.spaceNames?.get(note.space) || note.spaceName || '未分配 Space')))
         .child(v_flex().flex_1().min_h(0).overflow_hidden().gap(2).text_size(12).text_color(t.muted)
-          .children(body.split('\n').map(line => div().w_full().truncate().child(line || ' ')))))
+          .children(previewLines.map(line => div().w_full().truncate().child(line || ' ')))))
       .child(h_flex().h(28).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border)
         .child(div().w(8).h(8).rounded(4).flex_none().bg(color))
         .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(confirming ? t.blocked : t.dim)
@@ -453,8 +577,15 @@ export default class StickyNotes extends View {
     const note = this.editing, color = COLORS[note.color % COLORS.length];
     const { width, height } = this.editorBox();
     const text = this.editor.value();
-    const target = text.trim() ? `→ ~/Documents/herdr_sticky_notes/${noteFileName(text, note.created)}` : '空白便签关闭后不保存';
-    const chars = Array.from(text).length;
+    let meta = this._editorMetaCache;
+    if (!meta || meta.text !== text || meta.created !== note.created) {
+      const hasContent = Boolean(firstLine(text));
+      const target = hasContent ? `→ ~/Documents/herdr_sticky_notes/${noteFileName(text, note.created)}` : '空白便签关闭后不保存';
+      const chars = countCodePoints(text);
+      meta = { text, created: note.created, target, chars };
+      this._editorMetaCache = meta;
+    }
+    const { target, chars } = meta;
     return div().absolute().inset_0().flex().items_center().justify_center().bg('#000000a6')
       .id('note-backdrop').on_click((_e, cx) => this.closeEditor(cx))
       .child(v_flex().id('note-editor').w(width).h(height).rounded(14).overflow_hidden().bg(t.background)
@@ -469,8 +600,8 @@ export default class StickyNotes extends View {
           .child(h_flex().flex_none().gap(5).children(COLORS.map((c, i) => div().id(`note-color-${i}`).w(14).h(14).rounded(7).bg(c)
             .cursor_pointer().border_2().border_color(i === note.color ? t.foreground : c)
             .on_click((_e, cx) => { note.color = i; cx.spawn(async () => { if (note.path) await this.writeIndex(); }); cx.notify(); }))))
-          .when(Boolean(note.path), el => el.child(this.button('note-delete', '删除', cx => this.deleteSelected(note, cx), { danger: true })))
-          .child(this.button('note-done', '完成  Esc', cx => this.closeEditor(cx), { primary: true })))
+          .when(Boolean(note.path), el => el.child(this.button(t, 'note-delete', '删除', cx => this.deleteSelected(note, cx), { danger: true })))
+          .child(this.button(t, 'note-done', '完成  Esc', cx => this.closeEditor(cx), { primary: true })))
         .child(div().flex_1().min_h(0).px(18).pb(6)
           .child(Textarea.new(this.editor).w_full().h(height - 6 - 46 - 34 - 8).text_size(15)
             .text_color(t.foreground).bg(t.background).border_0()))
@@ -485,9 +616,16 @@ export default class StickyNotes extends View {
     const zoom = settings().zoom ?? 1;
     const gridWidth = Math.max(260, this.size.width - 48);
     const { columns, cardWidth } = gridColumns(gridWidth, 230, GAP);
+    if (this.showOtherSpaces && !this.otherSpacesLoaded && !this.otherSpacesLoading && cx?.spawn) {
+      this.loadOtherSpaceNotes(cx);
+    }
     const shown = visibleNotes(this.notes, this.space?.id ?? null, this.showOtherSpaces);
-    const spaceNames = new Map(spaces().map(s => [s.id, s.name]));
-    this.spaceNames = spaceNames;
+    const now = Date.now();
+    if (!this.spaceNames || (!this.editing && now - (this._spaceNamesAt ?? 0) >= 5000)) {
+      this.spaceNames = new Map(spaces().map(s => [s.id, s.name]));
+      this._spaceNamesAt = now;
+    }
+    const spaceNames = this.spaceNames;
     const totalCards = 1 + shown.length;
     if (this.selectedNoteId) {
       const foundIdx = shown.findIndex(n => n.id === this.selectedNoteId);
@@ -499,13 +637,36 @@ export default class StickyNotes extends View {
     const selectedNote = this.selectedIndex > 0 ? shown[this.selectedIndex - 1] : null;
     this.selectedNoteId = selectedNote?.id ?? null;
 
-    const cards = [
-      this.newCard(cardWidth, t, this.selectedIndex === 0),
-      ...shown.map((note, idx) => this.card(note, cardWidth, t, note === this.editing, this.selectedIndex === idx + 1)),
-    ];
+    const totalRows = Math.ceil(totalCards / columns);
+    const rowStride = CARD_HEIGHT + GAP;
+    let visStartRow = 0;
+    let visEndRow = totalRows - 1;
+    if (this.editing && this.editor) {
+      // Backdrop covers the grid and blocks scroll/clicks during modal editing:
+      // only materialize visible rows while keeping exact scroll heights via lightweight placeholders.
+      const scrollY = Math.max(0, this.scroll?.offset?.()?.y ?? 0);
+      const viewportH = Math.max(CARD_HEIGHT, this.size.height - 52 - 48);
+      visStartRow = Math.max(0, Math.floor(scrollY / rowStride));
+      visEndRow = Math.min(totalRows - 1, Math.ceil((scrollY + viewportH) / rowStride));
+    }
     const rows = [];
-    for (let i = 0; i < cards.length; i += columns) {
-      rows.push(h_flex().gap(GAP).flex_none().children(cards.slice(i, i + columns)));
+    for (let r = 0; r < totalRows; r++) {
+      if (r < visStartRow || r > visEndRow) {
+        rows.push(div().h(CARD_HEIGHT).flex_none());
+        continue;
+      }
+      const rowCards = [];
+      const start = r * columns;
+      const end = Math.min(totalCards, start + columns);
+      for (let idx = start; idx < end; idx++) {
+        if (idx === 0) {
+          rowCards.push(this.newCard(cardWidth, t, this.selectedIndex === 0));
+        } else {
+          const note = shown[idx - 1];
+          rowCards.push(this.card(note, cardWidth, t, note === this.editing, this.selectedIndex === idx));
+        }
+      }
+      rows.push(h_flex().gap(GAP).flex_none().children(rowCards));
     }
     const selectedRow = Math.floor(this.selectedIndex / columns);
     if (!this.editing && this.revealedRow !== selectedRow) {
@@ -572,13 +733,14 @@ export default class StickyNotes extends View {
           .child(div().px(8).py(2).rounded(10).bg(t.selected).text_color(t.accent).text_size(11).child(`${shown.length} 张`))
           .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(this.message.startsWith('保存失败') || this.message.startsWith('删除失败') ? t.blocked : t.dim)
             .child(this.message || '方向键选择 · Enter 打开 · Backspace 删除 · ⌘N 新建 · Esc 关闭'))
-          .child(this.button('note-spaces', this.showOtherSpaces ? '☑ 显示其他 Space' : '☐ 显示其他 Space', cx => {
+          .child(this.button(t, 'note-spaces', this.showOtherSpaces ? '☑ 显示其他 Space' : '☐ 显示其他 Space', cx => {
             this.showOtherSpaces = !this.showOtherSpaces;
             this.selectedIndex = null; this.selectedNoteId = null; this.revealedRow = null;
+            if (this.showOtherSpaces) this.loadOtherSpaceNotes(cx);
             this.handle.focus(); cx.notify();
           }, { primary: this.showOtherSpaces, enabled: !this.editing && !this.loading }))
-          .child(this.button('note-add', '＋ 新便签  ⌘N', cx => this.newNote(cx), { primary: true, enabled: !this.editing }))
-          .when(Boolean(this.props.overlay), el => el.child(this.button('note-close', '关闭', () => closeOverlay(this.props.overlay), { enabled: !this.editing }))))
+          .child(this.button(t, 'note-add', '＋ 新便签  ⌘N', cx => this.newNote(cx), { primary: true, enabled: !this.editing }))
+          .when(Boolean(this.props.overlay), el => el.child(this.button(t, 'note-close', '关闭', () => closeOverlay(this.props.overlay), { enabled: !this.editing }))))
         .child(v_flex().id('note-grid').flex_1().min_h(0).p(24).gap(GAP).overflow_y_scrollbar().mode('always').track_scroll(this.scroll)
           .children(rows))
         .when(this.loading, el => el.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(t.dim).child('正在读取便签…'))))

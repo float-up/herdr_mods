@@ -81,16 +81,22 @@ export const LOCAL_TRANSFER_PY = [
   '    machine, remote_path, part_path, offset, length = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])',
   '    hc_bin = find_hc()',
   '    remote_py = ' + JSON.stringify(REMOTE_READ_CHUNK_PY),
-  '    cmd = [hc_bin, "exec", "--on", machine, "--timeout", "120", "--", "python3", "-c", remote_py, remote_path, str(offset), str(length)]',
+  '    cmd = [hc_bin, "exec", "--on", machine, "--timeout", "120", "--", "python3", "-S", "-c", remote_py, remote_path, str(offset), str(length)]',
   '    res = subprocess.run(cmd, capture_output=True, timeout=130)',
   '    if res.returncode != 0:',
   '        err = (res.stderr or b"").decode("utf-8", errors="replace").strip() or f"hc exec exit {res.returncode}"',
   '        sys.stderr.write(err + "\\n")',
   '        sys.exit(res.returncode)',
   '    data = res.stdout',
-  '    mode = "wb" if offset == 0 else "ab"',
-  '    with open(part_path, mode) as f:',
-  '        f.write(data)',
+  '    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if offset == 0 else os.O_APPEND)',
+  '    fd = os.open(part_path, flags, 0o600)',
+  '    try:',
+  '        with os.fdopen(fd, "wb") as f:',
+  '            f.write(data)',
+  '    except BaseException:',
+  '        try: os.close(fd)',
+  '        except OSError: pass',
+  '        raise',
   '    print(json.dumps({"written": len(data), "eof": len(data) < length}))',
   'elif op == "commit":',
   '    part_path, dest_dir, save_name = sys.argv[2], sys.argv[3], sys.argv[4]',
@@ -148,8 +154,8 @@ async function runRemotePy(exec, machine, args, timeout = 120000) {
 
 export async function cleanupDownloadTemps({ machine, localPart, remoteTmpTar, exec }) {
   const tasks = [];
-  if (localPart) tasks.push(runLocalPy(exec, ['abort', localPart], 5000).catch(() => null));
-  if (remoteTmpTar && machine) tasks.push(runRemotePy(exec, machine, ['rm', remoteTmpTar], 5000).catch(() => null));
+  if (localPart) tasks.push(exec('rm', ['-f', '--', localPart], { timeout: 5000 }).catch(() => null));
+  if (remoteTmpTar && machine) tasks.push(exec('rm', ['-f', '--', remoteTmpTar], { on: machine, timeout: 5000 }).catch(() => null));
   if (tasks.length) await Promise.allSettled(tasks);
 }
 

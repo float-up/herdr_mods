@@ -2,15 +2,9 @@
 # herdr-code-search-owned
 """Open a file or folder from a Herdr terminal directly in the Herdr App Files panel."""
 
-import json
 import os
-from pathlib import Path
-import re
-import secrets
-import shutil
-import subprocess
+import stat
 import sys
-import urllib.parse
 
 VERSION = "1.0.0"
 OPEN_FILE_LABEL = "herdr.open-file"
@@ -40,6 +34,21 @@ HELP_TEXT = f"""hopen {VERSION} — 在当前 Herdr 终端命令行中将文件/
   -h, --help          显示本帮助
 """
 
+if __name__ == "__main__" and len(sys.argv) == 2:
+    if sys.argv[1] in ("-h", "--help"):
+        sys.stdout.write(HELP_TEXT)
+        raise SystemExit(0)
+    if sys.argv[1] in ("-V", "--version"):
+        sys.stdout.write(f"hopen {VERSION}\n")
+        raise SystemExit(0)
+
+import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+
 _COLON_LOC_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+)(?::(?P<col>\d+))?:?$")
 _COLON_RANGE_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+)-\d+:?$")
 _HASH_LINE_RE = re.compile(r"^(?P<path>.+?)#L(?P<line>\d+)(?:-L?\d+)?$")
@@ -48,6 +57,7 @@ _HASH_LINE_RE = re.compile(r"^(?P<path>.+?)#L(?P<line>\d+)(?:-L?\d+)?$")
 def decode_file_uri(raw):
     if not raw.startswith("file://"):
         return raw
+    import urllib.parse
     parsed = urllib.parse.urlparse(raw)
     if parsed.netloc not in ("", "localhost"):
         return raw
@@ -162,14 +172,18 @@ def parse_cli_args(argv):
 
 
 def inspect_path(abs_path, force=False):
-    if not os.path.exists(abs_path):
+    try:
+        st = os.stat(abs_path)
+    except FileNotFoundError:
         raise FileNotFoundError(f"路径不存在: {abs_path}")
-    if os.path.isdir(abs_path):
+    except OSError as exc:
+        raise ValueError(f"无法读取路径 {abs_path}: {exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
         return "dir"
-    if not os.path.isfile(abs_path):
+    if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"仅支持普通文本文件或目录: {abs_path}")
     if not force:
-        size = os.path.getsize(abs_path)
+        size = st.st_size
         if size > MAX_PREVIEW_BYTES:
             mib = size / (1024 * 1024)
             raise ValueError(

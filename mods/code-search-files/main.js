@@ -80,6 +80,7 @@ function ensureEditorKeysBound(cx, bindings) {
 const REMOTE_CACHE = globalThis[Symbol.for('herdr.filesGitRemote.v2')] ??= new Map();
 const GIT_DIR_CACHE = globalThis[Symbol.for('herdr.filesGitDir.v1')] ??= new Map();
 const REVIEW_CACHE = globalThis[Symbol.for('herdr.filesGitReview.v1')] ??= new Map();
+const MR_BASE_URL_CACHE = globalThis[Symbol.for('herdr.filesMrBaseUrl.v1')] ??= { home: null, value: '', at: 0 };
 const CLAIMED_PANES = globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v2')] ??= new Map();
 const TAB_SESSIONS = globalThis[Symbol.for('herdr.codeEditor.tabSessions.v1')] ??= new Map();
 const SPACE_SESSIONS = globalThis[Symbol.for('herdr.codeEditor.spaceSessions.v1')] ??= new Map();
@@ -381,7 +382,17 @@ export default class SearchFiles extends View {
     this.treeLoading = false;
     this.treeLimited = false;
     this.treeContext = null;
-    this.treeScroll = ScrollHandle.new();
+    this.treeScroll = VirtualListScrollHandle.new();
+    this.flatTreeRows = [];
+    this.treeRowByRel = new Map();
+    this.treeIndexByAbs = new Map();
+    this.flatTreeDirty = true;
+    this.treeRevision = 0;
+    this._flatEntriesRef = null;
+    this._flatFoldersRef = null;
+    this._flatMarksRef = null;
+    this._flatRoot = null;
+    this._flatOn = null;
     this.revealSerial = 0;
     this.windowActive = true;
     this.fileWatch = null;
@@ -1095,6 +1106,10 @@ export default class SearchFiles extends View {
     this.treeEntries?.clear?.();
     this.treeFolders?.clear?.();
     this.treeMarks = {};
+    this.flatTreeRows = [];
+    this.treeRowByRel?.clear?.();
+    this.treeIndexByAbs?.clear?.();
+    this.flatTreeDirty = true;
     this.drafts = {};
     this.draftIndex = {};
 
@@ -1693,9 +1708,62 @@ export default class SearchFiles extends View {
       .slice(0, Math.max(0, Math.min(PER_FOLDER_LIMIT, TOTAL_ENTRIES_LIMIT - used)))
       .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
     this.treeEntries.set(path, bounded);
+    this.invalidateFlatTree();
     if (entries.length > PER_FOLDER_LIMIT || used + entries.length > TOTAL_ENTRIES_LIMIT) {
       this.treeLimited = true;
     }
+  }
+
+  invalidateFlatTree() {
+    this.flatTreeDirty = true;
+    this.treeRevision = (this.treeRevision ?? 0) + 1;
+  }
+
+  getFlatTreeRows() {
+    if (
+      !this.flatTreeDirty
+      && this._flatEntriesRef === this.treeEntries
+      && this._flatFoldersRef === this.treeFolders
+      && this._flatMarksRef === this.treeMarks
+      && this._flatRoot === this.root
+      && this._flatOn === this.on
+    ) {
+      return this.flatTreeRows;
+    }
+    const out = [];
+    const byRel = new Map();
+    const byAbs = new Map();
+    const marks = this.treeMarks;
+    const isMap = marks instanceof Map;
+    const walk = (prefix, depth) => {
+      if (out.length >= TOTAL_ENTRIES_LIMIT || depth > 40) return;
+      const list = this.treeEntries?.get(prefix) ?? [];
+      for (const entry of list) {
+        if (out.length >= TOTAL_ENTRIES_LIMIT) break;
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const abs = under(this.root, rel);
+        const open = Boolean(entry.dir && this.treeFolders?.has(rel));
+        const mark = isMap ? (marks.get(abs) ?? marks.get(rel)) : marks?.[abs];
+        const row = { rel, abs, name: entry.name, dir: Boolean(entry.dir), depth, open, mark: mark || null };
+        const idx = out.length;
+        out.push(row);
+        byRel.set(rel, row);
+        const normAbs = abs === '/' ? '/' : abs.replace(/\/+$/, '');
+        if (!byAbs.has(normAbs)) byAbs.set(normAbs, idx);
+        if (open) walk(rel, depth + 1);
+      }
+    };
+    walk('', 0);
+    this.flatTreeRows = out;
+    this.treeRowByRel = byRel;
+    this.treeIndexByAbs = byAbs;
+    this.flatTreeDirty = false;
+    this._flatEntriesRef = this.treeEntries;
+    this._flatFoldersRef = this.treeFolders;
+    this._flatMarksRef = this.treeMarks;
+    this._flatRoot = this.root;
+    this._flatOn = this.on;
+    return out;
   }
 
   refreshTree(cx, forceReset = false, { revealPath = null } = {}) {
@@ -1711,10 +1779,12 @@ export default class SearchFiles extends View {
       this.treeError = null;
       this.treeLimited = false;
       this.treeLoading = false;
+      this.invalidateFlatTree();
     }
     const revealAncestors = revealPath ? ancestorFolders(this.root, revealPath) : null;
     if (revealAncestors) {
       for (const folder of revealAncestors) this.treeFolders.add(folder);
+      this.invalidateFlatTree();
     }
     const revealSerial = revealPath ? ++this.revealSerial : null;
     const ctx = this.treeContext;
@@ -1781,6 +1851,7 @@ export default class SearchFiles extends View {
         if (ctx.dirtyAt <= covered) ctx.dirtyAt = 0;
         this.treeMarks = marks;
         this.treeError = null;
+        this.invalidateFlatTree();
         const fp = this.computeTreeFingerprint();
         if (fp !== this.lastTreeFingerprint) {
           this.lastTreeFingerprint = fp;
@@ -1802,11 +1873,14 @@ export default class SearchFiles extends View {
 
   scrollTreeToPath(targetPath, cx, expectedSerial = this.revealSerial) {
     if (!this.treeOpen || !targetPath || !this.treeScroll) return;
-    const idx = findTreeRowIndex(this.treeEntries, this.treeFolders, this.root, targetPath);
+    const normTarget = targetPath === '/' ? '/' : targetPath.replace(/\/+$/, '');
+    this.getFlatTreeRows();
+    const idx = this.treeIndexByAbs.get(normTarget) ?? findTreeRowIndex(this.treeEntries, this.treeFolders, this.root, targetPath);
     if (idx < 0) return;
     cx.timer.after(20, () => {
       if (expectedSerial !== this.revealSerial || !this.treeOpen || !this.treeScroll) return;
-      const liveIdx = findTreeRowIndex(this.treeEntries, this.treeFolders, this.root, targetPath);
+      this.getFlatTreeRows();
+      const liveIdx = this.treeIndexByAbs.get(normTarget) ?? findTreeRowIndex(this.treeEntries, this.treeFolders, this.root, targetPath);
       if (liveIdx >= 0) {
         try { this.treeScroll.scroll_to_item(liveIdx); } catch { /* ignore */ }
       }
@@ -1829,6 +1903,7 @@ export default class SearchFiles extends View {
       return;
     }
     for (const folder of ancestors) this.treeFolders.add(folder);
+    this.invalidateFlatTree();
     const missing = ['', ...ancestors].filter(path => !this.treeEntries.has(path));
     const serial = ++this.revealSerial;
     if (!missing.length) {
@@ -1864,10 +1939,12 @@ export default class SearchFiles extends View {
           this.treeEntries.delete(folder);
         }
       }
+      this.invalidateFlatTree();
       cx.notify();
       return;
     }
     this.treeFolders.add(path);
+    this.invalidateFlatTree();
     if (!this.treeEntries.has(path) && !this.treePending.has(path)) {
       const ctx = this.treeContext;
       this.treePending.add(path);
@@ -2259,13 +2336,21 @@ export default class SearchFiles extends View {
 
   async readMrBaseUrl() {
     const home = appHome();
+    const now = Date.now();
+    if (MR_BASE_URL_CACHE.home === home && now - MR_BASE_URL_CACHE.at < 60_000) {
+      return MR_BASE_URL_CACHE.value;
+    }
+    let found = '';
     for (const candidate of [`${home}/mods/code-search-files/.env`, `${home}/.env`]) {
       const text = await readTextFile(candidate).catch(() => null);
       if (!text) continue;
       const env = parseDotEnv(text);
-      if (env.HERDR_GIT_MR_BASE_URL) return env.HERDR_GIT_MR_BASE_URL;
+      if (env.HERDR_GIT_MR_BASE_URL) { found = env.HERDR_GIT_MR_BASE_URL; break; }
     }
-    return '';
+    MR_BASE_URL_CACHE.home = home;
+    MR_BASE_URL_CACHE.value = found;
+    MR_BASE_URL_CACHE.at = now;
+    return found;
   }
 
   loadRemoteInfo(buf, serial, cx) {
@@ -2415,9 +2500,12 @@ export default class SearchFiles extends View {
       buf.reviewLoading = false;
       return;
     }
-    const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}\0${sha}\0${buf.remoteInfo?.webBase ?? ''}`;
+    const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}\0${sha}`;
     if (REVIEW_CACHE.has(cacheKey)) {
-      buf.activeReview = REVIEW_CACHE.get(cacheKey);
+      const cached = REVIEW_CACHE.get(cacheKey);
+      buf.activeReview = cached && !cached.url && buf.remoteInfo?.webBase
+        ? { ...cached, url: buildReviewUrl(buf.remoteInfo, cached.number, cached.kind) }
+        : cached;
       buf.activeReviewSha = sha;
       buf.reviewLoading = false;
       return;
@@ -2839,7 +2927,7 @@ export default class SearchFiles extends View {
     if (!this.file || !this.findInput) return;
     const wasOpen = this.findOpen;
     if (!wasOpen) this.findHistory?.reset();
-    const text = this.currentSearchText();
+    const text = this.currentSearchText(true);
     if (!this.blameMode && this.code) {
       try {
         const range = this.code.selected_range();
@@ -2875,7 +2963,10 @@ export default class SearchFiles extends View {
     cx.notify();
   }
 
-  currentSearchText() {
+  currentSearchText(forceRead = false) {
+    if (!forceRead && typeof this.fileText === 'string') {
+      return this.fileText;
+    }
     if (!this.blameMode && this.code) {
       try {
         const text = this.code.value();
@@ -3089,46 +3180,33 @@ export default class SearchFiles extends View {
 
   // ---- UI Builders ----
 
-  treeRows(prefix, depth, out, t, activePath) {
-    if (out.length >= TOTAL_ENTRIES_LIMIT || depth > 40) return out;
-    for (const entry of this.treeEntries.get(prefix) ?? []) {
-      if (out.length >= TOTAL_ENTRIES_LIMIT) break;
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      const abs = under(this.root, rel);
-      const open = this.treeFolders.has(rel);
-      const mark = this.treeMarks[abs];
-      const isSelected = !entry.dir && activePath === abs;
-      out.push(
-        h_flex().id(`tree-${rel}`).h(26).flex_none().pl(6 + depth * 14).pr(8).gap(6).items_center()
-          .rounded(6).cursor_pointer()
-          .bg(isSelected ? t.selected : '#00000000')
-          .hover(s => s.when(!isSelected, h => h.bg(t.hover)))
-          .drag_paths([abs], { on: this.on })
-          .on_click((_e, cx) => {
-            if (entry.dir) this.toggleTreeFolder(rel, cx);
-            else this.openBuffer({ path: abs, cwd: this.root, on: this.on, space: this.targetSpace, focus: true }, cx);
-          })
-          .child(entry.dir
-            ? svg(`mods/code-search-files/chevron-${open ? 'down' : 'right'}.svg`).size(12).flex_none().text_color(t.dim)
-            : div().w(12).flex_none())
-          .child(svg(`mods/code-search-files/${entry.dir ? 'folder' : 'file'}.svg`).size(13).flex_none()
-            .text_color(isSelected ? t.accent : t.muted))
-          .child(div().flex_1().min_w(0).truncate().text_size(12)
-            .text_color(isSelected ? t.foreground : t.foreground).when(isSelected, e => e.font_medium())
-            .child(entry.name))
-          .when(Boolean(mark), el => el.child(div().text_size(10.5).font_semibold()
-            .text_color(mark === 'A' ? t.ansi2 : mark === 'D' || mark === 'U' ? t.ansi1 : t.blocked)
-            .child(mark))),
-      );
-      if (entry.dir && open) this.treeRows(rel, depth + 1, out, t, activePath);
-    }
-    return out;
+  renderTreeRow(row, t, activePath) {
+    const isSelected = !row.dir && activePath === row.abs;
+    return h_flex().id(`tree-${row.rel}`).w_full().h(26).flex_none().pl(6 + row.depth * 14).pr(8).gap(6).items_center()
+      .rounded(6).cursor_pointer()
+      .bg(isSelected ? t.selected : '#00000000')
+      .hover(s => s.when(!isSelected, h => h.bg(t.hover)))
+      .drag_paths([row.abs], { on: this.on })
+      .child(row.dir
+        ? svg(`mods/code-search-files/chevron-${row.open ? 'down' : 'right'}.svg`).size(12).flex_none().text_color(t.dim)
+        : div().w(12).flex_none())
+      .child(svg(`mods/code-search-files/${row.dir ? 'folder' : 'file'}.svg`).size(13).flex_none()
+        .text_color(isSelected ? t.accent : t.muted))
+      .child(div().flex_1().min_w(0).truncate().text_size(12)
+        .text_color(t.foreground).when(isSelected, e => e.font_medium())
+        .child(row.name))
+      .when(Boolean(row.mark), el => el.child(div().text_size(10.5).font_semibold()
+        .text_color(row.mark === 'A' ? t.ansi2 : row.mark === 'D' || row.mark === 'U' ? t.ansi1 : t.blocked)
+        .child(row.mark)));
   }
 
-  explorerSidebar(t, widthPx) {
+  explorerSidebar(t, widthPx, totalH = 720, headerH = 38) {
     const activeBuf = this.activeBuffer();
     const activePath = activeBuf?.path ?? null;
     const rootName = baseNameOf(this.root) || this.root || 'Files';
+    const flatRows = this.getFlatTreeRows();
+    const rev = this.treeRevision ?? 0;
+    const listH = Math.max(120, totalH - headerH - 30 - 10 - (this.treeLimited ? 30 : 0));
     return v_flex().id('editor-tree').w(widthPx).h_full().flex_none().min_h(0)
       .bg(t.chrome).border_r(1).border_color(t.border)
       .on_mouse_down('left', () => { if (!activeBuf) this.rootHandle.focus(); })
@@ -3148,14 +3226,26 @@ export default class SearchFiles extends View {
           .tooltip('刷新目录')
           .on_click((_e, cx) => this.refreshTree(cx, false))
           .child('↻')))
-      .child(v_flex().id('editor-tree-list').flex_1().min_h(0).overflow_y_scrollbar().p(5)
-        .track_scroll(this.treeScroll)
-        .children(this.treeRows('', 0, [], t, activePath))
-        .when(Boolean(this.treeError) || !this.treeEntries.get('')?.length, el =>
+      .child(v_flex().id('editor-tree-list').relative().flex_1().min_h(0).p(5)
+        .when(flatRows.length > 0, el => el
+          .child(v_virtual_list('editor-tree-rows', flatRows.length, 26,
+            i => `${rev}:${flatRows[i]?.rel ?? i}`,
+            range => flatRows.slice(range.start, range.end).map(row => this.renderTreeRow(row, t, activePath)))
+            .track_scroll(this.treeScroll).w_full().h(listH)
+            .on_item_click((key, cx) => {
+              const sep = key.indexOf(':');
+              const rel = sep >= 0 ? key.slice(sep + 1) : key;
+              const row = this.treeRowByRel.get(rel);
+              if (!row) return;
+              if (row.dir) this.toggleTreeFolder(row.rel, cx);
+              else this.openBuffer({ path: row.abs, cwd: this.root, on: this.on, space: this.targetSpace, focus: true }, cx);
+            }))
+          .child(Scrollbar.vertical('editor-tree-rows').viewport_from_layout().absolute().inset_0()))
+        .when(Boolean(this.treeError) || !flatRows.length, el =>
           el.child(div().p(8).text_size(11.5).text_color(t.dim)
             .child(this.treeError || (this.treeLoading ? '加载目录…' : this.root ? '空目录' : '未指定目录'))))
         .when(this.treeLimited, el =>
-          el.child(div().p(8).text_size(10.5).text_color(t.dim).child('目录已截断（单目录 500 项，总计 5,000 项）'))));
+          el.child(div().px(8).py(4).flex_none().text_size(10.5).text_color(t.dim).child('目录已截断（单目录 500 项，总计 5,000 项）'))));
   }
 
   blameRow(row, buf, t, p, fontSize, gutterW, blameColW, rowH) {
@@ -3674,7 +3764,7 @@ export default class SearchFiles extends View {
             (_e, cx) => this.popOutToTab(cx)))))
       // Main split body: optional Explorer sidebar + active Editor / Find / Blame view
       .child(h_flex().flex_1().min_h(0).w_full().overflow_hidden()
-        .when(showTree, el => el.child(this.explorerSidebar(t, treeW)))
+        .when(showTree, el => el.child(this.explorerSidebar(t, treeW, totalH, headerH)))
         .when(Boolean(buf) || !showTree, el => el.child(
           v_flex().flex_1().min_w(0).h_full().min_h(0).overflow_hidden()
             .when(Boolean(banner), e => e.child(banner))

@@ -15,14 +15,19 @@ export function recentFile(value) {
   return { on: value.on ?? null, space: value.space, root, path };
 }
 
-const identity = entry => JSON.stringify([entry.on, entry.space, entry.root, entry.path]);
+const identity = entry => `${entry.on ?? ''}\0${entry.space}\0${entry.root}\0${entry.path}`;
 
 export function normalizeRecentFiles(value) {
   const entries = [], seen = new Set();
-  for (const raw of Array.isArray(value) ? value.slice(0, MAX_RECENT_FILES) : []) {
-    const entry = recentFile(raw);
-    if (!entry || seen.has(identity(entry))) continue;
-    seen.add(identity(entry)); entries.push(entry);
+  if (!Array.isArray(value)) return entries;
+  const limit = Math.min(value.length, MAX_RECENT_FILES);
+  for (let i = 0; i < limit; i++) {
+    const entry = recentFile(value[i]);
+    if (!entry) continue;
+    const key = identity(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(entry);
   }
   return entries;
 }
@@ -30,7 +35,12 @@ export function normalizeRecentFiles(value) {
 export function rememberRecentFile(value, destination) {
   const entry = recentFile(destination), entries = normalizeRecentFiles(value);
   if (!entry) return entries;
-  return [entry, ...entries.filter(old => identity(old) !== identity(entry))].slice(0, MAX_RECENT_FILES);
+  const targetKey = identity(entry);
+  const out = [entry];
+  for (let i = 0; i < entries.length && out.length < MAX_RECENT_FILES; i++) {
+    if (identity(entries[i]) !== targetKey) out.push(entries[i]);
+  }
+  return out;
 }
 
 export function recentFileRows(value, target) {

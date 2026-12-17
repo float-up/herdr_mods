@@ -13,10 +13,50 @@ export function dateStamp(ms) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
-/** The note's first line (leading blank lines skipped), raw. */
+/** Count Unicode code points without allocating an Array via Array.from(). */
+export function countCodePoints(text) {
+  const s = String(text ?? '');
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
+/** Slice the first `maxPoints` Unicode code points without allocating an Array. */
+function sliceCodePoints(s, maxPoints) {
+  if (s.length <= maxPoints) return s;
+  let count = 0;
+  let i = 0;
+  while (i < s.length && count < maxPoints) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    i++;
+    count++;
+  }
+  return s.slice(0, i);
+}
+
+/** The note's first line (leading blank lines skipped), raw. O(first-line) without splitting whole text. */
 export function firstLine(text) {
-  for (const line of String(text ?? '').split(/\r?\n/)) {
-    if (line.trim()) return line.trim();
+  const s = String(text ?? '');
+  let pos = 0;
+  const len = s.length;
+  while (pos < len) {
+    let nl = s.indexOf('\n', pos);
+    if (nl < 0) nl = len;
+    const end = nl > pos && s.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const trimmed = s.slice(pos, end).trim();
+    if (trimmed) return trimmed;
+    pos = nl + 1;
   }
   return '';
 }
@@ -27,7 +67,7 @@ export function noteTitle(text) {
     .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const title = Array.from(cleaned).slice(0, TITLE_CHARS).join('').trim().replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
+  const title = sliceCodePoints(cleaned, TITLE_CHARS).trim().replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
   return title || '便签';
 }
 
@@ -110,14 +150,62 @@ export function moveGridSelection(current, key, total, columns) {
   return idx;
 }
 
-/** Body preview: lines after the first non-empty one, bounded. */
+/** Body preview: lines after the first non-empty one, bounded without splitting whole text. */
 export function previewBody(text, maxLines = 7, maxChars = 360) {
-  const lines = String(text ?? '').split(/\r?\n/);
-  const start = lines.findIndex(line => line.trim());
-  if (start < 0) return '';
-  const body = lines.slice(start + 1).join('\n').replace(/^\s*\n/, '');
-  const clipped = Array.from(body.split('\n').slice(0, maxLines).join('\n')).slice(0, maxChars).join('');
-  return clipped + (clipped.length < body.length ? '…' : '');
+  const s = String(text ?? '');
+  const len = s.length;
+  let pos = 0;
+  let foundFirst = false;
+  while (pos < len) {
+    let nl = s.indexOf('\n', pos);
+    if (nl < 0) nl = len;
+    const end = nl > pos && s.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    if (s.slice(pos, end).trim()) {
+      pos = nl + 1;
+      foundFirst = true;
+      break;
+    }
+    pos = nl + 1;
+  }
+  if (!foundFirst || pos >= len) return '';
+  // Skip a single leading blank line after the title (matches original `.replace(/^\s*\n/, '')`).
+  {
+    let nl = s.indexOf('\n', pos);
+    if (nl >= 0) {
+      const end = nl > pos && s.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+      if (!s.slice(pos, end).trim()) pos = nl + 1;
+    }
+  }
+  if (pos >= len) return '';
+  const collected = [];
+  let remaining = maxChars;
+  let truncated = false;
+  while (pos < len && collected.length < maxLines) {
+    let nl = s.indexOf('\n', pos);
+    const hasMore = nl >= 0;
+    if (nl < 0) nl = len;
+    const end = nl > pos && s.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const line = s.slice(pos, end);
+    const sepCost = collected.length > 0 ? 1 : 0;
+    if (remaining - sepCost <= 0) {
+      truncated = true;
+      break;
+    }
+    const lineBudget = remaining - sepCost;
+    const clippedLine = sliceCodePoints(line, lineBudget);
+    collected.push(clippedLine);
+    remaining -= sepCost + countCodePoints(clippedLine);
+    if (clippedLine.length < line.length) {
+      truncated = true;
+      break;
+    }
+    pos = nl + 1;
+    if (collected.length === maxLines && hasMore && pos <= len) {
+      if (pos < len || s.charCodeAt(len - 1) === 10) truncated = true;
+      break;
+    }
+  }
+  return collected.join('\n') + (truncated ? '…' : '');
 }
 
 export function relativeTime(ms, now = Date.now()) {

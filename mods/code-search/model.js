@@ -36,28 +36,54 @@ export function label(result) {
 
 export function groupResults(rows, collapsed = new Set()) {
   const groups = new Map();
-  rows.forEach((row, index) => {
-    if (!groups.has(row.path)) groups.set(row.path, []);
-    groups.get(row.path).push(index);
-  });
-  const items = [];
-  for (const [path, indices] of groups) {
-    items.push({ kind: 'file', path, count: indices.length });
-    if (!collapsed.has(path)) for (const index of indices) items.push({ kind: 'match', index });
+  const len = rows.length;
+  for (let index = 0; index < len; index++) {
+    const path = rows[index].path;
+    let list = groups.get(path);
+    if (!list) { list = []; groups.set(path, list); }
+    list.push(index);
   }
-  return { items, files: groups.size, heights: items.map(x => x.kind === 'file' ? 38 : 28) };
+  const items = [];
+  const heights = [];
+  const rowToItem = new Int32Array(len);
+  rowToItem.fill(-1);
+  for (const [path, indices] of groups) {
+    const cleanPath = path.startsWith('./') ? path.slice(2) : path;
+    const slash = cleanPath.lastIndexOf('/');
+    const name = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
+    const dir = slash >= 0 ? cleanPath.slice(0, slash) : '';
+    const dot = name.lastIndexOf('.');
+    const ext = (dot >= 0 ? name.slice(dot + 1) : name).toUpperCase().slice(0, 3);
+    items.push({ kind: 'file', path, count: indices.length, name, dir, ext });
+    heights.push(38);
+    if (!collapsed.has(path)) {
+      for (let i = 0; i < indices.length; i++) {
+        const idx = indices[i];
+        rowToItem[idx] = items.length;
+        items.push({ kind: 'match', index: idx });
+        heights.push(28);
+      }
+    }
+  }
+  return { items, files: groups.size, heights, rowToItem };
 }
+
+const MAX_LITERAL_PARTS = 24;
 
 export function literalParts(text, query, caseSensitive, regex) {
   if (!query || regex) return [{ text, hit: false }];
+  const qLen = query.length;
   const source = caseSensitive ? text : text.toLowerCase();
   const needle = caseSensitive ? query : query.toLowerCase();
+  let at = source.indexOf(needle, 0);
+  if (at < 0) return [{ text, hit: false }];
   const parts = [];
-  let cursor = 0, at;
-  while (parts.length < 40 && (at = source.indexOf(needle, cursor)) >= 0) {
+  let cursor = 0;
+  while (at >= 0 && parts.length < MAX_LITERAL_PARTS) {
     if (at > cursor) parts.push({ text: text.slice(cursor, at), hit: false });
-    parts.push({ text: text.slice(at, at + query.length), hit: true });
-    cursor = at + query.length;
+    parts.push({ text: text.slice(at, at + qLen), hit: true });
+    cursor = at + qLen;
+    at = source.indexOf(needle, cursor);
   }
   if (cursor < text.length) parts.push({ text: text.slice(cursor), hit: false });
   return parts;

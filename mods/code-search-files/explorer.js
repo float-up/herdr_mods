@@ -78,12 +78,22 @@ export function findTreeRowIndex(entriesMap, expandedSet, root, targetAbsolutePa
 }
 
 const scans = globalThis[Symbol.for('herdr.repoStatus.v2')] ??= new Map();
+const MAX_REPO_SCANS = 16;
 
 export async function sharedRepoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current, { exec, window }) {
   const repo = JSON.stringify([on, root]);
   const now = Date.now();
   for (const [key, scan] of scans) {
-    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) {
+      scan.status = null;
+      scans.delete(key);
+    }
+  }
+  while (scans.size > MAX_REPO_SCANS) {
+    const oldest = scans.keys().next().value;
+    const evicted = scans.get(oldest);
+    if (evicted) evicted.status = null;
+    scans.delete(oldest);
   }
   while (current()) {
     let scan = scans.get(repo);
