@@ -13,6 +13,7 @@ const SEARCH_FLAG_SHORTCUTS = [
   ['cmd-alt-w', 'toggle-word'],
 ];
 let searchBoundKeysSig = null;
+const scriptCache = new Map();
 
 function ensureSearchKeysBound(cx, bindings) {
   let sig = 'default';
@@ -76,18 +77,37 @@ export default class CodeSearch extends View {
       });
     }
     this.focusTimer = null;
+    this.closed = false;
     if (checking()) return;
-    cx.spawn(async cx => {
-      try {
-        const folder = this.fileMode ? 'file-search' : 'code-search';
-        this.worker = await readTextFile(`${appHome()}/mods/${folder}/worker.py`);
-        this.rpc = await readTextFile(`${appHome()}/mods/${folder}/rpc.py`);
-        if (!this.worker || !this.rpc) throw new Error("搜索模块文件不完整，请重新安装");
-        this.ready = true;
-        if (this.query.value().trim()) this.schedule(cx);
-      } catch (error) { this.message = String(error); }
-      cx.notify();
-    });
+    const folder = this.fileMode ? 'file-search' : 'code-search';
+    const cacheKey = `${appHome()}/mods/${folder}`;
+    const cached = scriptCache.get(cacheKey);
+    if (cached) {
+      this.worker = cached.worker;
+      this.rpc = cached.rpc;
+      this.ready = true;
+      if (this.query.value().trim()) this.schedule(cx);
+    } else {
+      cx.spawn(async cx => {
+        try {
+          const [worker, rpc] = await Promise.all([
+            readTextFile(`${cacheKey}/worker.py`),
+            readTextFile(`${cacheKey}/rpc.py`),
+          ]);
+          if (this.closed) return;
+          if (!worker || !rpc) throw new Error("搜索模块文件不完整，请重新安装");
+          scriptCache.set(cacheKey, { worker, rpc });
+          this.worker = worker;
+          this.rpc = rpc;
+          this.ready = true;
+          if (this.query.value().trim()) this.schedule(cx);
+        } catch (error) {
+          if (this.closed) return;
+          this.message = String(error);
+          cx.notify();
+        }
+      });
+    }
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
@@ -236,6 +256,7 @@ export default class CodeSearch extends View {
   }
 
   async close(cx) {
+    this.closed = true;
     this.history?.remember(this.query?.value?.() ?? '');
     this.focusTimer?.cancel();
     this.focusTimer = null;
@@ -313,7 +334,7 @@ export default class CodeSearch extends View {
         const dot = name.lastIndexOf('.');
         ext = (dot >= 0 ? name.slice(dot + 1) : name).toUpperCase().slice(0, 3);
       }
-      return h_flex().h(38).px(14).gap(10).items_center().bg(t.raised)
+      return h_flex().w_full().h(38).px(14).gap(10).items_center().bg(t.raised)
         .border_t(1).border_b(1).border_color(t.border).cursor_pointer()
         .child(div().w(10).text_color(t.dim).child(this.collapsed.has(item.path) ? '▸' : '▾'))
         .child(div().w(30).text_size(10).font_semibold().text_color(t.accent).child(ext.length <= 3 ? ext : 'FILE'))
@@ -329,28 +350,23 @@ export default class CodeSearch extends View {
       row._partsKey = partsKey;
       row._parts = parts;
     }
-    return h_flex().h(28).px(14).gap(12).items_center().cursor_pointer()
+    return h_flex().w_full().h(28).px(14).gap(12).items_center().cursor_pointer()
       .bg(active ? t.selected : t.background).hover(s => s.bg(t.hover))
       .child(div().w(48).flex_none().text_right().font_family(font).text_size(11).text_color(active ? t.accent : t.dim).child(String(row.line)))
       .child(div().w(1).h(14).flex_none().bg(t.border))
       .child(h_flex().flex_1().min_w(0).overflow_hidden().font_family(font).text_size(12)
         .children(parts.map(part => div().flex_none().when(part.hit, el => el.bg(t.selected).text_color(t.accent).font_semibold())
           .when(!part.hit, el => el.text_color(t.muted)).child(part.text))))
-      .when(active, el => el.child(div().text_color(t.accent).text_size(10).child('Enter ↗')));
+      .when(active, el => el.child(div().flex_none().text_color(t.accent).text_size(10).child('Enter ↗')));
   }
 
   render(cx) {
     const t = theme(), font = settings().font_family ?? 'JetBrains Mono';
-    const listHeight = Math.max(150, (this.height ?? 800) - (this.filtersOpen ? 266 : 172));
     const { items, heights, files } = this.grouped;
     return v_flex().id('code-search').size_full().min_h(0).overflow_hidden().bg(t.background)
       .text_color(t.foreground).text_size(12).key_context('CodeSearch').track_focus(this.handle)
       .on_action('code-search.toggle-case', (_ev, cx) => this.toggleFlag('case', cx))
       .on_action('code-search.toggle-word', (_ev, cx) => this.toggleFlag('word', cx))
-      .on_size_change((size, cx) => {
-        const height = Math.round(size.height / (settings().zoom ?? 1));
-        if (height !== this.height) { this.height = height; cx.notify(); }
-      })
       .on_key_down((event, cx) => {
         if ((event.key === 'down' || event.key === 'up') && this.rows.length) {
           this.select(Math.max(0, Math.min(this.rows.length - 1, this.selected + (event.key === 'down' ? 1 : -1))), cx);
@@ -392,10 +408,10 @@ export default class CodeSearch extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(this.message))
         .child(this.button('search-fold', '折叠全部', false, cx => { this.collapsed = new Set(this.rows.map(r => r.path)); this.regroup(); cx.notify(); }, '', t))
         .child(this.button('search-expand', '展开全部', false, cx => { this.collapsed.clear(); this.regroup(); cx.notify(); }, '', t)))
-      .child(div().relative().w_full().h(listHeight).flex_none().overflow_hidden()
+      .child(div().relative().flex_1().min_h(0).w_full().overflow_hidden()
         .when(items.length > 0, el => el.child(v_virtual_list('search-results', items.length, heights,
           i => `${this.revision}:${i}`, range => items.slice(range.start, range.end).map(item => this.resultRow(item, t, font)))
-          .track_scroll(this.scroll).w_full().h(listHeight).on_item_click((key, cx) => {
+          .track_scroll(this.scroll).size_full().on_item_click((key, cx) => {
             const [revision, index] = key.split(':').map(Number);
             if (revision !== this.revision) return;
             const item = items[index];
