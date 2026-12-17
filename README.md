@@ -60,7 +60,7 @@
 
 ### 5. 终端命令行直开编辑器（`hopen` + `git-tabs`）
 - 在 Herdr App 打开的**本机或任意 SSH 远端终端**中，直接通过 `hopen` 命令在当前 Tab 右侧编辑器分屏打开文件、跳转行号或打开整页 Git Blame（跨任意布局可用，无需 SSH 端口转发、不污染 Agents 列表）：
-  - `hopen path/to/file` / `hopen path/to/file:42` / `hopen path/to/file:42:10`（兼容 `file#L42`、`+42 file`、`file://` URI 与含冒号/中文/空格的真实文件名）
+  - `hopen path/to/file` / `hopen path/to/file:42` / `hopen path/to/file:42:10`（文件不存在时自动新建并按需创建父目录；兼容 `file#L42`、`+42 file`、`file://` URI 与含冒号/中文/空格的真实文件名）
   - `hopen -b path/to/file[:42]`：直接以整页逐行 Git Blame 视图打开（窄分屏自动原生 `pane.zoom`）
   - `hopen -k path/to/file[:42]`：在右侧分屏打开同时**保持终端键盘焦点**
   - `hopen .` / `hopen path/to/dir`：在编辑器分屏中展开浏览目标目录树
