@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, checking, run, setShared, shared, spaces, terminals, theme } from "herdr";
+import { agents, checking, run, setShared, shared, spaces, terminals, theme, window } from "herdr";
 import {
   DONE_INBOX_COLLAPSED_KEY,
   DONE_INBOX_ITEMS_KEY,
@@ -26,6 +26,37 @@ const DOT = { error: "blocked", warning: "working", success: "done", info: "acce
 const TEAR_DURATION_MS = 270;
 const DECK_WIDTH = 320;
 const CARD_HEIGHT = 84;
+const TRANSIENT_BUS_KEY = Symbol.for("herdr.doneInbox.transientBus.v1");
+
+function getTransientBus() {
+  let bus = globalThis[TRANSIENT_BUS_KEY];
+  if (!bus) {
+    bus = { items: [], waiters: new Set() };
+    globalThis[TRANSIENT_BUS_KEY] = bus;
+  }
+  return bus;
+}
+
+function readTransientStore(now) {
+  const bus = getTransientBus();
+  const pruned = pruneTransientToasts(bus.items, now);
+  if (pruned.length !== bus.items.length) bus.items = pruned;
+  return bus.items;
+}
+
+function writeTransientStore(next) {
+  const bus = getTransientBus();
+  bus.items = Array.isArray(next) ? next : [];
+  for (const resolve of bus.waiters) resolve();
+  bus.waiters.clear();
+}
+
+function waitForTransientUpdate() {
+  const bus = getTransientBus();
+  return new Promise((resolve) => {
+    bus.waiters.add(resolve);
+  });
+}
 
 function alpha(hex, aa) {
   return typeof hex === "string" && hex.length === 7 ? hex + aa : hex;
@@ -45,15 +76,43 @@ export default class DoneInbox extends View {
   init(_props, cx) {
     this.ageTimer = null;
     this.transientTimer = null;
+    this.transientTimerDeadline = null;
     this.tearTimer = null;
+    this.tearTimerDeadline = null;
     this.pageIndex = 0;
     this.lastTopId = null;
     this.tearing = [];
     this.copiedToastId = null;
+    this._closed = false;
     if (!checking() && cx) {
-      this.syncFromAgents();
-      this.syncTimers(cx);
+      const legacy = shared(DONE_INBOX_TRANSIENT_KEY);
+      if (Array.isArray(legacy) && legacy.length > 0) {
+        const active = pruneTransientToasts(legacy, Date.now());
+        if (active.length > 0) writeTransientStore(active);
+        setShared(DONE_INBOX_TRANSIENT_KEY, null);
+      }
+      if (cx.spawn) {
+        cx.spawn(async (loopCx) => {
+          while (!this._closed) {
+            await waitForTransientUpdate();
+            if (this._closed) break;
+            loopCx.notify();
+          }
+        });
+      }
     }
+  }
+
+  close() {
+    this._closed = true;
+    this.ageTimer?.cancel();
+    this.ageTimer = null;
+    this.tearTimer?.cancel();
+    this.tearTimer = null;
+    this.tearTimerDeadline = null;
+    this.transientTimer?.cancel();
+    this.transientTimer = null;
+    this.transientTimerDeadline = null;
   }
 
   pruneTearing(now = Date.now()) {
@@ -61,62 +120,84 @@ export default class DoneInbox extends View {
     this.tearing = this.tearing.filter((entry) => entry && (entry.endsAt ?? 0) > now);
   }
 
-  syncTimers(cx) {
+  syncTimers(cx, items, activeTransient, collapsed, now = Date.now()) {
     if (checking() || !cx?.timer) return;
-    const now = Date.now();
     this.pruneTearing(now);
 
-    const items = normalizeStoredItems(shared(DONE_INBOX_ITEMS_KEY));
-    const hasItems = items.length > 0;
-    if (hasItems && !this.ageTimer) {
-      this.ageTimer = cx.timer.every(30000, (tickCx) => tickCx.notify());
-    } else if (!hasItems && this.ageTimer) {
+    const visible = window()?.visible !== false;
+    const needAgeTimer = visible && !collapsed && items.length > 0;
+    if (needAgeTimer && !this.ageTimer) {
+      this.ageTimer = cx.timer.every(30000, (tickCx) => {
+        if (window()?.visible === false || Boolean(shared(DONE_INBOX_COLLAPSED_KEY))) {
+          this.ageTimer?.cancel();
+          this.ageTimer = null;
+          return;
+        }
+        tickCx.notify();
+      });
+    } else if (!needAgeTimer && this.ageTimer) {
       this.ageTimer.cancel();
       this.ageTimer = null;
     }
 
     if (this.tearing.length > 0) {
       const earliestEnd = this.tearing.reduce((min, e) => Math.min(min, e.endsAt), Infinity);
-      const tearWaitMs = Math.max(30, earliestEnd - now + 15);
-      this.tearTimer?.cancel();
-      this.tearTimer = cx.timer.after(tearWaitMs, (doneCx) => {
-        this.tearTimer = null;
-        this.pruneTearing(Date.now());
-        doneCx.notify();
-      });
+      if (!this.tearTimer || this.tearTimerDeadline !== earliestEnd) {
+        const tearWaitMs = Math.max(30, earliestEnd - now + 15);
+        this.tearTimer?.cancel();
+        this.tearTimerDeadline = earliestEnd;
+        this.tearTimer = cx.timer.after(tearWaitMs, (doneCx) => {
+          this.tearTimer = null;
+          this.tearTimerDeadline = null;
+          this.pruneTearing(Date.now());
+          doneCx.notify();
+        });
+      }
     } else if (this.tearTimer) {
       this.tearTimer.cancel();
       this.tearTimer = null;
+      this.tearTimerDeadline = null;
     }
 
-    const rawTransient = shared(DONE_INBOX_TRANSIENT_KEY);
-    const activeTransient = pruneTransientToasts(rawTransient, now);
-    if (Array.isArray(rawTransient) && rawTransient.length !== activeTransient.length) {
-      setShared(DONE_INBOX_TRANSIENT_KEY, activeTransient);
-    }
     const waitMs = nextTransientExpiryMs(activeTransient, now);
     if (waitMs !== null) {
-      this.transientTimer?.cancel();
-      this.transientTimer = cx.timer.after(waitMs, (tickCx) => {
-        this.transientTimer = null;
-        const latest = pruneTransientToasts(shared(DONE_INBOX_TRANSIENT_KEY), Date.now());
-        setShared(DONE_INBOX_TRANSIENT_KEY, latest);
-        tickCx.notify();
-      });
+      const earliestExpiry = activeTransient.reduce((min, item) => Math.min(min, item.expiresAt ?? Infinity), Infinity);
+      if (!this.transientTimer || this.transientTimerDeadline !== earliestExpiry) {
+        this.transientTimer?.cancel();
+        this.transientTimerDeadline = earliestExpiry;
+        this.transientTimer = cx.timer.after(waitMs, (tickCx) => {
+          this.transientTimer = null;
+          this.transientTimerDeadline = null;
+          const bus = getTransientBus();
+          const latest = pruneTransientToasts(bus.items, Date.now());
+          if (latest.length !== bus.items.length) {
+            bus.items = latest;
+            tickCx.notify();
+          }
+        });
+      }
     } else if (this.transientTimer) {
       this.transientTimer.cancel();
       this.transientTimer = null;
+      this.transientTimerDeadline = null;
     }
   }
 
   syncFromAgents() {
     if (checking()) return;
     const allAgents = agents();
-    // Fast-path: when no agent is currently in `done` state, skip the expensive
-    // full-list `terminals()` and `spaces()` host-to-JS copies.
-    if (!Array.isArray(allAgents) || !allAgents.some((a) => a?.status === "done")) return;
-    const currentItems = shared(DONE_INBOX_ITEMS_KEY);
+    if (!Array.isArray(allAgents) || allAgents.length === 0) return;
+    const doneAgents = allAgents.filter((a) => a?.status === "done" && a.address);
+    if (doneAgents.length === 0) return;
     const currentSeen = shared(DONE_INBOX_SEEN_KEY);
+    const seenMap = currentSeen && typeof currentSeen === "object" ? currentSeen : {};
+    const hasUnseenDone = doneAgents.some((a) => {
+      const seq = typeof a.seq === "number" && Number.isFinite(a.seq) ? a.seq : 0;
+      return seenMap[a.address] !== seq;
+    });
+    if (!hasUnseenDone) return;
+
+    const currentItems = shared(DONE_INBOX_ITEMS_KEY);
     const synced = syncDoneAgentsIntoInbox(
       currentItems,
       currentSeen,
@@ -139,22 +220,18 @@ export default class DoneInbox extends View {
     const res = dismissInboxItem(shared(DONE_INBOX_ITEMS_KEY), item.id);
     if (!res.changed) return;
     if (res.items.length === 0) {
-      // Last page confirmed: hide the whole box immediately without leaving an empty frame.
       this.tearing = [];
       this.tearTimer?.cancel();
       this.tearTimer = null;
+      this.tearTimerDeadline = null;
       setShared(DONE_INBOX_ITEMS_KEY, res.items);
-      cx?.notify?.();
       return;
     }
-    // Keep the torn page mounted on top briefly so GPUI animates the tear-off smoothly;
-    // syncTimers(cx) guarantees expiry even across re-renders.
     const endsAt = Date.now() + TEAR_DURATION_MS;
     if (!this.tearing.some((x) => x.item?.id === item.id)) {
       this.tearing = [...this.tearing, { item, endsAt }];
     }
     setShared(DONE_INBOX_ITEMS_KEY, res.items);
-    cx?.notify?.();
   }
 
   openAndTear(item, cx) {
@@ -181,9 +258,8 @@ export default class DoneInbox extends View {
   }
 
   dismissTransient(toastId) {
-    const next = pruneTransientToasts(shared(DONE_INBOX_TRANSIENT_KEY), Date.now())
-      .filter((t) => t.id !== toastId);
-    setShared(DONE_INBOX_TRANSIENT_KEY, next);
+    const next = readTransientStore(Date.now()).filter((t) => t.id !== toastId);
+    writeTransientStore(next);
   }
 
   toggleCollapsed() {
@@ -445,15 +521,16 @@ export default class DoneInbox extends View {
   render(cx) {
     if (checking()) return div();
     this.syncFromAgents();
-    this.syncTimers(cx);
 
     const now = Date.now();
     const items = normalizeStoredItems(shared(DONE_INBOX_ITEMS_KEY));
     if (items.length === 0 && this.tearing.length > 0) {
       this.tearing = [];
     }
-    const transient = pruneTransientToasts(shared(DONE_INBOX_TRANSIENT_KEY), now);
+    const transient = readTransientStore(now);
     const hasDeck = items.length > 0;
+    const collapsed = hasDeck && Boolean(shared(DONE_INBOX_COLLAPSED_KEY)) && this.tearing.length === 0;
+    this.syncTimers(cx, items, transient, collapsed, now);
     if (!hasDeck && transient.length === 0) return div();
 
     // When a brand new completion arrives at index 0, surface it to the front page.
@@ -467,7 +544,6 @@ export default class DoneInbox extends View {
     }
 
     const t = theme();
-    const collapsed = Boolean(shared(DONE_INBOX_COLLAPSED_KEY)) && this.tearing.length === 0;
     const stop = (_e, evCx) => evCx.stop_propagation();
     const transientSlot = this.renderTransientSlot(transient, hasDeck, t, stop);
 

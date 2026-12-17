@@ -10,7 +10,7 @@ def _replace_once(source, before, after, label):
 def patch_sheet_side_main(source):
     source = (
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
-        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog } from "./machine-alias-dialog.js";\n'
+        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         + source
     )
     source = _replace_once(
@@ -73,17 +73,41 @@ def patch_sheet_side_main(source):
     )
     source = _replace_once(
         source,
+        '    const { app, mode } = updates();\n',
+        '    const now = Date.now();\n'
+        '    if (!this._updatesCache || now - (this._updatesCacheAt ?? 0) >= 30000) {\n'
+        '      this._updatesCache = updates();\n'
+        '      this._updatesCacheAt = now;\n'
+        '    }\n'
+        '    const { app, mode } = this._updatesCache;\n',
+        'main footer updates cache',
+    )
+    source = _replace_once(
+        source,
+        '''      .on_window_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
+      })''',
+        '''      .on_window_mouse_up("left", (_e, cx) => {
+        if (this.spaces.pressed === null && this.spaces.dragMachine === null) return;
+        cx.timer.after(0, (cx) => this.cancelSpaceDrag(cx));
+      })''',
+        'main spaceList window mouse up',
+    )
+    source = _replace_once(
+        source,
         '''      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow)))''',
         '''      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover")
-        .on_window_mouse_move((e, cx) => {
-          if (e.pressed_button !== "left" && this.agents.dragGroup !== null) {
+        .on_window_mouse_up("left", (_e, cx) => {
+          if (this.agents.dragGroup === null) return;
+          cx.timer.after(0, (cx) => {
+            if (this.agents.dragGroup === null) return;
             this.agents.dragGroup = null;
             this.agents.dragGroupOver = null;
             this.agents.dragGroupMoved = false;
             cx.notify();
-          }
+          });
         })
         .on_mouse_up("left", (_e, cx) => {
           if (this.agents.dragGroup !== null) this.agents.finishGroupDrag?.(this.agents.dragGroupOver, cx);
@@ -93,10 +117,37 @@ def patch_sheet_side_main(source):
     )
     source = _replace_once(
         source,
-        '    if (this.menu) return this.menu.render(t);\n',
-        '    if (this.aliasDialog) return renderMachineAliasDialog(this.aliasDialog, t);\n'
-        '    if (this.menu) return this.menu.render(t);\n',
+        '  render() {\n    const t = theme();\n    if (this.menu) return this.menu.render(t);\n',
+        '  render(cx) {\n    const t = theme();\n    if (this.aliasDialog) return renderMachineAliasDialog(this.aliasDialog, t);\n'
+        '    if (this.menu) return this.menu.render(t);\n'
+        '    this.spaces?.armTimers?.(cx);\n'
+        '    this.agents?.armTimers?.(cx);\n',
         'main render',
+    )
+    source = _replace_once(
+        source,
+        '''      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+    }
+  }
+}''',
+        '''      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+    }
+  }
+
+  close() {
+    try { this.spaces?.close?.(); } catch {}
+    try { this.agents?.close?.(); } catch {}
+    if (this.aliasDialog) {
+      releaseMachineAliasDialog(this.aliasDialog);
+      this.aliasDialog = null;
+    }
+    try { this.menu?.handle?.release?.(); } catch {}
+    try { this.menu?.scroll?.release?.(); } catch {}
+    try { this.scroll?.release?.(); } catch {}
+    this.scroll = null;
+  }
+}''',
+        'main close',
     )
     return source
 
@@ -112,8 +163,387 @@ def patch_sheet_side_spaces(source):
     source = _replace_once(
         source,
         '    this.pressed = null;\n    this.over = null;\n',
-        '    this.pressed = null;\n    this.over = null;\n    this.dragMachine = null;\n    this.dragMachineOver = null;\n    this.dragMachineMoved = false;\n    this.machineOrderKeys = [];\n',
+        '    this.pressed = null;\n    this.over = null;\n    this.dragMachine = null;\n    this.dragMachineOver = null;\n    this.dragMachineMoved = false;\n    this.machineOrderKeys = [];\n    this.machinesInFlight = false;\n    this._checkTimer = null;\n    this._machineTimer = null;\n    this._lastMachinesSig = null;\n    this.inFlightKeys = new Set();\n    this.inFlightByMachine = new Map();\n    this.machineBackoff = new Map();\n',
         'spaces drag init',
+    )
+    source = _replace_once(
+        source,
+        '''    this.refreshMachines(cx);
+    cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
+    // Refresh only when the refs could have changed (see `due`).
+    cx.timer.every(250, cx => { if (window()?.visible) this.checkNew(cx); });
+  }''',
+        '''    this.refreshMachines(cx);
+    this.armTimers(cx);
+  }
+
+  armTimers(cx) {
+    if (checking() || window()?.visible === false) return;
+    if (!this._machineTimer) {
+      const nextMachineDelay = () => {
+        const hasPendingReconnect = Object.keys(this.reconnecting ?? {}).length > 0;
+        const ms = machines();
+        const hasLoading = ms.some((m) => m.layout === "loading");
+        const hasNeedsLogin = (this.machines ?? []).some((m) => m.state === "needs_login");
+        return (hasPendingReconnect || hasLoading || hasNeedsLogin) ? 15000 : 45000;
+      };
+      const tickMachines = (cx) => {
+        this._machineTimer = null;
+        if (window()?.visible === false) return;
+        this.refreshMachines(cx);
+        this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
+      };
+      this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
+    }
+    if (!this._checkTimer) {
+      const tickCheck = (cx) => {
+        this._checkTimer = null;
+        if (window()?.visible === false) return;
+        this.checkNew(cx);
+        const now = Date.now();
+        const fast = Boolean(this.ordering) || now < (this._fastCheckUntil ?? 0);
+        this._checkTimer = cx.timer.after(fast ? 250 : 1200, tickCheck);
+      };
+      this._checkTimer = cx.timer.after(250, tickCheck);
+    }
+  }
+
+  close() {
+    try { this._checkTimer?.cancel?.(); } catch {}
+    try { this._machineTimer?.cancel?.(); } catch {}
+    this._checkTimer = null;
+    this._machineTimer = null;
+    if (this.watching) {
+      for (const pending of this.watching.values()) {
+        try { pending?.cancel?.(); } catch {}
+      }
+      this.watching.clear();
+    }
+  }''',
+        'spaces timers and close',
+    )
+    source = _replace_once(
+        source,
+        '''  checkNew(cx) {
+    const now = Date.now();
+    const sp = spaces(), ms = machines();
+    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
+    const due = this.due(now, sp, panes(), ms);
+    if (due.size) this.refreshGit(due, cx);
+    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
+  }''',
+        '''  checkNew(cx) {
+    if (window()?.visible === false) return;
+    const now = Date.now();
+    const sp = spaces(), ms = machines();
+    let hasUnshown = false;
+    for (const s of sp) {
+      if (!this.shown.has(s.id)) {
+        this.born[s.id] ??= now;
+        hasUnshown = true;
+      }
+    }
+    if (hasUnshown) this._fastCheckUntil = now + 2000;
+    const mSig = ms.map((m) => `${m.name ?? ""}:${m.layout}`).join("|");
+    if (this._lastMachinesSig !== null && mSig !== this._lastMachinesSig) {
+      this.refreshMachines(cx);
+    }
+    this._lastMachinesSig = mSig;
+    const due = this.due(now, sp, panes(), ms);
+    if (due.size) this.refreshGit(due, cx);
+    if (hasUnshown || this.orderingDue(now, ms)) cx.notify();
+  }''',
+        'spaces checkNew',
+    )
+    source = _replace_once(
+        source,
+        '''    const returned = new Set();
+    for (const m of ms) {
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) returned.add(m.name);
+      this.ready[m.name] = ready;
+    }
+    const active = window()?.active;
+    for (const [key, machine] of placeByKey) {
+      if (returned.has(machine)) due.add(key);
+      if (active && (this.git[key] || this.unsure.has(key)) && !this.folded.has(machine)
+        && now - (this.checked[key] ?? 0) > FALLBACK) due.add(key);
+    }
+    return due;''',
+        '''    const activeKeys = new Set();
+    for (let i = 0; i < sp.length; i++) if (sp[i].active) activeKeys.add(locations[i].key);
+    const returned = new Set();
+    const machineLayout = new Map();
+    for (const m of ms) {
+      machineLayout.set(m.name ?? null, m.layout);
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) {
+        this.machineBackoff?.delete(m.name);
+        returned.add(m.name);
+      }
+      this.ready[m.name] = ready;
+    }
+    const active = window()?.active;
+    for (const [key, machine] of placeByKey) {
+      if (returned.has(machine)) due.add(key);
+      const interval = machine && !activeKeys.has(key) ? 150000 : FALLBACK;
+      if (active && (this.git[key] || this.unsure.has(key)) && !this.folded.has(machine)
+        && now - (this.checked[key] ?? 0) > interval) due.add(key);
+    }
+    for (const k of [...due]) {
+      const on = placeByKey.get(k) ?? JSON.parse(k)[0];
+      if (!on) continue;
+      const layoutState = machineLayout.get(on);
+      if (layoutState && layoutState !== "ready") {
+        due.delete(k);
+        this.unsure.add(k);
+        continue;
+      }
+      const backoff = this.machineBackoff?.get(on);
+      if (backoff && now < backoff.until) {
+        due.delete(k);
+      }
+    }
+    return due;''',
+        'spaces due multi-ssh backoff',
+    )
+    source = _replace_once(
+        source,
+        '''  // One look at a time, each place once however often it was asked for meanwhile.
+  refreshGit(keys, cx) {
+    for (const k of keys) this.pending.add(k);
+    if (this.refreshing) return;
+    this.refreshing = true;
+    cx.spawn(async (cx) => {
+      while (this.pending.size) {
+        const keys = [...this.pending];
+        this.pending.clear();
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
+          while (next < keys.length) await this.check(keys[next++], cx);
+        }));
+      }
+      this.refreshing = false;
+      cx.notify();
+    });
+  }
+
+  // One place's git: branch, ahead/behind, its repo.
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    try {
+      // Ref-only reads avoid scanning the worktree or waking its index watch.
+      // Two reads: a folder name may itself contain a newline.
+      const [r, common] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+      );
+      if (r.code !== 0 || common.code !== 0) {
+        // Only git's own "no" is remembered as no repo; anything else is asked again.
+        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+          this.unsure.add(key);
+          this.git[key] ??= null;
+        } else this.git[key] = null;
+        return;
+      }
+      // The repo's own .git folder names it; a worktree's top differs from it.
+      const top = r.stdout.replace(/\\n$/, ""), repo = common.stdout.replace(/\\n$/, "");
+      const [branch, counts] = await both(
+        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+      );
+      const name = repoName(repo);
+      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\\s+/).map(Number) : [0, 0];
+      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      this.git[key] = info;
+      if (!on) this.watch(repo, cx);
+    } catch {
+      // Couldn't ask (the machine is away): keep what it showed, look again later.
+      this.git[key] ??= null;
+      this.unsure.add(key);
+    }
+  }''',
+        '''  // Per-machine isolated git scheduler: prevents one stalled SSH machine from blocking healthy hosts.
+  refreshGit(keys, cx) {
+    this.inFlightKeys ??= new Set();
+    this.inFlightByMachine ??= new Map();
+    this.machineBackoff ??= new Map();
+    for (const k of keys) {
+      if (!this.inFlightKeys.has(k)) this.pending.add(k);
+    }
+    this.pumpGit(cx);
+  }
+
+  pumpGit(cx) {
+    if (!this.pending.size) {
+      this.refreshing = this.inFlightKeys.size > 0;
+      return;
+    }
+    const now = Date.now();
+    while (this.inFlightKeys.size < AT_ONCE && this.pending.size > 0) {
+      let picked = null;
+      let pickedOn = null;
+      for (const k of [...this.pending]) {
+        const on = JSON.parse(k)[0] ?? null;
+        if (on) {
+          const backoff = this.machineBackoff.get(on);
+          if (backoff && now < backoff.until) {
+            this.pending.delete(k);
+            this.unsure.add(k);
+            continue;
+          }
+        }
+        const mKey = on ?? "";
+        const activeCount = this.inFlightByMachine.get(mKey) ?? 0;
+        const cap = !on ? 4 : ((this.machineBackoff.get(on)?.failures ?? 0) > 0 ? 1 : 2);
+        if (activeCount < cap) {
+          picked = k;
+          pickedOn = on;
+          break;
+        }
+      }
+      if (!picked) break;
+      this.pending.delete(picked);
+      this.inFlightKeys.add(picked);
+      const mKey = pickedOn ?? "";
+      this.inFlightByMachine.set(mKey, (this.inFlightByMachine.get(mKey) ?? 0) + 1);
+      this.refreshing = true;
+      cx.spawn(async (cx) => {
+        let changed = false;
+        try {
+          changed = await this.check(picked, cx);
+        } finally {
+          this.inFlightKeys.delete(picked);
+          const left = (this.inFlightByMachine.get(mKey) ?? 1) - 1;
+          if (left <= 0) this.inFlightByMachine.delete(mKey);
+          else this.inFlightByMachine.set(mKey, left);
+          this.pumpGit(cx);
+          if (changed) cx.notify();
+        }
+      });
+    }
+  }
+
+  // One place's git: branch, ahead/behind, its repo.
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    const prev = this.git[key];
+    const hadPrev = key in this.git;
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    const execOpts = on ? { cwd, on, timeout: 5000 } : { cwd, on };
+    const sameGit = (a, b) => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return a.name === b.name && a.branch === b.branch && a.ahead === b.ahead && a.behind === b.behind && a.repo === b.repo && a.linked === b.linked;
+    };
+    const recordRemoteFailure = () => {
+      if (!on) return;
+      const cur = this.machineBackoff?.get(on);
+      const failures = (cur?.failures ?? 0) + 1;
+      const backoffMs = Math.min(300000, 60000 * (failures === 1 ? 1 : failures === 2 ? 3 : 5));
+      this.machineBackoff?.set(on, { failures, until: Date.now() + backoffMs });
+      for (const k of [...this.pending]) {
+        if (JSON.parse(k)[0] === on) {
+          this.pending.delete(k);
+          this.unsure.add(k);
+        }
+      }
+    };
+    try {
+      const [r, common] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], execOpts),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], execOpts),
+      );
+      if (r.code !== 0 || common.code !== 0) {
+        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+          recordRemoteFailure();
+          this.unsure.add(key);
+          this.git[key] ??= null;
+          return !hadPrev;
+        }
+        if (on) this.machineBackoff?.delete(on);
+        this.git[key] = null;
+        return !hadPrev || prev !== null;
+      }
+      const top = r.stdout.replace(/\\n$/, ""), repo = common.stdout.replace(/\\n$/, "");
+      const [branch, counts] = await both(
+        exec("git", ["symbolic-ref", "-q", "HEAD"], execOpts),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], execOpts),
+      );
+      if (on) this.machineBackoff?.delete(on);
+      const name = repoName(repo);
+      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\\s+/).map(Number) : [0, 0];
+      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      this.git[key] = info;
+      if (!on) this.watch(repo, cx);
+      return !hadPrev || !sameGit(prev, info);
+    } catch {
+      recordRemoteFailure();
+      this.git[key] ??= null;
+      this.unsure.add(key);
+      return !hadPrev;
+    }
+  }''',
+        'spaces refreshGit and check multi-ssh isolation',
+    )
+    source = _replace_once(
+        source,
+        '''  refreshMachines(cx) {
+    cx.spawn(async cx => {
+      try {
+        const known = await coreMachines();
+        if (known) {
+          this.machines = known;
+          this.machinesLoaded = true;
+          // Another version may have re-paired the machine while this store was inactive.
+          let repaired = false;
+          for (const machine of known) {
+            if (machine.state !== "connected" || !Object.hasOwn(this.reconnecting, machine.name)) continue;
+            if (this.reconnecting[machine.name].busy) continue;
+            delete this.reconnecting[machine.name];
+            repaired = true;
+          }
+          if (repaired) this.save("machines.reconnecting", this.reconnecting);
+        }
+      } catch {}
+      cx.notify();
+    });
+  }''',
+        '''  refreshMachines(cx) {
+    if (window()?.visible === false || this.machinesInFlight) return;
+    this.machinesInFlight = true;
+    cx.spawn(async cx => {
+      let changed = false;
+      try {
+        const known = await coreMachines();
+        if (known) {
+          if (!this.machinesLoaded || JSON.stringify(known) !== JSON.stringify(this.machines)) {
+            this.machines = known;
+            changed = true;
+          }
+          this.machinesLoaded = true;
+          // Another version may have re-paired the machine while this store was inactive.
+          let repaired = false;
+          for (const machine of known) {
+            if (machine.state !== "connected" || !Object.hasOwn(this.reconnecting, machine.name)) continue;
+            if (this.reconnecting[machine.name].busy) continue;
+            delete this.reconnecting[machine.name];
+            repaired = true;
+          }
+          if (repaired) {
+            this.save("machines.reconnecting", this.reconnecting);
+            changed = true;
+          }
+        }
+      } catch {}
+      this.machinesInFlight = false;
+      if (changed) cx.notify();
+    });
+  }''',
+        'spaces refreshMachines diff',
     )
     source = _replace_once(
         source,
@@ -140,6 +570,7 @@ def patch_sheet_side_spaces(source):
       return moved;
     };
     this.finishMachineDrag = finishMachineDrag;
+    const aliases = readMachineAliases();
     return machineNames.flatMap((m, machineIndex) => {
       const machineKey = machineOrderKey(m);''',
         'spaces machine order',
@@ -158,8 +589,7 @@ def patch_sheet_side_spaces(source):
         .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
           .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))''',
-        '''      const aliases = readMachineAliases();
-      const displayName = machineDisplayName(m, aliases);
+        '''      const displayName = machineDisplayName(m, aliases);
       const tooltipName = machineTooltipName(m, aliases);
       const head = h_flex().relative().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${tooltipName} needs a login: run ${login}. Click for Copy.` : m ? `${tooltipName} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : tooltipName))
@@ -308,7 +738,7 @@ def patch_sheet_side_spaces(source):
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id) run("space.select", { id: w.id });
-        cx.notify();
+        if (from !== null) cx.notify();
       })''',
         'spaces row machine drag target',
     )
@@ -323,8 +753,9 @@ def patch_sheet_side_menus(source):
     )
     source = _replace_once(
         source,
-        '        label: name ?? "This computer", icon: name ? "server" : "monitor", checked: name === active,\n',
-        '        label: machineDisplayName(name, readMachineAliases()), icon: name ? "server" : "monitor", checked: name === active,\n',
+        '    return [\n      ...[...next].map(([name, space]) => ({\n        label: name ?? "This computer", icon: name ? "server" : "monitor", checked: name === active,\n',
+        '    const aliases = readMachineAliases();\n'
+        '    return [\n      ...[...next].map(([name, space]) => ({\n        label: machineDisplayName(name, aliases), icon: name ? "server" : "monitor", checked: name === active,\n',
         'menus machine label',
     )
     return source
@@ -346,20 +777,58 @@ def patch_sheet_side_agents(source):
     source = _replace_once(
         source,
         '    this.folded = new Set();\n',
-        '    this.folded = new Set();\n    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n',
+        '    try {\n'
+        '      const savedFolded = persist ? JSON.parse(localStorage.getItem("agents.folded") ?? "[]") : [];\n'
+        '      this.folded = new Set(Array.isArray(savedFolded) ? savedFolded.filter((x) => typeof x === "string").slice(0, 200) : []);\n'
+        '    } catch { this.folded = new Set(); }\n'
+        '    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n    this._ageTimer = null;\n    this._lastAgentOrderKey = null;\n',
         'agents drag init',
     )
     source = _replace_once(
         source,
+        '    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });\n  }',
+        '''    if (persist) this.armTimers(cx);
+  }
+
+  armTimers(cx) {
+    if (!this.persist || this._ageTimer || window()?.visible === false) return;
+    const tick = (cx) => {
+      this._ageTimer = null;
+      if (window()?.visible === false) return;
+      if (agents().length) cx.notify();
+      this._ageTimer = cx.timer.after(30000, tick);
+    };
+    this._ageTimer = cx.timer.after(30000, tick);
+  }
+
+  close() {
+    try { this._ageTimer?.cancel?.(); } catch {}
+    this._ageTimer = null;
+  }''',
+        'agents timer and close',
+    )
+    source = _replace_once(
+        source,
         '  row(t, a, { label, detail }, members, now, byPriority, folded, forced) {',
-        '  row(t, a, { label, detail }, members, now, byPriority, folded, forced, groupSpace = null) {',
+        '  row(t, a, { label, detail }, members, now, byPriority, folded, forced, groupSpace = null, aliases = null) {',
         'agents row signature',
     )
     source = _replace_once(
         source,
-        '      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))\n',
-        '      .tooltip([a.space_name, detail, machine ? machineDisplayName(machine, readMachineAliases()) : null].filter(Boolean).join(" · "))\n',
-        'agents machine tooltip',
+        '''      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
+      .on_hover((over, cx) => {
+        if (over) this.hovered = a.address;
+        else if (this.hovered === a.address) this.hovered = null;
+        cx.notify();
+      })''',
+        '''      .tooltip([a.space_name, detail, machine ? machineDisplayName(machine, aliases ?? readMachineAliases()) : null].filter(Boolean).join(" · "))
+      .on_hover((over, cx) => {
+        const next = over ? a.address : (this.hovered === a.address ? null : this.hovered);
+        if (next === this.hovered) return;
+        this.hovered = next;
+        cx.notify();
+      })''',
+        'agents machine tooltip and hover',
     )
     source = _replace_once(
         source,
@@ -372,7 +841,7 @@ def patch_sheet_side_agents(source):
     source = _replace_once(
         source,
         '      .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))\n',
-        '      .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machineDisplayName(machine, readMachineAliases()))))\n',
+        '      .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machineDisplayName(machine, aliases ?? readMachineAliases()))))\n',
         'agents machine badge',
     )
     source = _replace_once(
@@ -388,6 +857,32 @@ def patch_sheet_side_agents(source):
         '      .on_mouse_up("left", (_e, cx) => { if (groupSpace && this.dragGroup !== null) { cx.stop_propagation(); this.finishGroupDrag?.(groupSpace, cx); } })\n'
         '      .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))\n',
         'agents subRow drag target',
+    )
+    source = _replace_once(
+        source,
+        '''    const ordered = [...pinned, ...rest];
+    setAgentOrder(ordered.map(({ agent }) => agent.address));
+    // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
+    if (rail) return ordered.map(''',
+        '''    const ordered = [...pinned, ...rest];
+    const emitOrder = (addrs) => {
+      const key = addrs.join("\\0");
+      if (key !== this._lastAgentOrderKey) {
+        this._lastAgentOrderKey = key;
+        setAgentOrder(addrs);
+      }
+    };
+    // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
+    if (rail) {
+      emitOrder(ordered.map(({ agent }) => agent.address));
+      return ordered.map(''',
+        'agents dedup order rail',
+    )
+    source = _replace_once(
+        source,
+        '      .child(mark(t, a.status, true))));\n',
+        '      .child(mark(t, a.status, true))));\n    }\n',
+        'agents dedup order rail close',
     )
     source = _replace_once(
         source,
@@ -475,9 +970,10 @@ def patch_sheet_side_agents(source):
       return moved;
     };
     this.finishGroupDrag = finishGroupDrag;
-    if (!byPriority) {
-      setAgentOrder(groups.flatMap(g => g.members).map(({ agent }) => agent.address));
-    }
+    emitOrder(groups.flatMap(g => g.members).map(({ agent }) => agent.address));
+    const aliases = readMachineAliases();
+    const choices = helperChoices();
+    const defaultFolded = layoutOptions().helpers === "folded";
     return groups.flatMap(({ id, label, members, state, space }) => {
       const idle = state === "idle";
       const open = idle ? this.idleOpen : !this.folded.has(id);
@@ -499,8 +995,11 @@ def patch_sheet_side_agents(source):
           if (idle) {
             this.idleOpen = !open;
             if (this.persist) localStorage.setItem("idle.open", String(this.idleOpen));
-          } else if (open) this.folded.add(id);
-          else this.folded.delete(id);
+          } else {
+            if (open) this.folded.add(id);
+            else this.folded.delete(id);
+            if (this.persist) try { localStorage.setItem("agents.folded", JSON.stringify([...this.folded].slice(-200))); } catch {}
+          }
           cx.notify();
         }))
         .when(draggable, el => el
@@ -523,19 +1022,19 @@ def patch_sheet_side_agents(source):
             if (finishGroupDrag(space, cx)) return;
             if (from === space && !moved) {
               open ? this.folded.add(id) : this.folded.delete(id);
+              if (this.persist) try { localStorage.setItem("agents.folded", JSON.stringify([...this.folded].slice(-200))); } catch {}
               cx.notify();
             }
           }))
         .child(div().flex_1())
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
-      const choices = helperChoices();
       return [header, ...(open ? members.flatMap(({ agent: a }) => {
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
-        const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
-        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, draggable ? space : null),
+        const folded = (choices[a.address] ?? defaultFolded) && !forced;
+        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, draggable ? space : null, aliases),
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority, draggable ? space : null)))];
       }) : [])];
     });''',

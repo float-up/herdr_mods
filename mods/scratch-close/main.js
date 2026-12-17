@@ -4,7 +4,7 @@
 // 3. Otherwise forward immediately to `tab.close`.
 import { View, div } from 'gpui-kit';
 import { h_flex, v_flex } from 'gpui-base';
-import { focused, spaces, panes, agents, terminals, run, openOverlay, closeOverlay, theme, checking, props as modProps } from 'herdr';
+import { focused, spaces, panes, agents, terminals, keys, run, openOverlay, closeOverlay, theme, checking, props as modProps } from 'herdr';
 import { isAgentTab } from './model.js';
 
 const SCRATCH_LABEL_KEY = 'herdr.scratch';
@@ -16,6 +16,23 @@ const STATE = globalThis[Symbol.for('herdr.scratchTerminal.v2')] ??= {
 };
 if (!('session' in STATE)) STATE.session = null;
 const REGISTRY = STATE.registry;
+let scratchCloseBoundKeysSig = null;
+
+function ensureScratchCloseKeysBound(cx, bindings) {
+  let sig = 'default';
+  try {
+    if (typeof keys === 'function') {
+      const list = keys();
+      sig = Array.isArray(list)
+        ? list.map(k => `${k.section}|${k.keys}|${k.action}`).join('\n')
+        : 'default';
+    }
+  } catch { /* test sandbox without keys() */ }
+  if (scratchCloseBoundKeysSig === sig) return;
+  cx.bind_keys(bindings);
+  scratchCloseBoundKeysSig = sig;
+}
+
 export default class ScratchClose extends View {
   init(initialProps, cx) {
     const p = modProps() ?? initialProps ?? {};
@@ -24,7 +41,7 @@ export default class ScratchClose extends View {
     this.settled = false;
     if (this.confirming) {
       this.handle = cx.focus_handle();
-      cx.bind_keys([
+      ensureScratchCloseKeysBound(cx, [
         { keystroke: 'enter', action: 'scratch-close.confirm', context: 'AgentTabCloseConfirm' },
         { keystroke: 'escape', action: 'scratch-close.cancel', context: 'AgentTabCloseConfirm' },
         { keystroke: 'cmd-w', action: 'scratch-close.cancel', context: 'AgentTabCloseConfirm' },
@@ -45,15 +62,15 @@ export default class ScratchClose extends View {
       return;
     }
 
-    // Fast path: when no open scratch dialog is tracked in REGISTRY, only check if
-    // the currently focused terminal itself is a scratch terminal. Hidden background
-    // scratch terminals must never intercept `cmd-w` meant for normal tabs.
+    // Fast path: floating scratch terminals always have `focused().pane === null`.
+    // When no scratch dialog is tracked in REGISTRY and a regular tab pane is focused,
+    // skip the expensive multi-SSH `terminals()` FFI copy completely.
     const f = focused();
     const focusedAddr = f?.terminal ?? null;
     let targetAddr = null;
     if (focusedAddr && REGISTRY.has(focusedAddr)) {
       targetAddr = focusedAddr;
-    } else if (focusedAddr || REGISTRY.size > 0) {
+    } else if (REGISTRY.size > 0 || (focusedAddr && (f?.pane === null || f?.pane === undefined))) {
       const allTerms = terminals();
       if (focusedAddr && allTerms.some(t => t?.address === focusedAddr && t.labels?.[SCRATCH_LABEL_KEY] === SCRATCH_LABEL_VALUE)) {
         targetAddr = focusedAddr;
@@ -83,11 +100,17 @@ export default class ScratchClose extends View {
     }
 
     // Freeze the original tab: later focus changes must never close another tab.
-    const allSpaces = spaces();
-    const activeTabId = f?.tab ?? allSpaces.find(s => s.active)?.tabs?.find(t => t.active)?.id ?? null;
+    // Avoid calling `spaces()` unless `f.tab` is missing or the tab actually has agents.
+    let allSpaces = null;
+    let activeTabId = f?.tab ?? null;
+    if (!activeTabId) {
+      allSpaces = spaces();
+      activeTabId = allSpaces.find(s => s.active)?.tabs?.find(t => t.active)?.id ?? null;
+    }
     if (!activeTabId) return;
     const agentTab = isAgentTab(activeTabId, agents(), panes());
     if (agentTab) {
+      allSpaces ??= spaces();
       const tab = allSpaces.flatMap(s => s.tabs ?? []).find(t => t.id === activeTabId);
       openOverlay({
         mod: 'scratch-close', kind: 'dialog', modal: false, width: 440, height: 190,
@@ -118,6 +141,8 @@ export default class ScratchClose extends View {
   close() {
     // Esc, outside click, a layout change or reload never implies confirmation.
     this.settled = true;
+    try { this.handle?.release?.(); } catch { /* ignore */ }
+    this.handle = null;
   }
 
   render() {

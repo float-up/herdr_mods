@@ -223,6 +223,9 @@ const MAC_NOTIFIER_CANDIDATES = [
   "/opt/homebrew/bin/terminal-notifier",
   "/usr/local/bin/terminal-notifier",
 ];
+const MAC_BACKEND_CACHE = new WeakMap();
+const MAC_BACKEND_PROBES = new WeakMap();
+const MAC_BACKEND_CACHE_TTL_MS = 300_000;
 
 async function tryExec(runExec, cmd, args) {
   try {
@@ -233,26 +236,91 @@ async function tryExec(runExec, cmd, args) {
   }
 }
 
+async function dispatchWithMacBackend(backend, command, notification, runExec, options) {
+  if (backend === "terminal-notifier") {
+    const tnArgs = buildTerminalNotifierArgs(notification, options);
+    const attempt = await tryExec(runExec, command, tnArgs);
+    return attempt.ok ? { backend: "terminal-notifier", command } : null;
+  }
+  if (backend === "osascript") {
+    const osaArgs = buildOsaScriptArgs(notification);
+    if ((await tryExec(runExec, "osascript", osaArgs)).ok) {
+      return { backend: "osascript", command: "osascript" };
+    }
+  }
+  return null;
+}
+
 export async function dispatchSystemNotification(rawProps, win, runExec, options = {}) {
   const notification = formatNotification(rawProps);
   const platform = win?.platform ?? "macos";
 
   if (platform === "macos") {
-    const tnArgs = buildTerminalNotifierArgs(notification, options);
-    for (const candidate of MAC_NOTIFIER_CANDIDATES) {
-      const attempt = await tryExec(runExec, candidate, tnArgs);
-      if (attempt.ok) {
-        return { backend: "terminal-notifier", command: candidate };
+    const hasCacheKey = typeof runExec === "function";
+    const now = Date.now();
+    let cached = hasCacheKey ? MAC_BACKEND_CACHE.get(runExec) : null;
+    if (cached && cached.expiresAt > now) {
+      const hit = await dispatchWithMacBackend(cached.backend, cached.command, notification, runExec, options);
+      if (hit) return hit;
+      MAC_BACKEND_CACHE.delete(runExec);
+    }
+
+    // Single-flight probe: if another notification is already probing candidates for
+    // this runExec, await its discovered backend instead of re-probing missing binaries.
+    if (hasCacheKey && MAC_BACKEND_PROBES.has(runExec)) {
+      const probed = await MAC_BACKEND_PROBES.get(runExec);
+      if (probed) {
+        const hit = await dispatchWithMacBackend(probed.backend, probed.command, notification, runExec, options);
+        if (hit) return hit;
+        MAC_BACKEND_CACHE.delete(runExec);
       }
-      // Binary ran but failed (e.g. macOS notification permission denied, exit=3):
-      // fall back immediately instead of retrying the same binary via other paths.
-      if (attempt.ran) break;
     }
-    const osaArgs = buildOsaScriptArgs(notification);
-    if ((await tryExec(runExec, "osascript", osaArgs)).ok) {
-      return { backend: "osascript", command: "osascript" };
+
+    let resolveProbe = null;
+    if (hasCacheKey) {
+      const probePromise = new Promise((resolve) => {
+        resolveProbe = resolve;
+      });
+      MAC_BACKEND_PROBES.set(runExec, probePromise);
     }
-    return { backend: "none", command: null };
+
+    let discovered = null;
+    try {
+      const tnArgs = buildTerminalNotifierArgs(notification, options);
+      for (const candidate of MAC_NOTIFIER_CANDIDATES) {
+        const attempt = await tryExec(runExec, candidate, tnArgs);
+        if (attempt.ok) {
+          discovered = { backend: "terminal-notifier", command: candidate };
+          if (hasCacheKey) {
+            MAC_BACKEND_CACHE.set(runExec, {
+              ...discovered,
+              expiresAt: Date.now() + MAC_BACKEND_CACHE_TTL_MS,
+            });
+          }
+          return discovered;
+        }
+        // Binary ran but failed (e.g. macOS notification permission denied, exit=3):
+        // fall back immediately instead of retrying the same binary via other paths.
+        if (attempt.ran) break;
+      }
+      const osaArgs = buildOsaScriptArgs(notification);
+      if ((await tryExec(runExec, "osascript", osaArgs)).ok) {
+        discovered = { backend: "osascript", command: "osascript" };
+        if (hasCacheKey) {
+          MAC_BACKEND_CACHE.set(runExec, {
+            ...discovered,
+            expiresAt: Date.now() + MAC_BACKEND_CACHE_TTL_MS,
+          });
+        }
+        return discovered;
+      }
+      return { backend: "none", command: null };
+    } finally {
+      if (hasCacheKey) {
+        MAC_BACKEND_PROBES.delete(runExec);
+      }
+      if (resolveProbe) resolveProbe(discovered);
+    }
   }
 
   if (platform === "linux") {

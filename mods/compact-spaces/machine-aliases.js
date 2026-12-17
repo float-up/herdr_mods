@@ -21,8 +21,9 @@ export function normalizeMachineAliases(raw) {
 }
 
 export function machineAliasOf(machine, aliases) {
-  const map = normalizeMachineAliases(aliases);
-  return map[machineAliasKey(machine)] ?? '';
+  if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases)) return '';
+  const raw = aliases[machineAliasKey(machine)];
+  return typeof raw === 'string' ? raw.trim() : '';
 }
 
 export function machineDisplayName(machine, aliases, fallback = 'This computer') {

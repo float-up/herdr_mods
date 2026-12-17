@@ -71,10 +71,15 @@ export function persistStoredOrder(storageKey, order, storage = globalThis.local
   return next;
 }
 
+const hydratedOrderKeys = new Set();
+
 export function readSharedOrder(sharedKey, storageKey, readShared, writeShared, storage = globalThis.localStorage) {
   const current = readShared?.(sharedKey);
   if (Array.isArray(current)) return normalizeOrderList(current);
+  const cacheKey = `${sharedKey}\0${storageKey}`;
+  if (storage === globalThis.localStorage && hydratedOrderKeys.has(cacheKey)) return [];
   const stored = loadStoredOrder(storageKey, storage);
+  if (storage === globalThis.localStorage) hydratedOrderKeys.add(cacheKey);
   if (stored.length) writeShared?.(sharedKey, stored);
   return stored;
 }

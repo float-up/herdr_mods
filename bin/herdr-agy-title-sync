@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 # herdr-code-search-owned
 """Sync Antigravity (agy) conversation title to the current Herdr terminal label."""
-import ast
+import os
+import sys
+
+# Ultra-fast no-op exit when invoked as a hook outside any Herdr terminal
+# (skips stdlib imports and stdin JSON parsing on non-Herdr invocations).
+if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] not in ("--worker", "--sync-current")):
+    if not os.environ.get("HC_TERMINAL_ID", "").strip():
+        sys.stdout.write("{}\n")
+        raise SystemExit(0)
+
 import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import time
-import urllib.error
-import urllib.request
 
 LABEL_KEY = "herdr.session-title"
 MAX_TITLE_LEN = 120
+MAX_HTTP_BYTES = 262144
+_LAST_CLAIMED_HAS_TITLE = False
 
 
 def find_hc():
@@ -45,6 +52,9 @@ def clean_title(value):
 def fetch_conversation_title(ls_address, csrf_token, conversation_id, timeout=1.5):
     if not ls_address or not conversation_id:
         return ""
+    import urllib.error
+    import urllib.request
+
     url = f"http://{ls_address}/product.v1.ConversationService/GetConversation"
     body = json.dumps({"conversationId": conversation_id}).encode("utf-8")
     headers = {
@@ -56,7 +66,7 @@ def fetch_conversation_title(ls_address, csrf_token, conversation_id, timeout=1.
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            payload = json.loads(resp.read(MAX_HTTP_BYTES).decode("utf-8", errors="replace"))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
         return ""
     annotations = payload.get("annotations") if isinstance(payload, dict) else None
@@ -80,6 +90,7 @@ def metadata_title(conversation_id):
             return ""
         match = re.search(rb'(?:^|\n)\s*title\s*:\s*("(?:[^"\\]|\\.)*")', data)
         if match:
+            import ast
             # protobuf text strings may contain octal UTF-8 bytes as well as quotes.
             literal = "".join(chr(c) if c < 128 else f"\\x{c:02x}" for c in match[1])
             raw = ast.literal_eval("b" + literal)
@@ -112,12 +123,16 @@ def write_labels(hc_bin, terminal_id, title, session_id, owner):
 def session_lock(terminal_id):
     root = Path.home() / ".cache" / "herdr-agy-title-sync"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock = (root / (hashlib.sha256(terminal_id.encode()).hexdigest() + ".lock")).open("a")
+    # 64 fixed lock buckets prevent unbounded .lock file accumulation across terminal lifetimes.
+    bucket = hashlib.sha256(terminal_id.encode()).hexdigest()[:2]
+    lock = (root / f"{bucket}.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
     return lock
 
 
 def claim_session(terminal_id, conversation_id):
+    global _LAST_CLAIMED_HAS_TITLE
+    _LAST_CLAIMED_HAS_TITLE = False
     hc_bin = find_hc()
     if not hc_bin or not terminal_id or not conversation_id:
         return ""
@@ -129,6 +144,8 @@ def claim_session(terminal_id, conversation_id):
         labels = terminal.get("labels") or {}
         if (labels.get("herdr.session-id"), labels.get("herdr.session-owner")) != (conversation_id, owner):
             write_labels(hc_bin, terminal_id, "", conversation_id, owner)
+        elif labels.get(LABEL_KEY):
+            _LAST_CLAIMED_HAS_TITLE = True
         return owner
 
 
@@ -162,6 +179,7 @@ def sync_label(terminal_id, ls_address, csrf_token, conversation_id,
 
 
 def main():
+    global _LAST_CLAIMED_HAS_TITLE
     if len(sys.argv) >= 2 and sys.argv[1] == "--worker":
         conv_id = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
         event_name = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -182,6 +200,11 @@ def main():
         print(json.dumps({"terminal": terminal_id, "conversationId": conv_id, "title": title}, ensure_ascii=False))
         return 0
 
+    terminal_id = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not terminal_id:
+        print("{}")
+        return 0
+
     # Claim the session before detaching; delayed title retries never block the agent loop.
     payload = {}
     try:
@@ -191,15 +214,25 @@ def main():
     except Exception:
         payload = {}
 
-    conv_id = (payload.get("conversationId") if isinstance(payload, dict) else None) or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-    event_name = (payload.get("hookEventName") if isinstance(payload, dict) else "") or ""
-    terminal_id = os.environ.get("HC_TERMINAL_ID", "").strip()
-    ls_address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    conv_id = (
+        (payload.get("conversationId") or payload.get("conversation_id") if isinstance(payload, dict) else None)
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    )
+    event_name = (
+        (payload.get("hookEventName") or payload.get("hook_event_name") if isinstance(payload, dict) else "")
+        or ""
+    )
 
     if terminal_id and conv_id:
         try:
+            _LAST_CLAIMED_HAS_TITLE = False
             owner = claim_session(terminal_id, str(conv_id))
             if not owner:
+                print("{}")
+                return 0
+            # Steady-state mid-turn hooks where (session-id, owner) already match and
+            # a title is already synced skip spawning a detached worker subprocess.
+            if event_name != "Stop" and _LAST_CLAIMED_HAS_TITLE:
                 print("{}")
                 return 0
             subprocess.Popen(

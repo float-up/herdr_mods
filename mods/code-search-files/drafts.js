@@ -79,24 +79,33 @@ export function upsertDraft(store, on, absolutePath, savedText, draftText, now =
     return next;
   }
   next[key] = { draftText, savedText, updatedAt: now };
+  if (Object.keys(next).length <= MAX_DRAFTS) return next;
   return normalizeDraftStore(next);
 }
 
 export function removeDraft(store, on, absolutePath) {
+  const key = draftKey(on, absolutePath);
+  if (!store || typeof store !== 'object' || !Object.prototype.hasOwnProperty.call(store, key)) {
+    return store && typeof store === 'object' && !Array.isArray(store) ? store : {};
+  }
   const next = { ...normalizeDraftStore(store) };
-  delete next[draftKey(on, absolutePath)];
+  delete next[key];
   return next;
 }
 
 export function lookupRecoverableDraft(store, on, absolutePath, diskText) {
-  const entry = normalizeDraftStore(store)[draftKey(on, absolutePath)];
-  if (!entry) return null;
+  if (!store || typeof store !== 'object' || Array.isArray(store)) return null;
+  const entry = store[draftKey(on, absolutePath)];
+  if (!entry || typeof entry !== 'object') return null;
+  if (typeof entry.draftText !== 'string' || typeof entry.savedText !== 'string') return null;
+  if (entry.draftText === entry.savedText) return null;
+  if (entry.draftText.length > MAX_DRAFT_CHARS || entry.savedText.length > MAX_DRAFT_CHARS) return null;
   if (entry.draftText === diskText) return null;
   return {
     draftText: entry.draftText,
     savedText: entry.savedText,
     matchesDiskBase: entry.savedText === diskText,
-    updatedAt: entry.updatedAt,
+    updatedAt: Number(entry.updatedAt) || 0,
   };
 }
 
@@ -107,6 +116,34 @@ function draftIndex(raw) {
         || (typeof v.draftText === 'string' && typeof v.savedText === 'string'))));
   }
   return normalizeDraftStore(raw);
+}
+
+export function readDraftIndex(raw) {
+  const entries = Object.entries(draftIndex(raw))
+    .sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0))
+    .slice(0, MAX_DRAFTS);
+  return Object.fromEntries(entries);
+}
+
+export async function readSingleDraftEntry(entry, readEntry) {
+  if (!entry || typeof entry !== 'object') return null;
+  let value = entry;
+  if (typeof entry.file === 'string') {
+    try {
+      value = JSON.parse(await readEntry(entry.file));
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.draftText !== 'string' || typeof value.savedText !== 'string') return null;
+  if (value.draftText === value.savedText) return null;
+  if (value.draftText.length > MAX_DRAFT_CHARS || value.savedText.length > MAX_DRAFT_CHARS) return null;
+  return {
+    draftText: value.draftText,
+    savedText: value.savedText,
+    updatedAt: Number(value.updatedAt ?? entry.updatedAt) || 0,
+  };
 }
 
 export async function readDraftFiles(raw, readEntry) {

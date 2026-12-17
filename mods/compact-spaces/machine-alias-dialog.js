@@ -11,13 +11,20 @@ import {
   setMachineAlias,
 } from './machine-aliases.js';
 
+let aliasesHydrated = false;
+
 export function readMachineAliases() {
   const current = shared(MACHINE_ALIASES_SHARED_KEY);
   if (current && typeof current === 'object' && !Array.isArray(current)) {
-    return normalizeMachineAliases(current);
+    aliasesHydrated = true;
+    return current;
   }
+  if (aliasesHydrated) return {};
+  aliasesHydrated = true;
   const stored = loadStoredMachineAliases();
-  setShared(MACHINE_ALIASES_SHARED_KEY, stored);
+  if (Object.keys(stored).length) {
+    setShared(MACHINE_ALIASES_SHARED_KEY, stored);
+  }
   return stored;
 }
 
@@ -62,8 +69,21 @@ export function initMachineAliasDialog(dialogProps, cx) {
 
   state.input.on('submit', () => state.submit());
   state.input.focus();
-  cx.timer.after(80, () => state.input.focus());
+  state.focusTimer = cx.timer.after(80, () => {
+    state.focusTimer = null;
+    state.input?.focus();
+  });
   return state;
+}
+
+export function releaseMachineAliasDialog(state) {
+  if (!state) return;
+  state.focusTimer?.cancel?.();
+  state.focusTimer = null;
+  try { state.input?.release?.(); } catch { /* ignore */ }
+  state.input = null;
+  try { state.handle?.release?.(); } catch { /* ignore */ }
+  state.handle = null;
 }
 
 export function renderMachineAliasDialog(state, t) {

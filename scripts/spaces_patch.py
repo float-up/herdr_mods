@@ -5,14 +5,14 @@ def patch_spaces(source):
     source = (
         'import { compactSpacesHeight, spaceIconSpec, spaceDisplayName } from "./sizing.js";\n'
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
-        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog } from "./machine-alias-dialog.js";\n'
+        'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         'import { MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, applyOrder, machineOrderKey, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
         + source
     )
     edits = [
         (
             'import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";',
-            'import { spaces, machines, panes, run, openOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";',
+            'import { spaces, machines, panes, run, openOverlay, props, checking, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";',
         ),
         (
             '  init(_props, cx) {\n',
@@ -25,8 +25,59 @@ def patch_spaces(source):
     this.dragMachineOver = null;
     this.dragMachineMoved = false;
     this.machineOrderKeys = [];
+    this.machinesLoaded = false;
+    this.machinesInFlight = false;
+    this._checkTimer = null;
+    this._machineTimer = null;
+    this._lastMachinesSig = null;
+    this.inFlightKeys = new Set();
+    this.inFlightByMachine = new Map();
+    this.machineBackoff = new Map();
     readMachineAliases();
 ''',
+        ),
+        (
+            '''    this.refreshMachines(cx);
+    cx.timer.every(15000, cx => this.refreshMachines(cx));
+    // Refresh only when the refs could have changed (see `due`).
+    cx.timer.every(250, (cx) => this.checkNew(cx));
+  }''',
+            '''    if (!checking()) {
+      this.refreshMachines(cx);
+      this.armTimers(cx);
+    }
+  }
+
+  armTimers(cx) {
+    if (checking() || window()?.visible === false) return;
+    if (!this._machineTimer) {
+      const nextMachineDelay = () => {
+        const hasPendingReconnect = Object.keys(this.reconnecting ?? {}).length > 0;
+        const ms = machines();
+        const hasLoading = ms.some((m) => m.layout === "loading");
+        const hasNeedsLogin = (this.machines ?? []).some((m) => m.state === "needs_login");
+        return (hasPendingReconnect || hasLoading || hasNeedsLogin) ? 15000 : 45000;
+      };
+      const tickMachines = (cx) => {
+        this._machineTimer = null;
+        if (window()?.visible === false) return;
+        this.refreshMachines(cx);
+        this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
+      };
+      this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
+    }
+    if (!this._checkTimer) {
+      const tickCheck = (cx) => {
+        this._checkTimer = null;
+        if (window()?.visible === false) return;
+        this.checkNew(cx);
+        const now = Date.now();
+        const fast = Boolean(this.ordering) || now < (this._fastCheckUntil ?? 0);
+        this._checkTimer = cx.timer.after(fast ? 250 : 1200, tickCheck);
+      };
+      this._checkTimer = cx.timer.after(250, tickCheck);
+    }
+  }''',
         ),
         (
             '''function place(s, ps) {
@@ -60,12 +111,9 @@ function place(s, ps) {
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
   }''',
             '''  checkNew(cx) {
+    const win = window();
+    if (win?.visible === false) return;
     const now = Date.now();
-    const visible = window()?.visible !== false;
-    const fast = visible && (Boolean(this.ordering) || now < (this._fastCheckUntil ?? 0));
-    const minInterval = fast ? 0 : (visible ? 1200 : 4000);
-    if (minInterval > 0 && now - (this._lastCheckAt ?? 0) < minInterval) return;
-    this._lastCheckAt = now;
     const sp = spaces();
     let hasUnshown = false;
     for (const s of sp) {
@@ -75,17 +123,79 @@ function place(s, ps) {
       }
     }
     if (hasUnshown) this._fastCheckUntil = now + 2000;
-    const due = this.due(now, sp, panes());
+    const ms = machines();
+    const mSig = ms.map((m) => `${m.name ?? ""}:${m.layout}`).join("|");
+    if (this._lastMachinesSig !== null && mSig !== this._lastMachinesSig) {
+      this.refreshMachines(cx);
+    }
+    this._lastMachinesSig = mSig;
+    const due = this.due(now, sp, panes(), win, ms);
     if (due.size) this.refreshGit(due, cx);
     if (hasUnshown || this.orderingDue(now)) cx.notify();
   }''',
+        ),
+        (
+            '  due(now, sp, ps) {',
+            '  due(now, sp, ps, win = window(), ms = machines()) {',
         ),
         (
             '''    const at = {};
     for (const s of sp) at[s.id] = where(s, ps);''',
             '''    const tabCwds = buildTabCwds(ps);
     const at = {};
-    for (const s of sp) at[s.id] = where(s, tabCwds);''',
+    const activeKeys = new Set();
+    for (const s of sp) {
+      const k = where(s, tabCwds);
+      at[s.id] = k;
+      if (s.active) activeKeys.add(k);
+    }''',
+        ),
+        (
+            '''    for (const m of machines()) {
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
+      this.ready[m.name] = ready;
+    }
+    if (window().active) {
+      for (const k of keys) {
+        const asks = this.git[k] || this.unsure.has(k);
+        if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
+      }
+    }
+    return due;''',
+            '''    const machineLayout = new Map();
+    for (const m of ms) {
+      machineLayout.set(m.name ?? null, m.layout);
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) {
+        this.machineBackoff?.delete(m.name);
+        for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
+      }
+      this.ready[m.name] = ready;
+    }
+    if (win?.active) {
+      for (const k of keys) {
+        const on = JSON.parse(k)[0];
+        const asks = this.git[k] || this.unsure.has(k);
+        const interval = on && !activeKeys.has(k) ? 150000 : FALLBACK;
+        if (asks && !this.folded.has(on) && now - (this.checked[k] ?? 0) > interval) due.add(k);
+      }
+    }
+    for (const k of [...due]) {
+      const on = JSON.parse(k)[0];
+      if (!on) continue;
+      const layoutState = machineLayout.get(on);
+      if (layoutState && layoutState !== "ready") {
+        due.delete(k);
+        this.unsure.add(k);
+        continue;
+      }
+      const backoff = this.machineBackoff?.get(on);
+      if (backoff && now < backoff.until) {
+        due.delete(k);
+      }
+    }
+    return due;''',
         ),
         (
             '''  refreshMachines(cx) {
@@ -95,32 +205,360 @@ function place(s, ps) {
     });
   }''',
             '''  refreshMachines(cx) {
-    if (window()?.visible === false && this.machines.length > 0) return;
+    if (window()?.visible === false) return;
+    if (this.machinesInFlight) return;
+    this.machinesInFlight = true;
     cx.spawn(async cx => {
       let changed = false;
       try {
         const r = await hc(["machine", "ls", "--json"]);
         if (r.code === 0) {
           const next = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+          this.machinesLoaded = true;
           if (JSON.stringify(next) !== JSON.stringify(this.machines)) {
             this.machines = next;
             changed = true;
           }
         }
       } catch {}
+      this.machinesInFlight = false;
       if (changed) cx.notify();
     });
   }''',
         ),
         (
-            '''    const sp = spaces(), ps = panes();
+            '''  // One look at a time, each place once however often it was asked for meanwhile.
+  refreshGit(keys, cx) {
+    for (const k of keys) this.pending.add(k);
+    if (this.refreshing) return;
+    this.refreshing = true;
+    cx.spawn(async (cx) => {
+      while (this.pending.size) {
+        const keys = [...this.pending];
+        this.pending.clear();
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
+          while (next < keys.length) await this.check(keys[next++], cx);
+        }));
+      }
+      this.refreshing = false;
+      cx.notify();
+    });
+  }
+
+  // One place's git: branch, ahead/behind, its repo.
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    try {
+      // Ref-only reads avoid scanning the worktree or waking its index watch.
+      // Two reads: a folder name may itself contain a newline.
+      const [r, common] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+      );
+      if (r.code !== 0 || common.code !== 0) {
+        // Only git's own "no" is remembered as no repo; anything else is asked again.
+        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+          this.unsure.add(key);
+          this.git[key] ??= null;
+        } else this.git[key] = null;
+        return;
+      }
+      // The repo's own .git folder names it; a worktree's top differs from it.
+      const top = r.stdout.replace(/\\n$/, ""), repo = common.stdout.replace(/\\n$/, "");
+      const [branch, counts] = await both(
+        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+      );
+      const name = repoName(repo);
+      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\\s+/).map(Number) : [0, 0];
+      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      this.git[key] = info;
+      if (!on) this.watch(repo, cx);
+    } catch {
+      // Couldn't ask (the machine is away): keep what it showed, look again later.
+      this.git[key] ??= null;
+      this.unsure.add(key);
+    }
+  }
+
+  watch(repo, cx) {
+    if (this.watching.has(repo)) return;
+    const pending = watchFolder(repo);
+    this.watching.set(repo, pending);
+    cx.spawn(async (cx) => {
+      let current = pending;
+      try {
+        for (;;) {
+          await current;
+          if (this.watching.get(repo) !== current) return;
+          const mine = JSON.stringify([null, repo]);
+          const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
+          if (!keys.length) break;
+          this.refreshGit(keys, cx);
+          current = watchFolder(repo);
+          this.watching.set(repo, current);
+        }
+      } catch {}
+      if (this.watching.get(repo) === current) this.watching.delete(repo);
+    });
+  }''',
+            '''  // Per-machine isolated git scheduler: caps each remote machine to 2 slots (1 after failure)
+  // with 5s remote timeout + exponential backoff so one stalled SSH host cannot HoL-block others.
+  refreshGit(keys, cx) {
+    this.inFlightKeys ??= new Set();
+    this.inFlightByMachine ??= new Map();
+    this.machineBackoff ??= new Map();
+    for (const k of keys) {
+      if (!this.inFlightKeys.has(k)) this.pending.add(k);
+    }
+    this.pumpGit(cx);
+  }
+
+  pumpGit(cx) {
+    if (!this.pending.size) {
+      this.refreshing = this.inFlightKeys.size > 0;
+      return;
+    }
+    const now = Date.now();
+    while (this.inFlightKeys.size < AT_ONCE && this.pending.size > 0) {
+      let picked = null;
+      let pickedOn = null;
+      for (const k of [...this.pending]) {
+        const on = JSON.parse(k)[0] ?? null;
+        if (on) {
+          const backoff = this.machineBackoff.get(on);
+          if (backoff && now < backoff.until) {
+            this.pending.delete(k);
+            this.unsure.add(k);
+            continue;
+          }
+        }
+        const mKey = on ?? "";
+        const activeCount = this.inFlightByMachine.get(mKey) ?? 0;
+        const cap = !on ? 4 : ((this.machineBackoff.get(on)?.failures ?? 0) > 0 ? 1 : 2);
+        if (activeCount < cap) {
+          picked = k;
+          pickedOn = on;
+          break;
+        }
+      }
+      if (!picked) break;
+      this.pending.delete(picked);
+      this.inFlightKeys.add(picked);
+      const mKey = pickedOn ?? "";
+      this.inFlightByMachine.set(mKey, (this.inFlightByMachine.get(mKey) ?? 0) + 1);
+      this.refreshing = true;
+      cx.spawn(async (cx) => {
+        let changed = false;
+        try {
+          changed = await this.check(picked, cx);
+        } finally {
+          this.inFlightKeys.delete(picked);
+          const left = (this.inFlightByMachine.get(mKey) ?? 1) - 1;
+          if (left <= 0) this.inFlightByMachine.delete(mKey);
+          else this.inFlightByMachine.set(mKey, left);
+          this.pumpGit(cx);
+          if (changed) cx.notify();
+        }
+      });
+    }
+  }
+
+  // One place's git: branch and repo (ahead/behind arrows are unused in compact-spaces).
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    const prev = this.git[key];
+    const hadPrev = key in this.git;
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    const execOpts = on ? { cwd, on, timeout: 5000 } : { cwd, on };
+    const sameGit = (a, b) => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return a.name === b.name && a.branch === b.branch && a.repo === b.repo && a.linked === b.linked;
+    };
+    const recordRemoteFailure = () => {
+      if (!on) return;
+      const cur = this.machineBackoff?.get(on);
+      const failures = (cur?.failures ?? 0) + 1;
+      const backoffMs = Math.min(300000, 60000 * (failures === 1 ? 1 : failures === 2 ? 3 : 5));
+      this.machineBackoff?.set(on, { failures, until: Date.now() + backoffMs });
+      // Drop remaining queued checks for the stalled machine so it isn't hammered during backoff.
+      for (const k of [...this.pending]) {
+        if (JSON.parse(k)[0] === on) {
+          this.pending.delete(k);
+          this.unsure.add(k);
+        }
+      }
+    };
+    try {
+      let top = null;
+      let repo = null;
+      let branchName = null;
+      if (typeof cwd === "string" && !cwd.includes("\\n")) {
+        const combined = await exec(
+          "git",
+          ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--symbolic-full-name", "HEAD"],
+          execOpts,
+        );
+        if (combined.code === 0) {
+          const lines = combined.stdout.replace(/\\n$/, "").split("\\n");
+          if (lines.length === 3 && lines[0] && lines[1]) {
+            top = lines[0];
+            repo = lines[1];
+            const ref = lines[2].trim();
+            branchName = ref.startsWith("refs/heads/") ? ref.slice(11) : "(detached)";
+          }
+        } else if (/not a git repository/i.test(combined.stderr ?? "")) {
+          if (on) this.machineBackoff?.delete(on);
+          this.git[key] = null;
+          return !hadPrev || prev !== null;
+        } else if (/ambiguous argument 'HEAD'|unknown revision/i.test(combined.stderr ?? "")) {
+          const lines = (combined.stdout ?? "").replace(/\\n$/, "").split("\\n");
+          if (lines.length >= 2 && lines[0] && lines[1]) {
+            top = lines[0];
+            repo = lines[1];
+            const branch = await exec("git", ["symbolic-ref", "-q", "HEAD"], execOpts);
+            branchName = branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)";
+          }
+        }
+      }
+      if (top === null || repo === null) {
+        // Fallback for paths with newlines or older git without --path-format=absolute.
+        const [r, common] = await both(
+          exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], execOpts),
+          exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], execOpts),
+        );
+        if (r.code !== 0 || common.code !== 0) {
+          if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+            recordRemoteFailure();
+            this.unsure.add(key);
+            this.git[key] ??= null;
+            return !hadPrev;
+          }
+          if (on) this.machineBackoff?.delete(on);
+          this.git[key] = null;
+          return !hadPrev || prev !== null;
+        }
+        top = r.stdout.replace(/\\n$/, "");
+        repo = common.stdout.replace(/\\n$/, "");
+      }
+      if (branchName === null) {
+        const branch = await exec("git", ["symbolic-ref", "-q", "HEAD"], execOpts);
+        branchName = branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)";
+      }
+      if (on) this.machineBackoff?.delete(on);
+      const name = repoName(repo);
+      const info = { name, branch: branchName, ahead: 0, behind: 0, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      this.git[key] = info;
+      if (!on) this.watch(repo, cx);
+      return !hadPrev || !sameGit(prev, info);
+    } catch {
+      // Couldn't ask (the machine is away or timed out): keep what it showed and back off.
+      recordRemoteFailure();
+      this.git[key] ??= null;
+      this.unsure.add(key);
+      return !hadPrev;
+    }
+  }
+
+  watch(repo, cx) {
+    if (this.watching.has(repo)) return;
+    const pending = watchFolder(repo);
+    this.watching.set(repo, pending);
+    cx.spawn(async (cx) => {
+      let current = pending;
+      try {
+        for (;;) {
+          const events = await current;
+          if (this.watching.get(repo) !== current) return;
+          if (Array.isArray(events) && events.length > 0 && events.every((p) => typeof p === "string" && (p.includes("/objects/") || p.startsWith("objects/")))) {
+            current = watchFolder(repo);
+            this.watching.set(repo, current);
+            continue;
+          }
+          await cx.sleep(300);
+          if (this.watching.get(repo) !== current) return;
+          const mine = JSON.stringify([null, repo]);
+          const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
+          if (!keys.length) break;
+          this.refreshGit(keys, cx);
+          current = watchFolder(repo);
+          this.watching.set(repo, current);
+        }
+      } catch {}
+      if (this.watching.get(repo) === current) this.watching.delete(repo);
+    });
+  }''',
+        ),
+        (
+            '''  ordered() {
+    const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));''',
-            '''    const sp = spaces(), tabCwds = buildTabCwds(panes());
-    const ready = (w) => this.shown.has(w.id) || where(w, tabCwds) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
+            '''  ordered(sp = spaces(), ms = machines()) {
+    const tabCwds = buildTabCwds(panes());
+    const now = Date.now();
+    const ready = (w) => this.shown.has(w.id) || where(w, tabCwds) in this.git || now - (this.born[w.id] ??= now) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, tabCwds)] ?? null }));''',
+        ),
+        (
+            '''    const order = sp.map(w => w.id);
+    const target = out.map(r => r.w.id);
+    const key = JSON.stringify([order, target, machines()]);
+    if (order.every((id, i) => id === target[i])) {
+      this.ordering = null;
+    } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {''',
+            '''    const order = sp.map(w => w.id);
+    const target = out.map(r => r.w.id);
+    if (order.every((id, i) => id === target[i])) {
+      this.ordering = null;
+    } else {
+      const key = JSON.stringify([order, target, ms]);
+      if (this.ordering?.key !== key || this.orderingDue(Date.now())) {''',
+        ),
+        (
+            '''      this.ordering.machines = [...moved];
+    }
+    return out.filter(r => this.shown.has(r.w.id));''',
+            '''      this.ordering.machines = [...moved];
+      }
+    }
+    return out.filter(r => this.shown.has(r.w.id));''',
+        ),
+        (
+            '''  grouped(t, collapsed) {
+    const rows = this.ordered();
+    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+    // Where the active space's row lands among the children this returns: the list scrolls by its direct
+    // children, and machine headers, login notes and loading rows count too.
+    this.activeAt = -1;
+    let before = 0;
+    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
+    const loading = m => {
+      const layout = machines().find(k => k.name === m)?.layout;
+      return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
+        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+    };''',
+            '''  grouped(t, collapsed, sp = spaces(), ms = machines()) {
+    const rows = this.ordered(sp, ms);
+    const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
+    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t, fromIndex, sp));
+    // Where the active space's row lands among the children this returns: the list scrolls by its direct
+    // children, and machine headers, login notes and loading rows count too.
+    this.activeAt = -1;
+    let before = 0;
+    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
+    const loading = m => {
+      const layoutState = ms.find(k => k.name === m)?.layout;
+      return layoutState === "loading" || (!layoutState && this.machines.some(k => k.name === m && k.state === "connected"))
+        || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+    };''',
         ),
         (
             'const rowHeight = ({ tree }) => (tree ? 28 : 30);',
@@ -167,6 +605,7 @@ function place(s, ps) {
     };
     this.finishMachineDrag = finishMachineDrag;
     this.machineDividers = Math.max(0, machineNames.length - 1);
+    const aliases = readMachineAliases();
     return machineNames.flatMap((m, machineIndex) => {
       const machineKey = machineOrderKey(m);''',
         ),
@@ -187,8 +626,7 @@ function place(s, ps) {
         .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
           .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))''',
-            '''      const aliases = readMachineAliases();
-      const displayName = machineDisplayName(m, aliases);
+            '''      const displayName = machineDisplayName(m, aliases);
       const tooltipName = machineTooltipName(m, aliases);
       const head = h_flex().relative().id(`machine-${m ?? "local"}`).h(24).flex_none().px(collapsed ? 0 : 6).gap(6).items_center().rounded(6).text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${tooltipName} needs a login: run ${login}. Click for Copy.` : m ? `${tooltipName} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : tooltipName))
@@ -306,7 +744,10 @@ function place(s, ps) {
       .when(Boolean(where), (el) => el.child(div().min_w(0).truncate().child(where)));''',
         ),
         (
-            '''    const colors = shared("space.colors") ?? {};
+            '''  row({ w, i, g, tree }, t) {
+    const on = w.active;
+    const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
+    const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     return v_flex()
@@ -319,7 +760,9 @@ function place(s, ps) {
       .rounded(8)
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))''',
-            '''    const iconSpec = spaceIconSpec(w, g, tree);
+            '''  row({ w, i, g, tree }, t, fromIndex = -1, sp = null) {
+    const on = w.active;
+    const iconSpec = spaceIconSpec(w, g, tree);
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -378,9 +821,10 @@ function place(s, ps) {
           }
           return;
         }
-        const source = spaces().find(s => s.id === this.pressed);
+        if (this.pressed === null) return;
+        const source = (sp ?? spaces()).find(s => s.id === this.pressed);
         const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
-        if (this.pressed !== null && this.over !== over) {
+        if (this.over !== over) {
           this.over = over;
           cx.notify();
         }
@@ -399,18 +843,67 @@ function place(s, ps) {
           const index = spaces().findIndex(s => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id) run("space.select", { id: w.id });
-        cx.notify();
+        if (from !== null) cx.notify();
       })''',
         ),
         (
-            '  render() {\n    const t = theme();\n',
-            '  render() {\n    const t = theme();\n    if (props()?.renameMachineDialog) return renderMachineAliasDialog(this.aliasDialog, t);\n',
-        ),
-        (
-            'const list = this.grouped(t, collapsed);',
-            '''const list = this.grouped(t, collapsed);
+            '''  render() {
+    const t = theme();
+    const collapsed = narrow();
+    const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
+    const sp = spaces();
+    const ids = new Set(sp.map(p => p.id));
+    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
+    for (const p of sp) {
+      if (kept[p.id] || p.name === "~") continue;
+      const uses = c => Object.values(kept).filter(v => v === c).length;
+      kept[p.id] = palette.reduce((best, c) => uses(c) < uses(best) ? c : best);
+      changed = true;
+    }
+    if (changed) setShared("space.colors", kept);
+    const list = this.grouped(t, collapsed);''',
+            '''  render(cx) {
+    const t = theme();
+    if (props()?.renameMachineDialog) return renderMachineAliasDialog(this.aliasDialog, t);
+    this.armTimers(cx);
+    const root = layout();
+    const collapsed = (find(root, "sidebar")?.size?.px ?? Infinity) < 160;
+    const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
+    const sp = spaces();
+    const ms = machines();
+    const existingColors = shared("space.colors") ?? {};
+    const ids = new Set(sp.map(p => p.id));
+    const canPrune = sp.length > 0 && this.machinesLoaded && ms.length > 0 && ms.every(m => m.layout === "ready");
+    let colorChanged = false;
+    if (canPrune) {
+      for (const id of Object.keys(existingColors)) {
+        if (!ids.has(id)) { colorChanged = true; break; }
+      }
+    }
+    if (!colorChanged) {
+      for (const p of sp) {
+        if (!existingColors[p.id] && p.name !== "~") { colorChanged = true; break; }
+      }
+    }
+    if (colorChanged) {
+      const kept = canPrune
+        ? Object.fromEntries(Object.entries(existingColors).filter(([id]) => ids.has(id)))
+        : { ...existingColors };
+      const counts = new Map(palette.map(c => [c, 0]));
+      for (const v of Object.values(kept)) if (counts.has(v)) counts.set(v, counts.get(v) + 1);
+      for (const p of sp) {
+        if (kept[p.id] || p.name === "~") continue;
+        let best = palette[0];
+        for (const c of palette) if (counts.get(c) < counts.get(best)) best = c;
+        kept[p.id] = best;
+        counts.set(best, counts.get(best) + 1);
+      }
+      setShared("space.colors", kept);
+    }
+    const list = this.grouped(t, collapsed, sp, ms);
     const targetPx = compactSpacesHeight(list.length, collapsed, this.machineDividers ?? 0);
-    const currentSpacesPx = find(layout(), "spaces")?.size?.px;
+    const currentSpacesPx = find(root, "spaces")?.size?.px;
     if (this.lastAutoPx !== targetPx || typeof currentSpacesPx !== "number") {
       this.lastAutoPx = targetPx;
       run("layout.resize", { id: "spaces", px: targetPx });
@@ -433,15 +926,19 @@ function place(s, ps) {
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(8).overflow_y_scrollbar()''',
         ),
         (
-            '        .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })',
+            '''        .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
+        .children(list));
+  }
+}''',
             '''        .on_mouse_up("left", (_e, cx) => {
+          const hadDrag = this.pressed !== null || this.over !== null;
           this.pressed = null;
           this.over = null;
           if (this.dragMachine !== null) {
             this.finishMachineDrag?.(this.dragMachineOver, cx);
             return;
           }
-          cx.notify();
+          if (hadDrag) cx.notify();
         })
         .on_window_mouse_up("left", (_e, cx) => {
           if (this.dragMachine === null && this.pressed === null) return;
@@ -454,7 +951,29 @@ function place(s, ps) {
             this.dragMachineMoved = false;
             cx.notify();
           });
-        })''',
+        })
+        .children(list));
+  }
+
+  close() {
+    try { this._checkTimer?.cancel?.(); } catch {}
+    try { this._machineTimer?.cancel?.(); } catch {}
+    this._checkTimer = null;
+    this._machineTimer = null;
+    if (this.watching) {
+      for (const pending of this.watching.values()) {
+        try { pending?.cancel?.(); } catch {}
+      }
+      this.watching.clear();
+    }
+    if (this.aliasDialog) {
+      releaseMachineAliasDialog(this.aliasDialog);
+      this.aliasDialog = null;
+    }
+    try { this.scroll?.release?.(); } catch {}
+    this.scroll = null;
+  }
+}''',
         ),
     ]
     for before, after in edits:

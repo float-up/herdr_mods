@@ -1,20 +1,20 @@
 """Tiny one-shot socket client, carried over Herdr's existing SSH transport."""
-import json
 import os
-import re
 import socket
 import sys
 
+_HEX = frozenset("0123456789abcdef")
+
 token, command = sys.argv[1:3]
-if not re.fullmatch(r"[a-f0-9]{32}", token) or command not in ("poll", "stop"):
+if len(token) != 32 or not _HEX.issuperset(token) or command not in ("poll", "stop"):
     raise ValueError("Invalid search request")
-path = os.path.join("/tmp", "herdr-code-search-" + str(os.getuid()), token + ".sock")
+path = f"/tmp/herdr-code-search-{os.getuid()}/{token}.sock"
 with socket.socket(socket.AF_UNIX) as client:
     client.settimeout(2)
     try:
         client.connect(path)
     except (FileNotFoundError, ConnectionRefusedError):
-        print('{"pending":true}')
+        sys.stdout.write('{"pending":true}\n')
         sys.exit(0)
     client.sendall(command.encode())
     chunks, size = [], 0
@@ -26,4 +26,4 @@ with socket.socket(socket.AF_UNIX) as client:
         if size > 1024 * 1024:
             raise ValueError("Oversized search response")
         chunks.append(data)
-    print(b"".join(chunks).decode())
+    sys.stdout.write(b"".join(chunks).decode() + "\n")

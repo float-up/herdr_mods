@@ -6,6 +6,15 @@ import { theme, settings, closeOverlay, shared } from 'herdr';
 
 import { RECENT_FILES_KEY, recentFileRows } from './recent-files.js';
 
+function enrichFileRow(row) {
+  if (row._name !== undefined) return row;
+  const clean = row.path.startsWith('./') ? row.path.slice(2) : row.path;
+  const slash = clean.lastIndexOf('/');
+  row._name = slash >= 0 ? clean.slice(slash + 1) : clean;
+  row._dir = slash >= 0 ? clean.slice(0, slash) : '';
+  return row;
+}
+
 export default class FileSearch extends CodeSearch {
   get fileMode() { return true; }
 
@@ -15,8 +24,8 @@ export default class FileSearch extends CodeSearch {
   }
 
   showRecentFiles() {
-    this.resultRoot = this.root.value().trim();
-    this.rows = recentFileRows(shared(RECENT_FILES_KEY), { ...this.target, root: this.resultRoot });
+    this.resultRoot = this.rootPath();
+    this.rows = recentFileRows(shared(RECENT_FILES_KEY), { ...this.target, root: this.resultRoot }).map(enrichFileRow);
     this.selected = this.rows.length ? 0 : -1;
     this.message = this.rows.length ? `最近打开 · ${this.rows.length} 个文件 · 最近使用优先` : '暂无最近打开的文件 · 输入文件名开始搜索';
     this.scroll.scroll_to_item(0);
@@ -29,7 +38,7 @@ export default class FileSearch extends CodeSearch {
 
   acceptFiles(batch) {
     const selected = this.rows[this.selected]?.path;
-    this.rows = batch.rows;
+    this.rows = (batch.rows ?? []).map(enrichFileRow);
     this.selected = selected ? this.rows.findIndex(row => row.path === selected) : 0;
     if (this.rows.length && this.selected < 0) this.selected = 0;
     if (!this.rows.length) this.selected = -1;
@@ -66,25 +75,25 @@ export default class FileSearch extends CodeSearch {
         .child(svg('mods/files/file.svg').size(16).text_color(t.accent))
         .child(div().text_size(14).font_semibold().child('快速打开文件'))
         .child(div().text_size(10).text_color(t.accent).child(this.target.on ? 'SSH' : 'LOCAL'))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(this.root.value()))
-        .child(this.button('file-close', 'Esc', false, () => closeOverlay(this.props.overlay))))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(this.rootPath()))
+        .child(this.button('file-close', 'Esc', false, () => closeOverlay(this.props.overlay), '', t)))
       .child(h_flex().h(56).flex_none().px(18).items_center().gap(8)
-        .child(div().flex_1().min_w(0).child(this.field(this.query, true)))
+        .child(div().flex_1().min_w(0).child(this.field(this.query, true, t)))
         .when(this.busy, el => el.child(this.button('file-stop', '停止', false, cx => {
           this.stop(cx); this.message = `已停止 · 保留 ${this.rows.length} 个候选文件`; cx.notify();
-        }))))
+        }, '', t))))
       .child(h_flex().h(32).flex_none().px(18).items_center().border_b(1).border_color(t.border)
         .child(div().truncate().text_color(t.dim).text_size(11).child(this.message)))
       .child(div().relative().h(height).w_full().flex_none().overflow_hidden()
         .when(rows.length > 0, el => el.child(v_virtual_list('file-results', rows.length, 40,
           i => rows[i].path, range => rows.slice(range.start, range.end).map((row, offset) => {
-            const parts = row.path.replace(/^\.\//, '').split('/'), name = parts.pop();
+            if (row._name === undefined) enrichFileRow(row);
             const active = range.start + offset === this.selected;
             return h_flex().h(40).px(18).gap(12).items_center().cursor_pointer()
               .bg(active ? t.selected : t.background).hover(s => s.bg(t.hover))
               .child(svg('mods/files/file.svg').size(14).flex_none().text_color(active ? t.accent : t.dim))
-              .child(div().max_w(460).truncate().font_semibold().text_size(13).child(name))
-              .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(parts.join('/')))
+              .child(div().max_w(460).truncate().font_semibold().text_size(13).child(row._name))
+              .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(row._dir))
               .when(active, el => el.child(div().text_size(11).text_color(t.accent).child('Enter ↗')));
           })).w_full().h(height).track_scroll(this.scroll).on_item_click((path, cx) => {
             if (revision !== this.revision) return;

@@ -19,6 +19,7 @@ const SEEN_STATE = globalThis[Symbol.for('herdr.terminalOpenFile.seen.v1')] ??= 
   loaded: false,
   ids: new Set(),
   lastScanAt: 0,
+  lastRaw: new Map(),
 };
 const MIN_SCAN_INTERVAL_MS = 400;
 
@@ -156,12 +157,42 @@ export function consumeTerminalOpenRequests(cx, options = null) {
   SEEN_STATE.lastScanAt = now;
   const seen = loadSeenIds();
   const allTerms = terminals();
-  const pendingOpen = collectPendingOpenRequests(allTerms, seen);
+  // Fast pre-check: skip JSON parsing when no terminal has a new/changed open/download label.
+  const rawCache = (SEEN_STATE.lastRaw ??= new Map());
+  let liveAddrs = null;
+  if (rawCache.size > 64) {
+    liveAddrs = new Set();
+  }
+  let changedTerms = null;
+  for (const term of allTerms) {
+    if (liveAddrs && term?.address) liveAddrs.add(term.address);
+    const labels = term?.labels;
+    const rawOpen = labels?.[OPEN_FILE_LABEL] ?? '';
+    const rawDl = labels?.[DOWNLOAD_FILE_LABEL] ?? '';
+    if (!rawOpen && !rawDl) {
+      if (term?.address && rawCache.has(term.address)) rawCache.delete(term.address);
+      continue;
+    }
+    const sig = `${rawOpen}\0${rawDl}`;
+    if (term?.address && rawCache.get(term.address) === sig) continue;
+    if (term?.address) {
+      rawCache.set(term.address, sig);
+    }
+    if (!changedTerms) changedTerms = [];
+    changedTerms.push(term);
+  }
+  if (liveAddrs) {
+    for (const addr of rawCache.keys()) {
+      if (!liveAddrs.has(addr)) rawCache.delete(addr);
+    }
+  }
+  if (!changedTerms) return;
+  const pendingOpen = collectPendingOpenRequests(changedTerms, seen);
   for (const { term, request } of pendingOpen) {
     markSeen(request.id);
     cx.spawn(async cx => applyRequest(term, request, cx));
   }
-  const pendingDownload = collectPendingDownloadRequests(allTerms, seen);
+  const pendingDownload = collectPendingDownloadRequests(changedTerms, seen);
   for (const { term, request } of pendingDownload) {
     markSeen(request.id);
     cx.spawn(async () => applyDownloadRequest(term, request));
@@ -169,20 +200,28 @@ export function consumeTerminalOpenRequests(cx, options = null) {
 }
 
 // Arbitrary custom terminal labels update `terminals()` in memory without
-// forcing a mod redraw. Poll every 500ms while visible and back off to 2000ms
-// while hidden/minimized (labels persist in herdr-core until cleared, and
-// Tabs.render() immediately consumes on visibility wakeup).
+// forcing a mod redraw. Poll every 500ms while visible and self-reschedule
+// to 2000ms while hidden/minimized (4x fewer wakeups while keeping exact cadence).
 export function startTerminalOpenWatcher(cx) {
-  if (checking() || !cx) return;
-  let hiddenTicks = 0;
-  cx.timer.every(500, cx => {
-    if (window()?.visible === false) {
-      hiddenTicks++;
-      if (hiddenTicks < 4) return;
-      hiddenTicks = 0;
-    } else {
-      hiddenTicks = 0;
-    }
-    consumeTerminalOpenRequests(cx, { minIntervalMs: MIN_SCAN_INTERVAL_MS });
-  });
+  if (checking() || !cx?.timer) return null;
+  let timer = null;
+  let stopped = false;
+  const schedule = (tickCx) => {
+    if (stopped) return;
+    const delay = window()?.visible === false ? 2000 : 500;
+    timer = tickCx.timer.after(delay, (nextCx) => {
+      timer = null;
+      if (stopped) return;
+      consumeTerminalOpenRequests(nextCx, { minIntervalMs: MIN_SCAN_INTERVAL_MS });
+      schedule(nextCx);
+    });
+  };
+  schedule(cx);
+  return {
+    cancel() {
+      stopped = true;
+      timer?.cancel();
+      timer = null;
+    },
+  };
 }

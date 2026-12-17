@@ -124,6 +124,7 @@ export default class GitChanges extends View {
     this.fileCommit = null;
     this.loading = false;
     this.branchLoading = false;
+    this.branchLoaded = false;
     this.diffLoading = false;
     this.error = null;
     this.branchError = null;
@@ -136,6 +137,8 @@ export default class GitChanges extends View {
     this.listRevision = 0;
     this.diffSerial = 0;
     this.diffRevision = 0;
+    this.diffCache = new Map();
+    this.commitCache = new Map();
     this.lastOpenReq = null;
     this.lastRefreshAt = 0;
     this.wasTabActive = true;
@@ -145,6 +148,23 @@ export default class GitChanges extends View {
     if (checking()) return;
     this.handle.focus();
     this.refresh(cx);
+  }
+
+  close() {
+    this._closed = true;
+    this.handle?.release();
+    this.handle = null;
+    this.fileScroll?.release();
+    this.fileScroll = null;
+    this.diffScroll?.release();
+    this.diffScroll = null;
+    this.entries = EMPTY_ENTRIES;
+    this.branchEntries = EMPTY_BRANCH_ENTRIES;
+    this.lastParsedStatus = { entries: [], limited: false };
+    this.grouped = filterAndGroup(EMPTY_ENTRIES, 'all');
+    this.diff = EMPTY_DIFF;
+    this.diffCache?.clear();
+    this.commitCache?.clear();
   }
 
   toggleTab() {
@@ -217,6 +237,10 @@ export default class GitChanges extends View {
     if (this.scope === nextScope) return;
     const prevPath = this.currentFile()?.path ?? null;
     this.scope = nextScope;
+    if (nextScope === 'branch' && !this.branchLoaded && !this.branchLoading && this.root) {
+      this.ensureBranchLoaded(cx, prevPath);
+      return;
+    }
     this.regroup();
     this.selectPreferredOrFirst(prevPath, cx);
   }
@@ -239,6 +263,10 @@ export default class GitChanges extends View {
     if (!scopeChanged && this.branchFilter === next) return;
     this.scope = 'branch';
     this.branchFilter = next;
+    if (!this.branchLoaded && !this.branchLoading && this.root) {
+      this.ensureBranchLoaded(cx, prevPath);
+      return;
+    }
     this.regroup();
     const active = this.currentFile();
     if (!active) this.selectPreferredOrFirst(prevPath, cx);
@@ -300,12 +328,73 @@ export default class GitChanges extends View {
     };
   }
 
+  async resolveBaseRefs(root, branch) {
+    const [originHeadRes, refsRes] = await Promise.all([
+      this.git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], root, 5000).catch(() => null),
+      this.git(['for-each-ref', '--format=%(refname:short)%09%(objectname)',
+        'refs/heads/main', 'refs/heads/master', 'refs/remotes/origin/main', 'refs/remotes/origin/master'], root, 5000).catch(() => null),
+    ]);
+    const originHead = originHeadRes?.code === 0 ? originHeadRes.stdout.trim() : '';
+    const refMap = refsRes?.code === 0 ? parseForEachRef(refsRes.stdout) : {};
+    if (originHead && refMap[originHead] === undefined) {
+      const extraRefs = [originHead, ...(originHead.startsWith('origin/') ? [originHead.slice('origin/'.length)] : [])];
+      for (const ref of extraRefs) {
+        const rev = await this.git(['rev-parse', '--verify', '--quiet', ref], root, 4000).catch(() => null);
+        if (rev?.code === 0 && rev.stdout.trim()) refMap[ref] = rev.stdout.trim();
+      }
+    }
+    const baseCandidates = pickBaseCandidates(branch, originHead, refMap);
+    const baseRef = baseCandidates.includes(this.baseRef) ? this.baseRef : (baseCandidates[0] ?? '');
+    return { baseCandidates, baseRef };
+  }
+
+  ensureBranchLoaded(cx, prevPath = null) {
+    const root = this.root;
+    const branch = this.branch;
+    const serial = ++this.branchSerial;
+    const listSerial = this.listSerial;
+    this.branchLoading = true;
+    this.branchError = null;
+    this.regroup();
+    cx.spawn(async cx => {
+      try {
+        const { baseCandidates, baseRef } = await this.resolveBaseRefs(root, branch);
+        if (serial !== this.branchSerial || listSerial !== this.listSerial) return;
+        this.baseCandidates = baseCandidates;
+        this.baseRef = baseRef;
+        const data = await this.loadBranchData(root, baseRef, this.lastParsedStatus);
+        if (serial !== this.branchSerial || listSerial !== this.listSerial) return;
+        this.mergeBase = data.mergeBase;
+        this.aheadCount = data.aheadCount;
+        this.branchEntries = data.branchEntries;
+        this.branchError = data.branchError;
+        this.branchLoaded = true;
+        this.regroup();
+        if (this.scope === 'branch') this.selectPreferredOrFirst(prevPath, cx);
+      } catch (err) {
+        if (serial === this.branchSerial && listSerial === this.listSerial) {
+          this.branchError = String(err);
+          this.branchEntries = EMPTY_BRANCH_ENTRIES;
+          this.regroup();
+          if (this.scope === 'branch') this.clearDiff();
+        }
+      } finally {
+        if (serial === this.branchSerial && listSerial === this.listSerial) {
+          this.branchLoading = false;
+          cx.notify();
+        }
+      }
+    });
+    cx.notify();
+  }
+
   refreshBranchOnly(cx) {
     const root = this.root;
     const baseRef = this.baseRef;
     const prevPath = this.currentFile()?.path ?? null;
     const serial = ++this.branchSerial;
     const listSerial = this.listSerial;
+    this.diffCache?.clear();
     this.branchLoading = true;
     this.branchError = null;
     cx.spawn(async cx => {
@@ -316,6 +405,7 @@ export default class GitChanges extends View {
         this.aheadCount = data.aheadCount;
         this.branchEntries = data.branchEntries;
         this.branchError = data.branchError;
+        this.branchLoaded = true;
         this.regroup();
         if (this.scope === 'branch') this.selectPreferredOrFirst(prevPath, cx);
       } catch (err) {
@@ -345,7 +435,10 @@ export default class GitChanges extends View {
     const prevPath = this.currentFile()?.path ?? null;
     const serial = ++this.listSerial;
     this.branchSerial++;
+    this.diffCache?.clear();
+    this.commitCache?.clear();
     this.loading = true;
+    this.branchLoaded = false;
     this.lastRefreshAt = Date.now();
     this.error = null;
     this.branchError = null;
@@ -369,14 +462,11 @@ export default class GitChanges extends View {
           return;
         }
         const root = top.stdout.trim();
-        const [branchRes, statusRes, stagedStatRes, unstagedStatRes, originHeadRes, refsRes] = await Promise.all([
+        const [branchRes, statusRes, stagedStatRes, unstagedStatRes] = await Promise.all([
           this.git(['branch', '--show-current'], root, 5000).catch(() => null),
           this.git(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'], root, 15000),
           this.git(['diff', '--cached', '--numstat', '-z', '--no-renames'], root, 15000).catch(() => null),
           this.git(['diff', '--numstat', '-z', '--no-renames'], root, 15000).catch(() => null),
-          this.git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], root, 5000).catch(() => null),
-          this.git(['for-each-ref', '--format=%(refname:short)%09%(objectname)',
-            'refs/heads/main', 'refs/heads/master', 'refs/remotes/origin/main', 'refs/remotes/origin/master'], root, 5000).catch(() => null),
         ]);
         if (serial !== this.listSerial) return;
         if (statusRes.code !== 0) throw new Error(statusRes.stderr || '读取 git status 失败');
@@ -386,18 +476,6 @@ export default class GitChanges extends View {
           if (serial !== this.listSerial) return;
           branch = headRes?.code === 0 ? `detached@${headRes.stdout.trim()}` : '未提交分支';
         }
-        const originHead = originHeadRes?.code === 0 ? originHeadRes.stdout.trim() : '';
-        const refMap = refsRes?.code === 0 ? parseForEachRef(refsRes.stdout) : {};
-        if (originHead && refMap[originHead] === undefined) {
-          const extraRefs = [originHead, ...(originHead.startsWith('origin/') ? [originHead.slice('origin/'.length)] : [])];
-          for (const ref of extraRefs) {
-            const rev = await this.git(['rev-parse', '--verify', '--quiet', ref], root, 4000).catch(() => null);
-            if (serial !== this.listSerial) return;
-            if (rev?.code === 0 && rev.stdout.trim()) refMap[ref] = rev.stdout.trim();
-          }
-        }
-        const baseCandidates = pickBaseCandidates(branch, originHead, refMap);
-        const baseRef = baseCandidates.includes(this.baseRef) ? this.baseRef : (baseCandidates[0] ?? '');
 
         const parsed = parseStatusZ(statusRes.stdout);
         const stagedStats = stagedStatRes?.code === 0 ? parseNumstatZ(stagedStatRes.stdout) : {};
@@ -405,23 +483,27 @@ export default class GitChanges extends View {
 
         this.root = root;
         this.branch = branch;
-        this.baseCandidates = baseCandidates;
-        this.baseRef = baseRef;
         this.lastParsedStatus = parsed;
         this.entries = buildChangeEntries(parsed, stagedStats, unstagedStats);
 
-        const branchData = await this.loadBranchData(root, baseRef, parsed).catch(err => ({
-          mergeBase: '',
-          aheadCount: 0,
-          branchEntries: EMPTY_BRANCH_ENTRIES,
-          branchError: String(err),
-        }));
-        if (serial !== this.listSerial) return;
-
-        this.mergeBase = branchData.mergeBase;
-        this.aheadCount = branchData.aheadCount;
-        this.branchEntries = branchData.branchEntries;
-        this.branchError = branchData.branchError;
+        if (this.scope === 'branch') {
+          const { baseCandidates, baseRef } = await this.resolveBaseRefs(root, branch);
+          if (serial !== this.listSerial) return;
+          this.baseCandidates = baseCandidates;
+          this.baseRef = baseRef;
+          const branchData = await this.loadBranchData(root, baseRef, parsed).catch(err => ({
+            mergeBase: '',
+            aheadCount: 0,
+            branchEntries: EMPTY_BRANCH_ENTRIES,
+            branchError: String(err),
+          }));
+          if (serial !== this.listSerial) return;
+          this.mergeBase = branchData.mergeBase;
+          this.aheadCount = branchData.aheadCount;
+          this.branchEntries = branchData.branchEntries;
+          this.branchError = branchData.branchError;
+          this.branchLoaded = true;
+        }
         this.regroup();
         this.selectPreferredOrFirst(prevPath, cx);
       } catch (err) {
@@ -436,6 +518,20 @@ export default class GitChanges extends View {
     cx.notify();
   }
 
+  diffCacheKey(file) {
+    return `${this.scope}\0${this.mergeBase}\0${file.section}\0${file.path}\0${file.untracked ? 1 : 0}`;
+  }
+
+  putBoundedCache(map, key, value, limit) {
+    if (!map) return;
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= limit) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
   selectFile(file, cx) {
     if (!file || !this.root) return;
     this.selectedId = file.id;
@@ -444,59 +540,81 @@ export default class GitChanges extends View {
     this.diffError = null;
     this.notice = '';
     this.selectedDiffIdx = -1;
-    this.diffLoading = true;
     const serial = ++this.diffSerial;
+    const listSerial = this.listSerial;
     this.diffRevision++;
     const itemIndex = this.grouped.items.findIndex(item => item.kind === 'file' && item.file.id === file.id);
     if (itemIndex >= 0) this.fileScroll.scroll_to_item(itemIndex);
     const root = this.root;
     const on = this.target.on;
     const mergeBase = this.mergeBase;
-    cx.spawn(async cx => {
-      try {
-        if (file.untracked) {
-          const text = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
-          if (serial !== this.diffSerial) return;
-          const result = buildUntrackedDiffRows(text);
-          file.add = result.add;
-          this.diff = result;
-        } else {
-          const args = file.section === 'branch'
-            ? ['diff', '--no-ext-diff', '--no-textconv', '--no-color', mergeBase, '--', file.path]
-            : ['diff', ...(file.section === 'staged' ? ['--cached'] : []),
-              '--no-ext-diff', '--no-textconv', '--no-color', '--', file.path];
-          const res = await this.git(args, root, 15000);
-          if (serial !== this.diffSerial) return;
-          if (res.code !== 0) throw new Error(res.stderr || '读取 git diff 失败');
-          this.diff = parseDiffRows(res.stdout, file.binary);
-        }
-        this.diffRevision++;
-      } catch (err) {
-        if (serial === this.diffSerial) {
-          const msg = String(err?.message ?? err);
-          this.diffError = /8\s*mib|output.*limit|too large|buffer/i.test(msg)
-            ? '该文件 Diff 超过 8 MiB 输出上限，请点击右上角「在 Files 打开」或在终端查看'
-            : `无法加载 diff：${msg}`;
-        }
-      } finally {
-        if (serial === this.diffSerial) {
-          this.diffLoading = false;
-          cx.notify();
-        }
-      }
-    });
-    if (!file.untracked) {
+    const cacheKey = this.diffCacheKey(file);
+    const cachedDiff = this.diffCache?.get(cacheKey);
+    if (cachedDiff) {
+      // Refresh LRU recency
+      this.diffCache.delete(cacheKey);
+      this.diffCache.set(cacheKey, cachedDiff);
+      if (file.untracked && typeof cachedDiff.add === 'number') file.add = cachedDiff.add;
+      this.diff = cachedDiff;
+      this.diffLoading = false;
+      this.diffRevision++;
+    } else {
+      this.diffLoading = true;
       cx.spawn(async cx => {
         try {
-          const res = await this.git(['log', '-n', '1', '--format=%h%x1f%an%x1f%ar%x1f%s', '--', file.path], root, 5000);
-          if (serial !== this.diffSerial) return;
-          this.fileCommit = res.code === 0 ? parseCommitInfo(res.stdout) : null;
-        } catch {
-          if (serial === this.diffSerial) this.fileCommit = null;
+          if (file.untracked) {
+            const text = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
+            if (serial !== this.diffSerial || listSerial !== this.listSerial) return;
+            const result = buildUntrackedDiffRows(text);
+            file.add = result.add;
+            this.diff = result;
+            this.putBoundedCache(this.diffCache, cacheKey, result, 16);
+          } else {
+            const args = file.section === 'branch'
+              ? ['diff', '--no-ext-diff', '--no-textconv', '--no-color', mergeBase, '--', file.path]
+              : ['diff', ...(file.section === 'staged' ? ['--cached'] : []),
+                '--no-ext-diff', '--no-textconv', '--no-color', '--', file.path];
+            const res = await this.git(args, root, 15000);
+            if (serial !== this.diffSerial || listSerial !== this.listSerial) return;
+            if (res.code !== 0) throw new Error(res.stderr || '读取 git diff 失败');
+            const parsed = parseDiffRows(res.stdout, file.binary);
+            this.diff = parsed;
+            this.putBoundedCache(this.diffCache, cacheKey, parsed, 16);
+          }
+          this.diffRevision++;
+        } catch (err) {
+          if (serial === this.diffSerial) {
+            const msg = String(err?.message ?? err);
+            this.diffError = /8\s*mib|output.*limit|too large|buffer/i.test(msg)
+              ? '该文件 Diff 超过 8 MiB 输出上限，请点击右上角「在 Files 打开」或在终端查看'
+              : `无法加载 diff：${msg}`;
+          }
         } finally {
-          if (serial === this.diffSerial) cx.notify();
+          if (serial === this.diffSerial) {
+            this.diffLoading = false;
+            cx.notify();
+          }
         }
       });
+    }
+    if (!file.untracked) {
+      if (this.commitCache?.has(file.path)) {
+        this.fileCommit = this.commitCache.get(file.path);
+      } else {
+        cx.spawn(async cx => {
+          try {
+            const res = await this.git(['log', '-n', '1', '--format=%h%x1f%an%x1f%ar%x1f%s', '--', file.path], root, 5000);
+            if (serial !== this.diffSerial || listSerial !== this.listSerial) return;
+            const info = res.code === 0 ? parseCommitInfo(res.stdout) : null;
+            this.fileCommit = info;
+            this.putBoundedCache(this.commitCache, file.path, info, 32);
+          } catch {
+            if (serial === this.diffSerial) this.fileCommit = null;
+          } finally {
+            if (serial === this.diffSerial) cx.notify();
+          }
+        });
+      }
     } else {
       this.fileCommit = { committed: false };
     }
@@ -570,19 +688,18 @@ export default class GitChanges extends View {
     }
   }
 
-  filterButton(id, text, active, accentColor, fn) {
-    const t = theme();
+  filterButton(id, text, active, accentColor, fn, t = theme(), p = null) {
+    const dark = p ? p.dark : isDark(t.background);
     return div().id(id).px(7).h(26).flex_none().flex().items_center().rounded(6)
       .border_1().border_color(active ? alpha(accentColor, '99') : t.border)
-      .bg(active ? alpha(accentColor, isDark(t.background) ? '30' : '1f') : t.surface)
+      .bg(active ? alpha(accentColor, dark ? '30' : '1f') : t.surface)
       .text_color(active ? accentColor : t.foreground)
       .when(active, el => el.font_semibold())
       .text_size(11).cursor_pointer().hover(s => s.bg(t.hover))
       .on_click((_e, cx) => fn(cx)).child(text);
   }
 
-  actionButton(id, text, primary, fn, p) {
-    const t = theme();
+  actionButton(id, text, primary, fn, p, t = theme()) {
     return div().id(id).px(10).h(26).flex_none().flex().items_center().rounded(6)
       .border_1().border_color(primary ? alpha(p.blueFill, '88') : t.border)
       .bg(primary ? alpha(p.blueFill, p.dark ? '2c' : '1c') : t.raised)
@@ -685,11 +802,12 @@ export default class GitChanges extends View {
   }
 
   render(cx) {
-    if (this.launcher) return div().w(1).h(1);
+    if (this.launcher) return div().w(2).h(2);
     if (!checking()) {
       const req = shared('git-changes.open-target');
       const mySpace = this.target?.space;
-      if (req && req.id !== this.lastOpenReq && (!mySpace || req.space === mySpace) && spaces().some(s => s.active && s.id === req.space)) {
+      const allSpaces = spaces();
+      if (req && req.id !== this.lastOpenReq && (!mySpace || req.space === mySpace) && allSpaces.some(s => s.active && s.id === req.space)) {
         this.lastOpenReq = req.id;
         cx.spawn(async cx => {
           if (shared('git-changes.open-target')?.id !== req.id) return;
@@ -700,7 +818,7 @@ export default class GitChanges extends View {
         });
       } else {
         // Refresh automatically when the user switches back to this Changes tab via the tab strip.
-        const activeSpace = spaces().find(s => s.active);
+        const activeSpace = allSpaces.find(s => s.active);
         const activeTab = activeSpace?.tabs?.find(tab => tab.active);
         const isActiveHere = Boolean(
           activeSpace && (!mySpace || activeSpace.id === mySpace)
@@ -708,7 +826,7 @@ export default class GitChanges extends View {
         );
         if (isActiveHere && !this.wasTabActive && !this.loading && Date.now() - this.lastRefreshAt > 1500) {
           this.wasTabActive = true;
-          this.refresh(cx);
+          cx.timer.after(0, cx => { if (!this._closed && !this.loading) this.refresh(cx); });
         } else {
           this.wasTabActive = isActiveHere;
         }
@@ -716,8 +834,9 @@ export default class GitChanges extends View {
     }
     const t = theme();
     const p = palette(t);
-    const font = settings().font_family ?? 'JetBrains Mono';
-    const fontSize = Math.min(14, Math.max(11, Number(settings().font_size) || 12));
+    const cfg = settings();
+    const font = cfg.font_family ?? 'JetBrains Mono';
+    const fontSize = Math.min(14, Math.max(11, Number(cfg.font_size) || 12));
     const rowH = Math.ceil(fontSize * 1.8);
     const charW = fontSize * 0.64;
     const gutterW = Math.ceil(this.diff.gutterChars * charW) + 6;
@@ -797,7 +916,9 @@ export default class GitChanges extends View {
             .font_semibold().text_size(11)
             .hover(s => s.when(!isBranch, h => h.bg(t.hover)))
             .on_click((_e, cx) => this.setScope('branch', cx))
-            .child(this.baseRef && !compactTop ? `分支全部 vs ${this.baseRef} · ${branchCount}` : `分支全部 · ${branchCount}`)))
+            .child(this.branchLoaded
+              ? (this.baseRef && !compactTop ? `分支全部 vs ${this.baseRef} · ${branchCount}` : `分支全部 · ${branchCount}`)
+              : '分支全部')))
         .when(Boolean(this.branch && showTopBranchTag), el => el.child(div().px(8).py(2).rounded(5).flex_none()
           .border_1().border_color(alpha(p.blueFill, '55')).bg(alpha(p.blueFill, p.dark ? '22' : '14'))
           .text_color(p.blue).font_semibold().text_size(11).child(this.branch)))
@@ -806,18 +927,18 @@ export default class GitChanges extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).text_size(11).child(showTopPath ? (this.root || this.target.root) : ''))
         .when(activeTotalAdd > 0, el => el.child(this.statPill(`+${activeTotalAdd}`, p.green, p.greenFill, p)))
         .when(activeTotalDel > 0, el => el.child(this.statPill(`−${activeTotalDel}`, p.red, p.redFill, p)))
-        .child(this.actionButton('git-refresh', this.loading ? '刷新中…' : '刷新', false, cx => this.refresh(cx), p)))
+        .child(this.actionButton('git-refresh', this.loading ? '刷新中…' : '刷新', false, cx => this.refresh(cx), p, t)))
       .child(h_flex().w_full().h(bodyH).flex_none().overflow_hidden()
         .child(v_flex().w(leftW).h_full().flex_none().overflow_hidden().bg(t.chrome)
           .child(h_flex().h(40).flex_none().px(8).gap(4).items_center().overflow_hidden().bg(t.surface).border_b(1).border_color(t.border)
             .when(!isBranch, el => el
-              .child(this.filterButton('filter-all', `全部 ${workingCount}`, this.filter === 'all', p.blue, cx => this.setFilter('all', cx)))
-              .child(this.filterButton('filter-staged', `${compactFilter ? '暂存' : '已暂存'} ${this.entries.staged.length}`, this.filter === 'staged', p.green, cx => this.setFilter('staged', cx)))
-              .child(this.filterButton('filter-unstaged', `${compactFilter ? '未暂' : '未暂存'} ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx))))
+              .child(this.filterButton('filter-all', `全部 ${workingCount}`, this.filter === 'all', p.blue, cx => this.setFilter('all', cx), t, p))
+              .child(this.filterButton('filter-staged', `${compactFilter ? '暂存' : '已暂存'} ${this.entries.staged.length}`, this.filter === 'staged', p.green, cx => this.setFilter('staged', cx), t, p))
+              .child(this.filterButton('filter-unstaged', `${compactFilter ? '未暂' : '未暂存'} ${this.entries.unstaged.length}`, this.filter === 'unstaged', p.amber, cx => this.setFilter('unstaged', cx), t, p)))
             .when(isBranch, el => el
-              .child(this.filterButton('bfilter-all', `全部 ${branchCount}`, this.branchFilter === 'all', p.blue, cx => this.setBranchFilter('all', cx)))
-              .child(this.filterButton('bfilter-committed', `${compactFilter ? '提交' : '已提交'} ${this.branchEntries.committedOnlyCount}`, this.branchFilter === 'committed', p.purple, cx => this.setBranchFilter('committed', cx)))
-              .child(this.filterButton('bfilter-local', `本地 ${this.branchEntries.localTrackedCount}`, this.branchFilter === 'local', p.amber, cx => this.setBranchFilter('local', cx))))
+              .child(this.filterButton('bfilter-all', `全部 ${branchCount}`, this.branchFilter === 'all', p.blue, cx => this.setBranchFilter('all', cx), t, p))
+              .child(this.filterButton('bfilter-committed', `${compactFilter ? '提交' : '已提交'} ${this.branchEntries.committedOnlyCount}`, this.branchFilter === 'committed', p.purple, cx => this.setBranchFilter('committed', cx), t, p))
+              .child(this.filterButton('bfilter-local', `本地 ${this.branchEntries.localTrackedCount}`, this.branchFilter === 'local', p.amber, cx => this.setBranchFilter('local', cx), t, p)))
             .child(div().flex_1().min_w(0))
             .child(div().id('toggle-hide-untracked').px(compactFilter ? 5 : 7).h(26).flex_none().flex().items_center().rounded(6)
               .border_1().border_color(this.hideUntracked ? alpha(p.cyanFill, '99') : t.border)
@@ -903,7 +1024,7 @@ export default class GitChanges extends View {
               })
               .when(showDiffStats && activeFile.add > 0, e => e.child(this.statPill(`+${activeFile.add}`, p.green, p.greenFill, p)))
               .when(showDiffStats && activeFile.del > 0, e => e.child(this.statPill(`−${activeFile.del}`, p.red, p.redFill, p)))
-              .when(activeFile.status !== 'D', e => e.child(this.actionButton('git-open-file', rightW < 340 ? '打开' : '打开全文', true, cx => this.openInFiles(activeFile, cx), p))))
+              .when(activeFile.status !== 'D', e => e.child(this.actionButton('git-open-file', rightW < 340 ? '打开' : '打开全文', true, cx => this.openInFiles(activeFile, cx), p, t))))
             .when(!activeFile, el => el.child(div().text_size(12).text_color(t.muted).child('从左侧选择文件查看 Diff'))))
           .when(showCommitBar, el => el.child(h_flex().id('git-diff-commit').h(28).flex_none().px(14).gap(8).items_center()
             .bg(t.chrome).border_b(1).border_color(t.border).text_size(11)

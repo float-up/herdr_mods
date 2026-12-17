@@ -331,11 +331,19 @@ export function filterAndGroupBranch(branchEntries, subFilter = 'all', baseRef =
 }
 
 export function untab(text) {
-  return String(text ?? '').replace(/[^\t]*\t/g, s => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+  const s = String(text ?? '');
+  if (!s.includes('\t')) return s;
+  return s.replace(/[^\t]*\t/g, m => m.slice(0, -1).padEnd((m.length - 1) - (m.length - 1) % 4 + 4));
 }
 
 export function displayColumns(text) {
-  let columns = text.length;
+  const len = text.length;
+  let hasNonAscii = false;
+  for (let i = 0; i < len; i++) {
+    if (text.charCodeAt(i) >= 0x1100) { hasNonAscii = true; break; }
+  }
+  if (!hasNonAscii) return len;
+  let columns = len;
   for (const glyph of text.match(wideGlyph) ?? []) {
     if (glyph.length === 1) columns++;
   }
@@ -411,8 +419,15 @@ function finalizeDiffRows(rows, truncated = false) {
   const finalRows = truncated
     ? [...rows, { kind: 'meta', text: `… diff 已截断，仅显示前 ${MAX_DIFF_LINES} 行` }]
     : rows;
-  const longest = Math.max(0, ...finalRows.map(r => displayColumns(r.text ?? '')));
-  const maxNum = Math.max(0, ...finalRows.map(r => Math.max(r.oldLine ?? 0, r.newLine ?? 0)));
+  let longest = 0;
+  let maxNum = 0;
+  for (let i = 0; i < finalRows.length; i++) {
+    const r = finalRows[i];
+    const cols = displayColumns(r.text ?? '');
+    if (cols > longest) longest = cols;
+    if (r.oldLine > maxNum) maxNum = r.oldLine;
+    if (r.newLine > maxNum) maxNum = r.newLine;
+  }
   const gutterChars = Math.max(3, String(maxNum).length);
   return { rows: finalRows, longest, gutterChars, truncated };
 }
@@ -422,19 +437,21 @@ function clipLine(line) {
 }
 
 export function parseDiffRows(stdout, binary = false) {
-  const raw = String(stdout ?? '').replace(/\r?\n$/, '');
-  if (!raw) {
+  const raw = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+  let len = raw.length;
+  if (len > 0 && raw.charCodeAt(len - 1) === 10) len--;
+  if (len > 0 && raw.charCodeAt(len - 1) === 13) len--;
+  if (len === 0) {
     return finalizeDiffRows([{ kind: 'meta', text: binary ? '二进制文件已改动，无文本 diff' : '无文本改动' }]);
   }
   // Scan line-by-line via indexOf instead of raw.split('\n') so multi-MiB diffs
   // never allocate hundreds of thousands of discarded strings on the UI thread.
-  const len = raw.length;
   let pos = 0;
   let firstHunkPos = -1;
   const headerMeta = [];
   while (pos <= len) {
     const nl = raw.indexOf('\n', pos);
-    const end = nl < 0 ? len : nl;
+    const end = nl < 0 || nl > len ? len : nl;
     const line = raw.slice(pos, end);
     if (line.startsWith('@@')) {
       firstHunkPos = pos;
@@ -443,7 +460,7 @@ export function parseDiffRows(stdout, binary = false) {
     if (/^(?:Binary files |new file mode |deleted file mode |old mode |new mode |rename )/.test(line)) {
       headerMeta.push({ kind: 'meta', text: clipLine(line) });
     }
-    if (nl < 0) break;
+    if (nl < 0 || nl >= len) break;
     pos = nl + 1;
   }
   if (firstHunkPos < 0) {
@@ -463,26 +480,28 @@ export function parseDiffRows(stdout, binary = false) {
       break;
     }
     const nl = raw.indexOf('\n', pos);
-    const end = nl < 0 ? len : nl;
+    const end = nl < 0 || nl > len ? len : nl;
     const line = clipLine(raw.slice(pos, end));
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
-    if (hunk) {
-      oldLine = Number(hunk[1]);
-      newLine = Number(hunk[2]);
-      rows.push({ kind: '@', text: line });
-    } else {
-      const kind = line[0];
-      if (kind === '-') {
-        rows.push({ kind: '-', oldLine: oldLine++, newLine: null, text: untab(line.slice(1)) || ' ' });
-      } else if (kind === '+') {
-        rows.push({ kind: '+', oldLine: null, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
-      } else if (kind === ' ') {
-        rows.push({ kind: ' ', oldLine: oldLine++, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
+    const firstCh = line.charCodeAt(0);
+    if (firstCh === 64 && line.charCodeAt(1) === 64) {
+      const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+      if (hunk) {
+        oldLine = Number(hunk[1]);
+        newLine = Number(hunk[2]);
+        rows.push({ kind: '@', text: line });
       } else {
         rows.push({ kind: 'meta', text: line });
       }
+    } else if (firstCh === 45) {
+      rows.push({ kind: '-', oldLine: oldLine++, newLine: null, text: untab(line.slice(1)) || ' ' });
+    } else if (firstCh === 43) {
+      rows.push({ kind: '+', oldLine: null, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
+    } else if (firstCh === 32) {
+      rows.push({ kind: ' ', oldLine: oldLine++, newLine: newLine++, text: untab(line.slice(1)) || ' ' });
+    } else {
+      rows.push({ kind: 'meta', text: line });
     }
-    if (nl < 0) break;
+    if (nl < 0 || nl >= len) break;
     pos = nl + 1;
   }
   annotateIntraline(rows);
@@ -535,13 +554,23 @@ export function buildUntrackedDiffRows(text) {
   if (!text.length) {
     return { add: 0, ...finalizeDiffRows([{ kind: 'meta', text: '空文件（未跟踪）' }]) };
   }
-  const lines = text.replace(/\n$/, '').split('\n');
-  const total = lines.length;
+  let len = text.length;
+  if (text.charCodeAt(len - 1) === 10) len--;
+  const rows = [{ kind: '@', text: '' }];
+  let total = 0;
+  let pos = 0;
+  while (pos <= len) {
+    const nl = text.indexOf('\n', pos);
+    const end = nl < 0 || nl > len ? len : nl;
+    total++;
+    if (total <= MAX_DIFF_LINES) {
+      rows.push({ kind: '+', oldLine: null, newLine: total, text: untab(clipLine(text.slice(pos, end))) || ' ' });
+    }
+    if (nl < 0 || nl >= len) break;
+    pos = nl + 1;
+  }
+  rows[0].text = `@@ -0,0 +1,${total} @@  (未跟踪新文件)`;
   const truncated = total > MAX_DIFF_LINES;
-  const rows = [{ kind: '@', text: `@@ -0,0 +1,${total} @@  (未跟踪新文件)` }];
-  lines.slice(0, MAX_DIFF_LINES).forEach((line, index) => {
-    rows.push({ kind: '+', oldLine: null, newLine: index + 1, text: untab(clipLine(line)) || ' ' });
-  });
   return { add: total, ...finalizeDiffRows(rows, truncated) };
 }
 

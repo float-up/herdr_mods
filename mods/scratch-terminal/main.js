@@ -63,6 +63,12 @@ export default class ScratchTerminal extends View {
         if (selfOverlay) closeOverlay(selfOverlay);
         return;
       }
+      if (STATE.launching && Date.now() - STATE.launchingAt < 10_000) {
+        if (selfOverlay) closeOverlay(selfOverlay);
+        return;
+      }
+      STATE.launching = true;
+      STATE.launchingAt = Date.now();
       const origin = resolveScratchOrigin(spaces(), panes(), focused());
       cx.spawn(async cx => {
         let closedSelf = false;
@@ -81,6 +87,7 @@ export default class ScratchTerminal extends View {
             level: 'error',
           });
         } finally {
+          STATE.launching = false;
           closeSelf();
         }
       });
@@ -247,8 +254,14 @@ export default class ScratchTerminal extends View {
     const blue = (dark ? t.ansi12 : null) ?? t.ansi4;
     const addr = this.props?.terminal ?? null;
     const machine = this.props?.machine ?? (addr?.includes('/') ? addr.split('/')[0] : null);
-    const live = addr ? terminals().find(item => item.address === addr) : null;
-    const cwd = live?.cwd || this.props?.cwd || '';
+    const f = focused();
+    if (f?.terminal === addr && f.cwd) {
+      this.lastCwd = f.cwd;
+    } else if (!this.lastCwd && addr && !this.props?.cwd) {
+      const live = terminals().find(item => item.address === addr);
+      if (live?.cwd) this.lastCwd = live.cwd;
+    }
+    const cwd = this.lastCwd || this.props?.cwd || '';
     const displayCwd = machine ? cwd : shortenCwd(cwd, this.homeDir);
     const stop = (_e, cx) => cx.stop_propagation();
 

@@ -5,52 +5,81 @@ export const REMOTE_CHUNK_SIZE = 48 * 1024; // 48 KiB base64 per argv, safely be
 export const MAX_CHUNKS_PER_EXEC = 16; // Up to 768 KiB base64 per exec, well below Linux 2 MiB ARG_MAX
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_CODES = new Uint8Array(64);
+for (let i = 0; i < 64; i++) B64_CODES[i] = B64_ALPHABET.charCodeAt(i);
+const UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const SHA256_W = new Uint32Array(64);
+const SHA256_TAIL = new Uint8Array(128);
 
 export function utf8Bytes(str) {
-  const bytes = [];
-  for (let i = 0; i < str.length; i++) {
+  if (UTF8_ENCODER) return UTF8_ENCODER.encode(str);
+  const len = str.length;
+  const buf = new Uint8Array(len * 3);
+  let out = 0;
+  for (let i = 0; i < len; i++) {
     let cp = str.charCodeAt(i);
-    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
-      const low = str.charCodeAt(i + 1);
-      if (low >= 0xdc00 && low <= 0xdfff) {
-        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
-        i++;
+    if (cp < 0x80) {
+      buf[out++] = cp;
+    } else if (cp < 0x800) {
+      buf[out++] = 0xc0 | (cp >> 6);
+      buf[out++] = 0x80 | (cp & 0x3f);
+    } else {
+      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < len) {
+        const low = str.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+          i++;
+        }
+      }
+      if (cp < 0x10000) {
+        buf[out++] = 0xe0 | (cp >> 12);
+        buf[out++] = 0x80 | ((cp >> 6) & 0x3f);
+        buf[out++] = 0x80 | (cp & 0x3f);
+      } else {
+        buf[out++] = 0xf0 | (cp >> 18);
+        buf[out++] = 0x80 | ((cp >> 12) & 0x3f);
+        buf[out++] = 0x80 | ((cp >> 6) & 0x3f);
+        buf[out++] = 0x80 | (cp & 0x3f);
       }
     }
-    if (cp < 0x80) {
-      bytes.push(cp);
-    } else if (cp < 0x800) {
-      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-    } else if (cp < 0x10000) {
-      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-    } else {
-      bytes.push(
-        0xf0 | (cp >> 18),
-        0x80 | ((cp >> 12) & 0x3f),
-        0x80 | ((cp >> 6) & 0x3f),
-        0x80 | (cp & 0x3f),
-      );
-    }
   }
-  return new Uint8Array(bytes);
+  return buf.subarray(0, out);
 }
 
 export function bytesToBase64(bytes) {
-  let out = '';
   const len = bytes.length;
-  for (let i = 0; i < len; i += 3) {
-    const b0 = bytes[i];
-    const has1 = i + 1 < len;
-    const has2 = i + 2 < len;
-    const b1 = has1 ? bytes[i + 1] : 0;
-    const b2 = has2 ? bytes[i + 2] : 0;
-    const n = (b0 << 16) | (b1 << 8) | b2;
-    out += B64_ALPHABET[(n >> 18) & 63];
-    out += B64_ALPHABET[(n >> 12) & 63];
-    out += has1 ? B64_ALPHABET[(n >> 6) & 63] : '=';
-    out += has2 ? B64_ALPHABET[n & 63] : '=';
+  if (len === 0) return '';
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
   }
-  return out;
+  const outLen = ((len + 2) / 3 | 0) * 4;
+  const out = new Uint8Array(outLen);
+  const full = len - (len % 3);
+  let o = 0;
+  for (let i = 0; i < full; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out[o++] = B64_CODES[(n >> 18) & 63];
+    out[o++] = B64_CODES[(n >> 12) & 63];
+    out[o++] = B64_CODES[(n >> 6) & 63];
+    out[o++] = B64_CODES[n & 63];
+  }
+  if (full < len) {
+    const b0 = bytes[full];
+    const has1 = full + 1 < len;
+    const b1 = has1 ? bytes[full + 1] : 0;
+    const n = (b0 << 16) | (b1 << 8);
+    out[o++] = B64_CODES[(n >> 18) & 63];
+    out[o++] = B64_CODES[(n >> 12) & 63];
+    out[o++] = has1 ? B64_CODES[(n >> 6) & 63] : 61;
+    out[o++] = 61;
+  }
+  const CHUNK = 16384;
+  if (outLen <= CHUNK) return String.fromCharCode.apply(null, out);
+  const parts = [];
+  for (let i = 0; i < outLen; i += CHUNK) {
+    parts.push(String.fromCharCode.apply(null, out.subarray(i, Math.min(outLen, i + CHUNK))));
+  }
+  return parts.join('');
 }
 
 const SHA256_K = new Uint32Array([
@@ -74,29 +103,25 @@ export function sha256Hex(bytes) {
   let h6 = 0x1f83d9ab;
   let h7 = 0x5be0cd19;
 
-  const bitLenHi = Math.floor(bytes.length / 0x20000000);
-  const bitLenLo = (bytes.length << 3) >>> 0;
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes);
-  padded[bytes.length] = 0x80;
-  const dv = new DataView(padded.buffer);
-  dv.setUint32(paddedLen - 8, bitLenHi, false);
-  dv.setUint32(paddedLen - 4, bitLenLo, false);
-
-  const w = new Uint32Array(64);
-  for (let off = 0; off < paddedLen; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+  const w = SHA256_W;
+  const k = SHA256_K;
+  const compress = (src, off) => {
+    for (let i = 0; i < 16; i++) {
+      const p = off + (i << 2);
+      w[i] = ((src[p] << 24) | (src[p + 1] << 16) | (src[p + 2] << 8) | src[p + 3]) >>> 0;
+    }
     for (let i = 16; i < 64; i++) {
-      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
-      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
     }
     let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
     for (let i = 0; i < 64; i++) {
       const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const temp1 = (h + S1 + ch + k[i] + w[i]) >>> 0;
       const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       const maj = (a & b) ^ (a & c) ^ (b & c);
       const temp2 = (S0 + maj) >>> 0;
@@ -105,7 +130,31 @@ export function sha256Hex(bytes) {
     }
     h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
     h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  };
+
+  // Stream full 64-byte blocks directly from `bytes` (zero full-file copy).
+  const len = bytes.length;
+  const fullEnd = len & ~63;
+  for (let off = 0; off < fullEnd; off += 64) {
+    compress(bytes, off);
   }
+  const rem = len - fullEnd;
+  const tailLen = rem + 9 <= 64 ? 64 : 128;
+  SHA256_TAIL.fill(0, 0, tailLen);
+  for (let i = 0; i < rem; i++) SHA256_TAIL[i] = bytes[fullEnd + i];
+  SHA256_TAIL[rem] = 0x80;
+  const bitLenHi = Math.floor(len / 0x20000000);
+  const bitLenLo = (len << 3) >>> 0;
+  SHA256_TAIL[tailLen - 8] = (bitLenHi >>> 24) & 0xff;
+  SHA256_TAIL[tailLen - 7] = (bitLenHi >>> 16) & 0xff;
+  SHA256_TAIL[tailLen - 6] = (bitLenHi >>> 8) & 0xff;
+  SHA256_TAIL[tailLen - 5] = bitLenHi & 0xff;
+  SHA256_TAIL[tailLen - 4] = (bitLenLo >>> 24) & 0xff;
+  SHA256_TAIL[tailLen - 3] = (bitLenLo >>> 16) & 0xff;
+  SHA256_TAIL[tailLen - 2] = (bitLenLo >>> 8) & 0xff;
+  SHA256_TAIL[tailLen - 1] = bitLenLo & 0xff;
+  compress(SHA256_TAIL, 0);
+  if (tailLen === 128) compress(SHA256_TAIL, 64);
 
   return [h0, h1, h2, h3, h4, h5, h6, h7]
     .map(v => v.toString(16).padStart(8, '0'))
