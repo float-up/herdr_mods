@@ -103,6 +103,82 @@ class HopenCliTests(unittest.TestCase):
                 hopen.inspect_path(str(big_file))
             self.assertEqual(hopen.inspect_path(str(big_file), force=True), "file")
 
+    def test_prepare_target_path_creates_missing_file_and_guards_edge_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Existing file is not recreated
+            existing = root / "exist.txt"
+            existing.write_text("keep\n", encoding="utf-8")
+            self.assertEqual(hopen.prepare_target_path(str(existing), raw_target="exist.txt"), ("file", False))
+            self.assertEqual(existing.read_text(encoding="utf-8"), "keep\n")
+
+            # Missing file in existing directory is created empty
+            new_file = root / "brand_new.py"
+            self.assertEqual(hopen.prepare_target_path(str(new_file), raw_target="brand_new.py"), ("file", True))
+            self.assertTrue(new_file.is_file())
+            self.assertEqual(new_file.read_bytes(), b"")
+
+            # Missing file inside nested non-existent parent directories creates parents + file
+            nested = root / "a" / "b" / "note.md"
+            self.assertEqual(hopen.prepare_target_path(str(nested), raw_target="a/b/note.md"), ("file", True))
+            self.assertTrue(nested.is_file())
+            self.assertEqual(nested.read_bytes(), b"")
+
+            # Trailing slash indicates a missing directory, must NOT create a regular file
+            missing_dir = root / "no_such_dir"
+            with self.assertRaises(FileNotFoundError):
+                hopen.prepare_target_path(str(missing_dir), raw_target="no_such_dir/")
+            self.assertFalse(missing_dir.exists())
+
+            # Parent path that is an existing file must fail cleanly
+            under_file = existing / "child.txt"
+            with self.assertRaises(ValueError):
+                hopen.prepare_target_path(str(under_file), raw_target="exist.txt/child.txt")
+
+            # Broken symlink must fail instead of clobbering or creating target
+            broken_link = root / "dangling.txt"
+            os.symlink(str(root / "nonexistent_target.txt"), str(broken_link))
+            with self.assertRaises(ValueError):
+                hopen.prepare_target_path(str(broken_link), raw_target="dangling.txt")
+            self.assertTrue(os.path.islink(str(broken_link)))
+            self.assertFalse((root / "nonexistent_target.txt").exists())
+
+    def test_main_creates_missing_file_and_sends_open_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_cwd = os.getcwd()
+            orig_find_hc = hopen.find_hc
+            orig_send_label = hopen.send_label
+            sent = []
+            try:
+                os.chdir(root)
+                hopen.find_hc = lambda env=None: "/usr/bin/hc"
+                hopen.send_label = lambda hc_bin, tid, payload: sent.append((hc_bin, tid, json.loads(payload)))
+
+                # Without HC_TERMINAL_ID: fails early and must NOT create the file
+                rc_no_env = hopen.main(["should_not_exist.txt"], env={})
+                self.assertEqual(rc_no_env, 1)
+                self.assertFalse((root / "should_not_exist.txt").exists())
+
+                # With HC_TERMINAL_ID: creates file and sends open payload
+                rc_ok = hopen.main(["-q", "docs/new_file.md"], env={"HC_TERMINAL_ID": "t-1"})
+                self.assertEqual(rc_ok, 0)
+                created_path = (root / "docs" / "new_file.md").resolve()
+                self.assertTrue(created_path.is_file())
+                self.assertEqual(created_path.read_bytes(), b"")
+                self.assertEqual(len(sent), 1)
+                hc_bin, tid, payload = sent[0]
+                self.assertEqual(hc_bin, "/usr/bin/hc")
+                self.assertEqual(tid, "t-1")
+                self.assertEqual(payload["action"], "open")
+                self.assertEqual(payload["kind"], "file")
+                self.assertEqual(Path(payload["path"]).resolve(), created_path)
+            finally:
+                os.chdir(orig_cwd)
+                hopen.find_hc = orig_find_hc
+                hopen.send_label = orig_send_label
+
     def test_build_payload_open_and_close(self):
         raw = hopen.build_payload(
             action="open",

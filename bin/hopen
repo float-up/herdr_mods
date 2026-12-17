@@ -14,7 +14,7 @@ BINARY_SNIFF_BYTES = 8192
 HELP_TEXT = f"""hopen {VERSION} — 在当前 Herdr 终端命令行中将文件/目录打开到 Herdr App 的 Files 面板
 
 用法:
-  hopen <文件[:行[:列]]>        在右侧 Files 面板打开文件（支持相对路径、绝对路径、~、file://）
+  hopen <文件[:行[:列]]>        在右侧 Files 面板打开文件（不存在时自动新建；支持相对路径、绝对路径、~、file://）
   hopen <文件#L行[-L行]>        支持 GitHub/GitLab 风格行号锚点
   hopen +<行> <文件>            支持 vim/less 风格行号参数
   hopen <目录>                  在 Files 面板直接浏览目标目录（如 hopen .）
@@ -199,6 +199,40 @@ def inspect_path(abs_path, force=False):
     return "file"
 
 
+def prepare_target_path(abs_path, force=False, raw_target=None):
+    """Inspect target path; create an empty file (and missing parent dirs) when it does not exist."""
+    try:
+        return inspect_path(abs_path, force=force), False
+    except FileNotFoundError:
+        pass
+
+    if os.path.islink(abs_path):
+        raise ValueError(f"悬空软链接，目标不存在: {abs_path}")
+
+    decoded = decode_file_uri(raw_target) if raw_target else ""
+    if decoded.endswith("/") or (os.sep != "/" and decoded.endswith(os.sep)):
+        raise FileNotFoundError(f"目录不存在: {abs_path}")
+
+    parent = os.path.dirname(abs_path)
+    if parent:
+        if not os.path.exists(parent):
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError as exc:
+                raise ValueError(f"无法创建父目录 {parent}: {exc}") from exc
+        elif not os.path.isdir(parent):
+            raise ValueError(f"父路径不是目录: {parent}")
+
+    try:
+        fd = os.open(abs_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        os.close(fd)
+        return "file", True
+    except FileExistsError:
+        return inspect_path(abs_path, force=force), False
+    except OSError as exc:
+        raise ValueError(f"无法创建文件 {abs_path}: {exc}") from exc
+
+
 def find_hc(env=None):
     env = env if env is not None else os.environ
     from_path = shutil.which("hc", path=env.get("PATH", ""))
@@ -352,7 +386,7 @@ def main(argv=None, env=None):
         parsed = parse_target_spec(opts["target"], cwd=cwd)
         line = opts["plus_line"] if opts["plus_line"] is not None else parsed["line"]
         col = None if opts["plus_line"] is not None else parsed["col"]
-        kind = inspect_path(parsed["path"], force=opts["force"])
+        kind, created = prepare_target_path(parsed["path"], force=opts["force"], raw_target=opts["target"])
     except (FileNotFoundError, ValueError) as exc:
         print(f"hopen: {exc}", file=sys.stderr)
         return 1
@@ -377,6 +411,8 @@ def main(argv=None, env=None):
         display = format_display(parsed["path"], cwd, line if kind == "file" else None, col if kind == "file" else None)
         if kind == "dir":
             print(f"已在 Herdr Files 打开目录: {display}")
+        elif created:
+            print(f"已新建并在 Herdr Files 打开: {display}")
         elif opts["blame"]:
             print(f"已在 Herdr Files (Blame) 打开: {display}")
         else:
