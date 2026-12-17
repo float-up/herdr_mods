@@ -460,6 +460,7 @@ test('Remote SSH buffer refreshes git blame on commit even when file stat is unc
   const statSig = '1700000001 2026-12-15 10:00:01.000 +0800 18 1234';
   let reads = 0;
   let fullBlameCalls = 0;
+  let singleBlameCalls = 0;
   const h = createHarness({
     readTextFile: async () => { reads++; return 'line1\nline2\nline3\n'; },
     exec: async (cmd) => {
@@ -470,6 +471,7 @@ test('Remote SSH buffer refreshes git blame on commit even when file stat is unc
     },
   });
   h.view.loadFullBlame = () => { fullBlameCalls++; };
+  h.view.loadSingleLineBlame = () => { singleBlameCalls++; };
   const { buf } = makeBuffer({
     on: 'devbox',
     remoteStatSig: statSig,
@@ -482,13 +484,21 @@ test('Remote SSH buffer refreshes git blame on commit even when file stat is unc
   h.view.buffers.push(buf);
   h.view.activeBufferId = buf.id;
 
+  // Outside full blame mode, remote SSH buffers refresh lightweight single-line blame
   h.view.checkBufferExternalChange(buf, h.cx);
   await h.flush();
 
   assert.equal(reads, 0);
-  assert.equal(fullBlameCalls, 1);
+  assert.equal(singleBlameCalls, 1);
+  assert.equal(fullBlameCalls, 0);
   assert.equal(buf.gitHeadSig, 'ref:refs/heads/main:bbbb2222');
   assert.equal(buf.gitCommit.sha, 'bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222');
+
+  // Inside full blame mode, remote SSH buffers refresh full-file blame on HEAD change
+  h.view.blameMode = true;
+  h.view.handleGitHeadSig(buf, 'ref:refs/heads/main:cccc3333', h.cx);
+  await h.flush();
+  assert.equal(fullBlameCalls, 1);
 });
 
 test('Dirty buffer defers Git refresh until clean, and fallback single-line blame invalidates cache', async () => {

@@ -137,6 +137,8 @@ export default class GitChanges extends View {
     this.listRevision = 0;
     this.diffSerial = 0;
     this.diffRevision = 0;
+    this.diffCache = new Map();
+    this.commitCache = new Map();
     this.lastOpenReq = null;
     this.lastRefreshAt = 0;
     this.wasTabActive = true;
@@ -161,6 +163,8 @@ export default class GitChanges extends View {
     this.lastParsedStatus = { entries: [], limited: false };
     this.grouped = filterAndGroup(EMPTY_ENTRIES, 'all');
     this.diff = EMPTY_DIFF;
+    this.diffCache?.clear();
+    this.commitCache?.clear();
   }
 
   toggleTab() {
@@ -390,6 +394,7 @@ export default class GitChanges extends View {
     const prevPath = this.currentFile()?.path ?? null;
     const serial = ++this.branchSerial;
     const listSerial = this.listSerial;
+    this.diffCache?.clear();
     this.branchLoading = true;
     this.branchError = null;
     cx.spawn(async cx => {
@@ -430,6 +435,8 @@ export default class GitChanges extends View {
     const prevPath = this.currentFile()?.path ?? null;
     const serial = ++this.listSerial;
     this.branchSerial++;
+    this.diffCache?.clear();
+    this.commitCache?.clear();
     this.loading = true;
     this.branchLoaded = false;
     this.lastRefreshAt = Date.now();
@@ -511,6 +518,20 @@ export default class GitChanges extends View {
     cx.notify();
   }
 
+  diffCacheKey(file) {
+    return `${this.scope}\0${this.mergeBase}\0${file.section}\0${file.path}\0${file.untracked ? 1 : 0}`;
+  }
+
+  putBoundedCache(map, key, value, limit) {
+    if (!map) return;
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= limit) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
   selectFile(file, cx) {
     if (!file || !this.root) return;
     this.selectedId = file.id;
@@ -519,59 +540,81 @@ export default class GitChanges extends View {
     this.diffError = null;
     this.notice = '';
     this.selectedDiffIdx = -1;
-    this.diffLoading = true;
     const serial = ++this.diffSerial;
+    const listSerial = this.listSerial;
     this.diffRevision++;
     const itemIndex = this.grouped.items.findIndex(item => item.kind === 'file' && item.file.id === file.id);
     if (itemIndex >= 0) this.fileScroll.scroll_to_item(itemIndex);
     const root = this.root;
     const on = this.target.on;
     const mergeBase = this.mergeBase;
-    cx.spawn(async cx => {
-      try {
-        if (file.untracked) {
-          const text = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
-          if (serial !== this.diffSerial) return;
-          const result = buildUntrackedDiffRows(text);
-          file.add = result.add;
-          this.diff = result;
-        } else {
-          const args = file.section === 'branch'
-            ? ['diff', '--no-ext-diff', '--no-textconv', '--no-color', mergeBase, '--', file.path]
-            : ['diff', ...(file.section === 'staged' ? ['--cached'] : []),
-              '--no-ext-diff', '--no-textconv', '--no-color', '--', file.path];
-          const res = await this.git(args, root, 15000);
-          if (serial !== this.diffSerial) return;
-          if (res.code !== 0) throw new Error(res.stderr || '读取 git diff 失败');
-          this.diff = parseDiffRows(res.stdout, file.binary);
-        }
-        this.diffRevision++;
-      } catch (err) {
-        if (serial === this.diffSerial) {
-          const msg = String(err?.message ?? err);
-          this.diffError = /8\s*mib|output.*limit|too large|buffer/i.test(msg)
-            ? '该文件 Diff 超过 8 MiB 输出上限，请点击右上角「在 Files 打开」或在终端查看'
-            : `无法加载 diff：${msg}`;
-        }
-      } finally {
-        if (serial === this.diffSerial) {
-          this.diffLoading = false;
-          cx.notify();
-        }
-      }
-    });
-    if (!file.untracked) {
+    const cacheKey = this.diffCacheKey(file);
+    const cachedDiff = this.diffCache?.get(cacheKey);
+    if (cachedDiff) {
+      // Refresh LRU recency
+      this.diffCache.delete(cacheKey);
+      this.diffCache.set(cacheKey, cachedDiff);
+      if (file.untracked && typeof cachedDiff.add === 'number') file.add = cachedDiff.add;
+      this.diff = cachedDiff;
+      this.diffLoading = false;
+      this.diffRevision++;
+    } else {
+      this.diffLoading = true;
       cx.spawn(async cx => {
         try {
-          const res = await this.git(['log', '-n', '1', '--format=%h%x1f%an%x1f%ar%x1f%s', '--', file.path], root, 5000);
-          if (serial !== this.diffSerial) return;
-          this.fileCommit = res.code === 0 ? parseCommitInfo(res.stdout) : null;
-        } catch {
-          if (serial === this.diffSerial) this.fileCommit = null;
+          if (file.untracked) {
+            const text = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
+            if (serial !== this.diffSerial || listSerial !== this.listSerial) return;
+            const result = buildUntrackedDiffRows(text);
+            file.add = result.add;
+            this.diff = result;
+            this.putBoundedCache(this.diffCache, cacheKey, result, 16);
+          } else {
+            const args = file.section === 'branch'
+              ? ['diff', '--no-ext-diff', '--no-textconv', '--no-color', mergeBase, '--', file.path]
+              : ['diff', ...(file.section === 'staged' ? ['--cached'] : []),
+                '--no-ext-diff', '--no-textconv', '--no-color', '--', file.path];
+            const res = await this.git(args, root, 15000);
+            if (serial !== this.diffSerial || listSerial !== this.listSerial) return;
+            if (res.code !== 0) throw new Error(res.stderr || '读取 git diff 失败');
+            const parsed = parseDiffRows(res.stdout, file.binary);
+            this.diff = parsed;
+            this.putBoundedCache(this.diffCache, cacheKey, parsed, 16);
+          }
+          this.diffRevision++;
+        } catch (err) {
+          if (serial === this.diffSerial) {
+            const msg = String(err?.message ?? err);
+            this.diffError = /8\s*mib|output.*limit|too large|buffer/i.test(msg)
+              ? '该文件 Diff 超过 8 MiB 输出上限，请点击右上角「在 Files 打开」或在终端查看'
+              : `无法加载 diff：${msg}`;
+          }
         } finally {
-          if (serial === this.diffSerial) cx.notify();
+          if (serial === this.diffSerial) {
+            this.diffLoading = false;
+            cx.notify();
+          }
         }
       });
+    }
+    if (!file.untracked) {
+      if (this.commitCache?.has(file.path)) {
+        this.fileCommit = this.commitCache.get(file.path);
+      } else {
+        cx.spawn(async cx => {
+          try {
+            const res = await this.git(['log', '-n', '1', '--format=%h%x1f%an%x1f%ar%x1f%s', '--', file.path], root, 5000);
+            if (serial !== this.diffSerial || listSerial !== this.listSerial) return;
+            const info = res.code === 0 ? parseCommitInfo(res.stdout) : null;
+            this.fileCommit = info;
+            this.putBoundedCache(this.commitCache, file.path, info, 32);
+          } catch {
+            if (serial === this.diffSerial) this.fileCommit = null;
+          } finally {
+            if (serial === this.diffSerial) cx.notify();
+          }
+        });
+      }
     } else {
       this.fileCommit = { committed: false };
     }

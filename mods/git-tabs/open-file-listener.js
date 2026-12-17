@@ -159,8 +159,13 @@ export function consumeTerminalOpenRequests(cx, options = null) {
   const allTerms = terminals();
   // Fast pre-check: skip JSON parsing when no terminal has a new/changed open/download label.
   const rawCache = (SEEN_STATE.lastRaw ??= new Map());
+  let liveAddrs = null;
+  if (rawCache.size > 64) {
+    liveAddrs = new Set();
+  }
   let changedTerms = null;
   for (const term of allTerms) {
+    if (liveAddrs && term?.address) liveAddrs.add(term.address);
     const labels = term?.labels;
     const rawOpen = labels?.[OPEN_FILE_LABEL] ?? '';
     const rawDl = labels?.[DOWNLOAD_FILE_LABEL] ?? '';
@@ -171,11 +176,15 @@ export function consumeTerminalOpenRequests(cx, options = null) {
     const sig = `${rawOpen}\0${rawDl}`;
     if (term?.address && rawCache.get(term.address) === sig) continue;
     if (term?.address) {
-      if (rawCache.size >= 128) rawCache.clear();
       rawCache.set(term.address, sig);
     }
     if (!changedTerms) changedTerms = [];
     changedTerms.push(term);
+  }
+  if (liveAddrs) {
+    for (const addr of rawCache.keys()) {
+      if (!liveAddrs.has(addr)) rawCache.delete(addr);
+    }
   }
   if (!changedTerms) return;
   const pendingOpen = collectPendingOpenRequests(changedTerms, seen);

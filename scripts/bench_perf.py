@@ -149,6 +149,17 @@ def _key_metrics_from_report(report: dict) -> list[tuple[str, str, float | int |
     add("S11 ScratchTitlebar terminals() FFI/frame", mods, "S11_scratch_hotpath_ffi.metrics.scratch_titlebar_terminals_ffi_per_render")
     add("S12 Soak 30 cycles: total leaked handles", mods, "S12_native_handle_and_keymap_leak_soak.metrics.total_leaked_handles")
     add("S12 Soak 30 cycles: global bind_keys added", mods, "S12_native_handle_and_keymap_leak_soak.metrics.total_global_bind_keys_accumulated")
+    add("S13 Multi-SSH: 30 healthy spaces resolve (ms)", mods, "S13_multi_ssh_scale_and_blackhole.metrics.spaces_blackhole_hol.healthy_all_resolved_ms")
+    add("S13 Multi-SSH: 3min remote git execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.spaces_blackhole_hol.remote_git_execs_3min")
+    add("S13 Multi-SSH: 3min blackhole git execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.spaces_blackhole_hol.blackhole_git_execs_3min")
+    add("S13 Multi-SSH: 3min offline git execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.spaces_blackhole_hol.offline_git_execs_3min")
+    add("S13 Multi-SSH: 3min hc machine ls calls", mods, "S13_multi_ssh_scale_and_blackhole.metrics.spaces_blackhole_hol.hc_machine_ls_3min")
+    add("S13 Multi-SSH: Editor 3 remote files execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.editor_remote_open.total_remote_execs")
+    add("S13 Multi-SSH: Editor eager full blame execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.editor_remote_open.eager_full_blame_execs")
+    add("S13 Multi-SSH: Editor ancestry-path execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.editor_remote_open.ancestry_path_execs")
+    add("S13 Multi-SSH: Editor repo meta execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.editor_remote_open.repo_meta_execs")
+    add("S13 Multi-SSH: GitChanges 18 picks execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.git_changes_remote_browsing.diff_and_log_remote_execs")
+    add("S13 Multi-SSH: RemoteStatus rapid switch execs", mods, "S13_multi_ssh_scale_and_blackhole.metrics.remote_status_rapid_switch.rapid_switch_probe_execs")
 
     # Worker & CLI KPIs
     add("W1 Worker 200k file search total (ms)", worker, "W1_worker_file_search_200k.metrics.total_wall_ms")
@@ -162,6 +173,9 @@ def _key_metrics_from_report(report: dict) -> list[tuple[str, str, float | int |
     add("W4 agy-title-sync outside Herdr (ms)", worker, "W4_cli_startup_and_agy_hook.metrics.agy_hook_outside_herdr_50kb_ms.mean_ms")
     add("W4 agy-title-sync 5 steady turns -> hc calls", worker, "W4_cli_startup_and_agy_hook.metrics.agy_hook_steady_hc_calls_for_5_turns")
     add("W5 remote PROBE_SCRIPT awk forks", worker, "W5_remote_probe_script.metrics.awk_invocations_in_script")
+    add("W6 Remote CLI sync 11 machines wall (ms)", worker, "W6_remote_cli_sync_10_machines.metrics.sync_wall_ms")
+    add("W6 Remote CLI sync hc machine ls calls", worker, "W6_remote_cli_sync_10_machines.metrics.hc_machine_ls_calls")
+    add("W6 Remote CLI sync remote exec calls", worker, "W6_remote_cli_sync_10_machines.metrics.remote_exec_calls")
 
     return rows
 

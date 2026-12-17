@@ -243,6 +243,134 @@ class HopenCliTests(unittest.TestCase):
         self.assertIn("box-a", captured["cmd"])
         self.assertIn("# herdr-code-search-owned", captured["input"])
 
+    def test_remote_bundle_script_installs_clis_hooks_codex_and_guards_ownership(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            bin_dir = home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            # Pre-seed a third-party hget that must NOT be overwritten
+            third_party = bin_dir / "hget"
+            third_party.write_text("#!/bin/sh\necho third-party\n", encoding="utf-8")
+
+            gemini_cfg = home / ".gemini" / "config"
+            gemini_cfg.mkdir(parents=True)
+            (gemini_cfg / "hooks.json").write_text(json.dumps({"other": {"Stop": []}}), encoding="utf-8")
+
+            codex_dir = home / ".codex"
+            codex_dir.mkdir(parents=True)
+            (codex_dir / "config.toml").write_text('[tui]\n# keep\ncopy_on_select = "auto"\n', encoding="utf-8")
+
+            payload = {
+                "clis": [
+                    {"name": "hopen", "content": "#!/usr/bin/env python3\n# herdr-code-search-owned\nprint('ok')\n"},
+                    {"name": "hget", "content": "#!/usr/bin/env python3\n# herdr-code-search-owned\nprint('hget')\n"},
+                ],
+                "hook_name": "herdr-session-title",
+                "hook_spec": {"Stop": [{"type": "command", "command": "~/.local/bin/herdr-agy-title-sync", "timeout": 5}]},
+                "patch_codex": True,
+            }
+            env = dict(os.environ, HOME=str(home), PATH=str(bin_dir))
+            p1 = subprocess.run(
+                [sys.executable, "-S", "-c", cli_installer.REMOTE_BUNDLE_SCRIPT],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            out1 = json.loads(p1.stdout.strip())
+            self.assertEqual(out1["clis"]["hopen"]["status"], "installed")
+            self.assertEqual(out1["clis"]["hget"]["status"], "skipped")
+            self.assertIn("third-party", third_party.read_text(encoding="utf-8"))
+            self.assertEqual(out1["agy_hook"]["status"], "installed")
+            self.assertEqual(out1["codex_copy"]["status"], "updated")
+            self.assertIn('copy_on_select = "always"', (codex_dir / "config.toml").read_text(encoding="utf-8"))
+
+            # Second run is idempotent
+            p2 = subprocess.run(
+                [sys.executable, "-S", "-c", cli_installer.REMOTE_BUNDLE_SCRIPT],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            out2 = json.loads(p2.stdout.strip())
+            self.assertEqual(out2["clis"]["hopen"]["status"], "installed")
+            self.assertEqual(out2["agy_hook"]["status"], "unchanged")
+            self.assertEqual(out2["codex_copy"]["status"], "unchanged")
+
+    def test_sync_all_remote_tools_discovers_once_and_isolates_failed_host(self):
+        import threading
+        ls_calls = 0
+        exec_machines = []
+        lock = threading.Lock()
+
+        def fake_runner(cmd, **kwargs):
+            nonlocal ls_calls
+            if len(cmd) >= 3 and cmd[1] == "machine" and cmd[2] == "ls":
+                with lock:
+                    ls_calls += 1
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "machines": [
+                            {"name": "box-1", "state": "connected", "temporary": False},
+                            {"name": "box-bad", "state": "connected", "temporary": False},
+                            {"name": "box-2", "state": "connected", "temporary": False},
+                        ]
+                    }),
+                    stderr="",
+                )
+            machine = cmd[cmd.index("--on") + 1]
+            with lock:
+                exec_machines.append(machine)
+            if machine == "box-bad":
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="ssh timeout")
+            payload = json.loads(kwargs.get("input") or "{}")
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "clis": {c["name"]: {"status": "installed", "path": f"/home/u/.local/bin/{c['name']}", "in_path": True} for c in payload["clis"]},
+                    "agy_hook": {"status": "unchanged"},
+                    "codex_copy": {"status": "unchanged"},
+                }) + "\n",
+                stderr="",
+            )
+
+        orig_find_hc = cli_installer.find_hc
+        orig_local_cli = cli_installer.install_local_cli
+        import agy_hooks_installer
+        import codex_copy_installer
+        orig_local_agy = agy_hooks_installer.install_local_agy_hook
+        orig_local_codex = codex_copy_installer.install_local_codex_copy
+        try:
+            cli_installer.find_hc = lambda env=None: "/usr/bin/hc"
+            cli_installer.install_local_cli = lambda *a, **kw: {"status": "installed", "path": "/tmp/x", "in_path": True}
+            agy_hooks_installer.install_local_agy_hook = lambda *a, **kw: {"status": "unchanged", "path": "/tmp/h"}
+            codex_copy_installer.install_local_codex_copy = lambda *a, **kw: {"status": "unchanged", "path": "/tmp/c"}
+            logs = []
+            res = cli_installer.sync_all_remote_tools(
+                [REPO_ROOT / "bin" / "hopen", REPO_ROOT / "bin" / "hget"],
+                include_remote=True,
+                print_fn=logs.append,
+                runner=fake_runner,
+                max_workers=3,
+            )
+        finally:
+            cli_installer.find_hc = orig_find_hc
+            cli_installer.install_local_cli = orig_local_cli
+            agy_hooks_installer.install_local_agy_hook = orig_local_agy
+            codex_copy_installer.install_local_codex_copy = orig_local_codex
+
+        self.assertEqual(ls_calls, 1)
+        self.assertEqual(set(exec_machines), {"box-1", "box-bad", "box-2"})
+        self.assertEqual([r["machine"] for r in res["remotes"]], ["box-1", "box-bad", "box-2"])
+        self.assertEqual(res["remotes"][0]["status"], "ok")
+        self.assertEqual(res["remotes"][1]["status"], "failed")
+        self.assertEqual(res["remotes"][2]["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

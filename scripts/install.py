@@ -8,10 +8,8 @@ import shutil
 import subprocess
 import tempfile
 from agents_patch import patch_agents
-from agy_hooks_installer import sync_agy_hooks
 from chrome_patch import patch_chrome
-from cli_installer import sync_cli
-from codex_copy_installer import sync_codex_copy
+from cli_installer import sync_all_remote_tools
 from freehand_installer import install_freehand
 from keys_installer import install_keys
 from picker_patch import patch_picker
@@ -54,26 +52,8 @@ hget_source = repo_root / "bin" / "hget"
 agy_title_sync_source = repo_root / "bin" / "herdr-agy-title-sync"
 
 if cli_args.sync_cli is not None:
-    sync_cli(
-        hopen_source,
-        include_remote=not cli_args.skip_remote_cli,
-        remote_targets=cli_args.sync_cli or None,
-    )
-    sync_cli(
-        hget_source,
-        include_remote=not cli_args.skip_remote_cli,
-        remote_targets=cli_args.sync_cli or None,
-    )
-    sync_cli(
-        agy_title_sync_source,
-        include_remote=not cli_args.skip_remote_cli,
-        remote_targets=cli_args.sync_cli or None,
-    )
-    sync_agy_hooks(
-        include_remote=not cli_args.skip_remote_cli,
-        remote_targets=cli_args.sync_cli or None,
-    )
-    sync_codex_copy(
+    sync_all_remote_tools(
+        [hopen_source, hget_source, agy_title_sync_source],
         include_remote=not cli_args.skip_remote_cli,
         remote_targets=cli_args.sync_cli or None,
     )
@@ -664,11 +644,11 @@ if layout_dirty:
     subprocess.run(['herdr-app', 'do', 'layout.set', json.dumps({'layout': tree})], check=True)
 
 subprocess.run(["herdr-app", "check", str(destination)], check=True)
-sync_cli(hopen_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
-sync_cli(hget_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
-sync_cli(agy_title_sync_source, include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
-sync_agy_hooks(include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
-sync_codex_copy(include_remote=not cli_args.skip_remote_cli, backup_dir=backup)
+sync_all_remote_tools(
+    [hopen_source, hget_source, agy_title_sync_source],
+    include_remote=not cli_args.skip_remote_cli,
+    backup_dir=backup,
+)
 write_install_meta(repo_root, home)
 print("Installed:", destination)
 print("Backup:", backup)

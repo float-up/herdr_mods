@@ -29,6 +29,10 @@ def patch_spaces(source):
     this.machinesInFlight = false;
     this._checkTimer = null;
     this._machineTimer = null;
+    this._lastMachinesSig = null;
+    this.inFlightKeys = new Set();
+    this.inFlightByMachine = new Map();
+    this.machineBackoff = new Map();
     readMachineAliases();
 ''',
         ),
@@ -47,13 +51,20 @@ def patch_spaces(source):
   armTimers(cx) {
     if (checking() || window()?.visible === false) return;
     if (!this._machineTimer) {
+      const nextMachineDelay = () => {
+        const hasPendingReconnect = Object.keys(this.reconnecting ?? {}).length > 0;
+        const ms = machines();
+        const hasLoading = ms.some((m) => m.layout === "loading");
+        const hasNeedsLogin = (this.machines ?? []).some((m) => m.state === "needs_login");
+        return (hasPendingReconnect || hasLoading || hasNeedsLogin) ? 15000 : 45000;
+      };
       const tickMachines = (cx) => {
         this._machineTimer = null;
         if (window()?.visible === false) return;
         this.refreshMachines(cx);
-        this._machineTimer = cx.timer.after(15000, tickMachines);
+        this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
       };
-      this._machineTimer = cx.timer.after(15000, tickMachines);
+      this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
     }
     if (!this._checkTimer) {
       const tickCheck = (cx) => {
@@ -112,25 +123,79 @@ function place(s, ps) {
       }
     }
     if (hasUnshown) this._fastCheckUntil = now + 2000;
-    const due = this.due(now, sp, panes(), win);
+    const ms = machines();
+    const mSig = ms.map((m) => `${m.name ?? ""}:${m.layout}`).join("|");
+    if (this._lastMachinesSig !== null && mSig !== this._lastMachinesSig) {
+      this.refreshMachines(cx);
+    }
+    this._lastMachinesSig = mSig;
+    const due = this.due(now, sp, panes(), win, ms);
     if (due.size) this.refreshGit(due, cx);
     if (hasUnshown || this.orderingDue(now)) cx.notify();
   }''',
         ),
         (
             '  due(now, sp, ps) {',
-            '  due(now, sp, ps, win = window()) {',
+            '  due(now, sp, ps, win = window(), ms = machines()) {',
         ),
         (
             '''    const at = {};
     for (const s of sp) at[s.id] = where(s, ps);''',
             '''    const tabCwds = buildTabCwds(ps);
     const at = {};
-    for (const s of sp) at[s.id] = where(s, tabCwds);''',
+    const activeKeys = new Set();
+    for (const s of sp) {
+      const k = where(s, tabCwds);
+      at[s.id] = k;
+      if (s.active) activeKeys.add(k);
+    }''',
         ),
         (
-            '    if (window().active) {',
-            '    if (win?.active) {',
+            '''    for (const m of machines()) {
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
+      this.ready[m.name] = ready;
+    }
+    if (window().active) {
+      for (const k of keys) {
+        const asks = this.git[k] || this.unsure.has(k);
+        if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
+      }
+    }
+    return due;''',
+            '''    const machineLayout = new Map();
+    for (const m of ms) {
+      machineLayout.set(m.name ?? null, m.layout);
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) {
+        this.machineBackoff?.delete(m.name);
+        for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
+      }
+      this.ready[m.name] = ready;
+    }
+    if (win?.active) {
+      for (const k of keys) {
+        const on = JSON.parse(k)[0];
+        const asks = this.git[k] || this.unsure.has(k);
+        const interval = on && !activeKeys.has(k) ? 150000 : FALLBACK;
+        if (asks && !this.folded.has(on) && now - (this.checked[k] ?? 0) > interval) due.add(k);
+      }
+    }
+    for (const k of [...due]) {
+      const on = JSON.parse(k)[0];
+      if (!on) continue;
+      const layoutState = machineLayout.get(on);
+      if (layoutState && layoutState !== "ready") {
+        due.delete(k);
+        this.unsure.add(k);
+        continue;
+      }
+      const backoff = this.machineBackoff?.get(on);
+      if (backoff && now < backoff.until) {
+        due.delete(k);
+      }
+    }
+    return due;''',
         ),
         (
             '''  refreshMachines(cx) {
@@ -240,26 +305,66 @@ function place(s, ps) {
       if (this.watching.get(repo) === current) this.watching.delete(repo);
     });
   }''',
-            '''  // One look at a time, each place once however often it was asked for meanwhile.
+            '''  // Per-machine isolated git scheduler: caps each remote machine to 2 slots (1 after failure)
+  // with 5s remote timeout + exponential backoff so one stalled SSH host cannot HoL-block others.
   refreshGit(keys, cx) {
-    for (const k of keys) this.pending.add(k);
-    if (this.refreshing) return;
-    this.refreshing = true;
-    cx.spawn(async (cx) => {
-      let changed = false;
-      while (this.pending.size) {
-        const keys = [...this.pending];
-        this.pending.clear();
-        let next = 0;
-        await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
-          while (next < keys.length) {
-            if (await this.check(keys[next++], cx)) changed = true;
+    this.inFlightKeys ??= new Set();
+    this.inFlightByMachine ??= new Map();
+    this.machineBackoff ??= new Map();
+    for (const k of keys) {
+      if (!this.inFlightKeys.has(k)) this.pending.add(k);
+    }
+    this.pumpGit(cx);
+  }
+
+  pumpGit(cx) {
+    if (!this.pending.size) {
+      this.refreshing = this.inFlightKeys.size > 0;
+      return;
+    }
+    const now = Date.now();
+    while (this.inFlightKeys.size < AT_ONCE && this.pending.size > 0) {
+      let picked = null;
+      let pickedOn = null;
+      for (const k of [...this.pending]) {
+        const on = JSON.parse(k)[0] ?? null;
+        if (on) {
+          const backoff = this.machineBackoff.get(on);
+          if (backoff && now < backoff.until) {
+            this.pending.delete(k);
+            this.unsure.add(k);
+            continue;
           }
-        }));
+        }
+        const mKey = on ?? "";
+        const activeCount = this.inFlightByMachine.get(mKey) ?? 0;
+        const cap = !on ? 4 : ((this.machineBackoff.get(on)?.failures ?? 0) > 0 ? 1 : 2);
+        if (activeCount < cap) {
+          picked = k;
+          pickedOn = on;
+          break;
+        }
       }
-      this.refreshing = false;
-      if (changed) cx.notify();
-    });
+      if (!picked) break;
+      this.pending.delete(picked);
+      this.inFlightKeys.add(picked);
+      const mKey = pickedOn ?? "";
+      this.inFlightByMachine.set(mKey, (this.inFlightByMachine.get(mKey) ?? 0) + 1);
+      this.refreshing = true;
+      cx.spawn(async (cx) => {
+        let changed = false;
+        try {
+          changed = await this.check(picked, cx);
+        } finally {
+          this.inFlightKeys.delete(picked);
+          const left = (this.inFlightByMachine.get(mKey) ?? 1) - 1;
+          if (left <= 0) this.inFlightByMachine.delete(mKey);
+          else this.inFlightByMachine.set(mKey, left);
+          this.pumpGit(cx);
+          if (changed) cx.notify();
+        }
+      });
+    }
   }
 
   // One place's git: branch and repo (ahead/behind arrows are unused in compact-spaces).
@@ -269,10 +374,25 @@ function place(s, ps) {
     const hadPrev = key in this.git;
     this.checked[key] = Date.now();
     this.unsure.delete(key);
+    const execOpts = on ? { cwd, on, timeout: 5000 } : { cwd, on };
     const sameGit = (a, b) => {
       if (a === b) return true;
       if (!a || !b) return false;
       return a.name === b.name && a.branch === b.branch && a.repo === b.repo && a.linked === b.linked;
+    };
+    const recordRemoteFailure = () => {
+      if (!on) return;
+      const cur = this.machineBackoff?.get(on);
+      const failures = (cur?.failures ?? 0) + 1;
+      const backoffMs = Math.min(300000, 60000 * (failures === 1 ? 1 : failures === 2 ? 3 : 5));
+      this.machineBackoff?.set(on, { failures, until: Date.now() + backoffMs });
+      // Drop remaining queued checks for the stalled machine so it isn't hammered during backoff.
+      for (const k of [...this.pending]) {
+        if (JSON.parse(k)[0] === on) {
+          this.pending.delete(k);
+          this.unsure.add(k);
+        }
+      }
     };
     try {
       let top = null;
@@ -282,7 +402,7 @@ function place(s, ps) {
         const combined = await exec(
           "git",
           ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--symbolic-full-name", "HEAD"],
-          { cwd, on },
+          execOpts,
         );
         if (combined.code === 0) {
           const lines = combined.stdout.replace(/\\n$/, "").split("\\n");
@@ -293,6 +413,7 @@ function place(s, ps) {
             branchName = ref.startsWith("refs/heads/") ? ref.slice(11) : "(detached)";
           }
         } else if (/not a git repository/i.test(combined.stderr ?? "")) {
+          if (on) this.machineBackoff?.delete(on);
           this.git[key] = null;
           return !hadPrev || prev !== null;
         } else if (/ambiguous argument 'HEAD'|unknown revision/i.test(combined.stderr ?? "")) {
@@ -300,7 +421,7 @@ function place(s, ps) {
           if (lines.length >= 2 && lines[0] && lines[1]) {
             top = lines[0];
             repo = lines[1];
-            const branch = await exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on });
+            const branch = await exec("git", ["symbolic-ref", "-q", "HEAD"], execOpts);
             branchName = branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)";
           }
         }
@@ -308,15 +429,17 @@ function place(s, ps) {
       if (top === null || repo === null) {
         // Fallback for paths with newlines or older git without --path-format=absolute.
         const [r, common] = await both(
-          exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-          exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+          exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], execOpts),
+          exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], execOpts),
         );
         if (r.code !== 0 || common.code !== 0) {
           if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+            recordRemoteFailure();
             this.unsure.add(key);
             this.git[key] ??= null;
             return !hadPrev;
           }
+          if (on) this.machineBackoff?.delete(on);
           this.git[key] = null;
           return !hadPrev || prev !== null;
         }
@@ -324,16 +447,18 @@ function place(s, ps) {
         repo = common.stdout.replace(/\\n$/, "");
       }
       if (branchName === null) {
-        const branch = await exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on });
+        const branch = await exec("git", ["symbolic-ref", "-q", "HEAD"], execOpts);
         branchName = branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)";
       }
+      if (on) this.machineBackoff?.delete(on);
       const name = repoName(repo);
       const info = { name, branch: branchName, ahead: 0, behind: 0, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
       this.git[key] = info;
       if (!on) this.watch(repo, cx);
       return !hadPrev || !sameGit(prev, info);
     } catch {
-      // Couldn't ask (the machine is away): keep what it showed, look again later.
+      // Couldn't ask (the machine is away or timed out): keep what it showed and back off.
+      recordRemoteFailure();
       this.git[key] ??= null;
       this.unsure.add(key);
       return !hadPrev;

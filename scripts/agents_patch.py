@@ -15,7 +15,10 @@ def patch_agents(source):
         ),
         (
             '    this.folded = new Set();\n',
-            '''    this.folded = new Set();
+            '''    try {
+      const savedFolded = JSON.parse(localStorage.getItem("agents.folded") ?? "[]");
+      this.folded = new Set(Array.isArray(savedFolded) ? savedFolded.filter((x) => typeof x === "string").slice(0, 200) : []);
+    } catch { this.folded = new Set(); }
     this.dragGroup = null;
     this.dragGroupOver = null;
     this.dragGroupMoved = false;
@@ -421,6 +424,7 @@ def patch_agents(source):
         ))
         .when(!draggable, (el) => el.on_click((_e, cx) => {
           open ? this.folded.add(g.id) : this.folded.delete(g.id);
+          try { localStorage.setItem("agents.folded", JSON.stringify([...this.folded].slice(-200))); } catch {}
           cx.notify();
         }))
         .when(draggable, (el) => el
@@ -443,6 +447,7 @@ def patch_agents(source):
             if (finishGroupDrag(g.space, cx)) return;
             if (from === g.space && !moved) {
               open ? this.folded.add(g.id) : this.folded.delete(g.id);
+              try { localStorage.setItem("agents.folded", JSON.stringify([...this.folded].slice(-200))); } catch {}
               cx.notify();
             }
           }))

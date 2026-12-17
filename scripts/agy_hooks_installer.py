@@ -5,9 +5,9 @@ import shutil
 import subprocess
 
 try:
-    from cli_installer import find_hc, list_connected_remote_machines
+    from cli_installer import DEFAULT_REMOTE_WORKERS, _map_parallel, find_hc, list_connected_remote_machines
 except ImportError:
-    from scripts.cli_installer import find_hc, list_connected_remote_machines
+    from scripts.cli_installer import DEFAULT_REMOTE_WORKERS, _map_parallel, find_hc, list_connected_remote_machines
 
 HOOK_NAME = "herdr-session-title"
 HOOK_COMMAND = "~/.local/bin/herdr-agy-title-sync"
@@ -131,9 +131,12 @@ def sync_agy_hooks(include_remote=True, remote_targets=None, backup_dir=None, pr
         else:
             machines, warn = list_connected_remote_machines(hc_bin=hc_bin)
         if not warn:
-            for machine in machines:
-                result = install_remote_agy_hook(machine, hc_bin=hc_bin)
-                remote_results.append(result)
+            remote_results = _map_parallel(
+                machines,
+                lambda machine: install_remote_agy_hook(machine, hc_bin=hc_bin),
+                max_workers=DEFAULT_REMOTE_WORKERS,
+            )
+            for result in remote_results:
                 if result["status"] in ("installed", "unchanged"):
-                    print_fn(f"agy session-title hook ({machine}): ✓ {result['status']}")
+                    print_fn(f"agy session-title hook ({result.get('machine')}): ✓ {result['status']}")
     return {"local": local_result, "remotes": remote_results}

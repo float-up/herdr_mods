@@ -611,7 +611,22 @@ export class HerdrBenchRuntime {
     }
   }
 
+  virtualDelay(ms = 0) {
+    return new Promise((resolve) => {
+      const id = ++this._timerId;
+      this._timers.set(id, {
+        id,
+        kind: 'sleep',
+        owner: 'network-sim',
+        interval: 0,
+        due: this.nowMs + Math.max(0, Number(ms) || 0),
+        fn: () => resolve(),
+      });
+    });
+  }
+
   async advanceTime(deltaMs, { maxSteps = 20000 } = {}) {
+    await this.flushMicrotasks(6);
     const target = this.nowMs + deltaMs;
     let steps = 0;
     while (steps < maxSteps) {

@@ -62,6 +62,7 @@ export class RemoteMetricsMonitor {
     this.wasInactive = false;
     this.pollTimer = null;
     this.followupTimer = null;
+    this.switchTimer = null;
     if (!checking() && cx) {
       this.sync(spaces().find(s => s.active), cx);
     }
@@ -80,7 +81,7 @@ export class RemoteMetricsMonitor {
         nextPollAt: 0,
         inFlight: false,
       };
-      if (this.cache.size >= 16) {
+      if (this.cache.size >= 64) {
         const oldest = this.cache.keys().next().value;
         if (oldest !== undefined) this.cache.delete(oldest);
       }
@@ -94,6 +95,8 @@ export class RemoteMetricsMonitor {
     this.pollTimer = null;
     this.followupTimer?.cancel();
     this.followupTimer = null;
+    this.switchTimer?.cancel();
+    this.switchTimer = null;
   }
 
   ensurePolling(cx) {
@@ -117,8 +120,23 @@ export class RemoteMetricsMonitor {
     this.activeMachine = space.machine;
     if (wasStopped) this.ensurePolling(cx);
     if ((wasStopped || switched) && activeRemoteTarget(space, w)) {
-      this.getState(space.machine).nextPollAt = 0;
-      this.tick(cx, true);
+      const state = this.getState(space.machine);
+      const now = Date.now();
+      const fresh = Boolean(state.snapshot?.updatedAt && !state.snapshot?.error && now - state.snapshot.updatedAt < 5000);
+      this.switchTimer?.cancel();
+      this.switchTimer = null;
+      if (wasStopped && !fresh) {
+        state.nextPollAt = 0;
+        this.tick(cx, true);
+      } else if (switched && !fresh) {
+        const targetMachine = space.machine;
+        this.switchTimer = cx.timer.after(150, (nextCx) => {
+          this.switchTimer = null;
+          if (this.activeMachine !== targetMachine) return;
+          this.getState(targetMachine).nextPollAt = 0;
+          this.tick(nextCx, true);
+        });
+      }
     }
   }
 
@@ -169,6 +187,7 @@ export class RemoteMetricsMonitor {
 
     state.inFlight = true;
     const { machine, cwd } = target;
+    const startedAt = now;
     const wantDisk = force || !state.snapshot?.disk || now >= state.diskPollAt;
     cx.spawn(async cx => {
       let shouldNotify = false;
@@ -178,13 +197,17 @@ export class RemoteMetricsMonitor {
           timeout: EXEC_TIMEOUT_MS,
         });
         if (res.code !== 0) throw new Error(res.stderr?.trim() || `exit ${res.code}`);
-        const sample = parseProbeOutput(res.stdout, Date.now());
+        const doneAt = Date.now();
+        const duration = Math.max(0, doneAt - startedAt);
+        const sample = parseProbeOutput(res.stdout, doneAt);
         const hadPrev = Boolean(state.prevSample);
         const cpuPct = computeCpuPercent(state.prevSample, sample);
         state.prevSample = sample;
         state.failures = 0;
-        const doneAt = Date.now();
-        state.nextPollAt = doneAt + POLL_INTERVAL_MS - 150;
+        const adaptiveInterval = duration > 600
+          ? Math.min(BACKOFF_INTERVAL_MS, Math.max(POLL_INTERVAL_MS - 150, duration * 3))
+          : POLL_INTERVAL_MS - 150;
+        state.nextPollAt = doneAt + adaptiveInterval;
         if (wantDisk && sample.disk) state.diskPollAt = doneAt + 30_000;
         state.snapshot = {
           cpu: sample.cpu,

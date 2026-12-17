@@ -163,7 +163,7 @@ def patch_sheet_side_spaces(source):
     source = _replace_once(
         source,
         '    this.pressed = null;\n    this.over = null;\n',
-        '    this.pressed = null;\n    this.over = null;\n    this.dragMachine = null;\n    this.dragMachineOver = null;\n    this.dragMachineMoved = false;\n    this.machineOrderKeys = [];\n    this.machinesInFlight = false;\n    this._checkTimer = null;\n    this._machineTimer = null;\n',
+        '    this.pressed = null;\n    this.over = null;\n    this.dragMachine = null;\n    this.dragMachineOver = null;\n    this.dragMachineMoved = false;\n    this.machineOrderKeys = [];\n    this.machinesInFlight = false;\n    this._checkTimer = null;\n    this._machineTimer = null;\n    this._lastMachinesSig = null;\n    this.inFlightKeys = new Set();\n    this.inFlightByMachine = new Map();\n    this.machineBackoff = new Map();\n',
         'spaces drag init',
     )
     source = _replace_once(
@@ -180,13 +180,20 @@ def patch_sheet_side_spaces(source):
   armTimers(cx) {
     if (checking() || window()?.visible === false) return;
     if (!this._machineTimer) {
+      const nextMachineDelay = () => {
+        const hasPendingReconnect = Object.keys(this.reconnecting ?? {}).length > 0;
+        const ms = machines();
+        const hasLoading = ms.some((m) => m.layout === "loading");
+        const hasNeedsLogin = (this.machines ?? []).some((m) => m.state === "needs_login");
+        return (hasPendingReconnect || hasLoading || hasNeedsLogin) ? 15000 : 45000;
+      };
       const tickMachines = (cx) => {
         this._machineTimer = null;
         if (window()?.visible === false) return;
         this.refreshMachines(cx);
-        this._machineTimer = cx.timer.after(15000, tickMachines);
+        this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
       };
-      this._machineTimer = cx.timer.after(15000, tickMachines);
+      this._machineTimer = cx.timer.after(nextMachineDelay(), tickMachines);
     }
     if (!this._checkTimer) {
       const tickCheck = (cx) => {
@@ -237,11 +244,250 @@ def patch_sheet_side_spaces(source):
       }
     }
     if (hasUnshown) this._fastCheckUntil = now + 2000;
+    const mSig = ms.map((m) => `${m.name ?? ""}:${m.layout}`).join("|");
+    if (this._lastMachinesSig !== null && mSig !== this._lastMachinesSig) {
+      this.refreshMachines(cx);
+    }
+    this._lastMachinesSig = mSig;
     const due = this.due(now, sp, panes(), ms);
     if (due.size) this.refreshGit(due, cx);
     if (hasUnshown || this.orderingDue(now, ms)) cx.notify();
   }''',
         'spaces checkNew',
+    )
+    source = _replace_once(
+        source,
+        '''    const returned = new Set();
+    for (const m of ms) {
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) returned.add(m.name);
+      this.ready[m.name] = ready;
+    }
+    const active = window()?.active;
+    for (const [key, machine] of placeByKey) {
+      if (returned.has(machine)) due.add(key);
+      if (active && (this.git[key] || this.unsure.has(key)) && !this.folded.has(machine)
+        && now - (this.checked[key] ?? 0) > FALLBACK) due.add(key);
+    }
+    return due;''',
+        '''    const activeKeys = new Set();
+    for (let i = 0; i < sp.length; i++) if (sp[i].active) activeKeys.add(locations[i].key);
+    const returned = new Set();
+    const machineLayout = new Map();
+    for (const m of ms) {
+      machineLayout.set(m.name ?? null, m.layout);
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) {
+        this.machineBackoff?.delete(m.name);
+        returned.add(m.name);
+      }
+      this.ready[m.name] = ready;
+    }
+    const active = window()?.active;
+    for (const [key, machine] of placeByKey) {
+      if (returned.has(machine)) due.add(key);
+      const interval = machine && !activeKeys.has(key) ? 150000 : FALLBACK;
+      if (active && (this.git[key] || this.unsure.has(key)) && !this.folded.has(machine)
+        && now - (this.checked[key] ?? 0) > interval) due.add(key);
+    }
+    for (const k of [...due]) {
+      const on = placeByKey.get(k) ?? JSON.parse(k)[0];
+      if (!on) continue;
+      const layoutState = machineLayout.get(on);
+      if (layoutState && layoutState !== "ready") {
+        due.delete(k);
+        this.unsure.add(k);
+        continue;
+      }
+      const backoff = this.machineBackoff?.get(on);
+      if (backoff && now < backoff.until) {
+        due.delete(k);
+      }
+    }
+    return due;''',
+        'spaces due multi-ssh backoff',
+    )
+    source = _replace_once(
+        source,
+        '''  // One look at a time, each place once however often it was asked for meanwhile.
+  refreshGit(keys, cx) {
+    for (const k of keys) this.pending.add(k);
+    if (this.refreshing) return;
+    this.refreshing = true;
+    cx.spawn(async (cx) => {
+      while (this.pending.size) {
+        const keys = [...this.pending];
+        this.pending.clear();
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
+          while (next < keys.length) await this.check(keys[next++], cx);
+        }));
+      }
+      this.refreshing = false;
+      cx.notify();
+    });
+  }
+
+  // One place's git: branch, ahead/behind, its repo.
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    try {
+      // Ref-only reads avoid scanning the worktree or waking its index watch.
+      // Two reads: a folder name may itself contain a newline.
+      const [r, common] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+      );
+      if (r.code !== 0 || common.code !== 0) {
+        // Only git's own "no" is remembered as no repo; anything else is asked again.
+        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+          this.unsure.add(key);
+          this.git[key] ??= null;
+        } else this.git[key] = null;
+        return;
+      }
+      // The repo's own .git folder names it; a worktree's top differs from it.
+      const top = r.stdout.replace(/\\n$/, ""), repo = common.stdout.replace(/\\n$/, "");
+      const [branch, counts] = await both(
+        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+      );
+      const name = repoName(repo);
+      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\\s+/).map(Number) : [0, 0];
+      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      this.git[key] = info;
+      if (!on) this.watch(repo, cx);
+    } catch {
+      // Couldn't ask (the machine is away): keep what it showed, look again later.
+      this.git[key] ??= null;
+      this.unsure.add(key);
+    }
+  }''',
+        '''  // Per-machine isolated git scheduler: prevents one stalled SSH machine from blocking healthy hosts.
+  refreshGit(keys, cx) {
+    this.inFlightKeys ??= new Set();
+    this.inFlightByMachine ??= new Map();
+    this.machineBackoff ??= new Map();
+    for (const k of keys) {
+      if (!this.inFlightKeys.has(k)) this.pending.add(k);
+    }
+    this.pumpGit(cx);
+  }
+
+  pumpGit(cx) {
+    if (!this.pending.size) {
+      this.refreshing = this.inFlightKeys.size > 0;
+      return;
+    }
+    const now = Date.now();
+    while (this.inFlightKeys.size < AT_ONCE && this.pending.size > 0) {
+      let picked = null;
+      let pickedOn = null;
+      for (const k of [...this.pending]) {
+        const on = JSON.parse(k)[0] ?? null;
+        if (on) {
+          const backoff = this.machineBackoff.get(on);
+          if (backoff && now < backoff.until) {
+            this.pending.delete(k);
+            this.unsure.add(k);
+            continue;
+          }
+        }
+        const mKey = on ?? "";
+        const activeCount = this.inFlightByMachine.get(mKey) ?? 0;
+        const cap = !on ? 4 : ((this.machineBackoff.get(on)?.failures ?? 0) > 0 ? 1 : 2);
+        if (activeCount < cap) {
+          picked = k;
+          pickedOn = on;
+          break;
+        }
+      }
+      if (!picked) break;
+      this.pending.delete(picked);
+      this.inFlightKeys.add(picked);
+      const mKey = pickedOn ?? "";
+      this.inFlightByMachine.set(mKey, (this.inFlightByMachine.get(mKey) ?? 0) + 1);
+      this.refreshing = true;
+      cx.spawn(async (cx) => {
+        let changed = false;
+        try {
+          changed = await this.check(picked, cx);
+        } finally {
+          this.inFlightKeys.delete(picked);
+          const left = (this.inFlightByMachine.get(mKey) ?? 1) - 1;
+          if (left <= 0) this.inFlightByMachine.delete(mKey);
+          else this.inFlightByMachine.set(mKey, left);
+          this.pumpGit(cx);
+          if (changed) cx.notify();
+        }
+      });
+    }
+  }
+
+  // One place's git: branch, ahead/behind, its repo.
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    const prev = this.git[key];
+    const hadPrev = key in this.git;
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    const execOpts = on ? { cwd, on, timeout: 5000 } : { cwd, on };
+    const sameGit = (a, b) => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return a.name === b.name && a.branch === b.branch && a.ahead === b.ahead && a.behind === b.behind && a.repo === b.repo && a.linked === b.linked;
+    };
+    const recordRemoteFailure = () => {
+      if (!on) return;
+      const cur = this.machineBackoff?.get(on);
+      const failures = (cur?.failures ?? 0) + 1;
+      const backoffMs = Math.min(300000, 60000 * (failures === 1 ? 1 : failures === 2 ? 3 : 5));
+      this.machineBackoff?.set(on, { failures, until: Date.now() + backoffMs });
+      for (const k of [...this.pending]) {
+        if (JSON.parse(k)[0] === on) {
+          this.pending.delete(k);
+          this.unsure.add(k);
+        }
+      }
+    };
+    try {
+      const [r, common] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], execOpts),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], execOpts),
+      );
+      if (r.code !== 0 || common.code !== 0) {
+        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+          recordRemoteFailure();
+          this.unsure.add(key);
+          this.git[key] ??= null;
+          return !hadPrev;
+        }
+        if (on) this.machineBackoff?.delete(on);
+        this.git[key] = null;
+        return !hadPrev || prev !== null;
+      }
+      const top = r.stdout.replace(/\\n$/, ""), repo = common.stdout.replace(/\\n$/, "");
+      const [branch, counts] = await both(
+        exec("git", ["symbolic-ref", "-q", "HEAD"], execOpts),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], execOpts),
+      );
+      if (on) this.machineBackoff?.delete(on);
+      const name = repoName(repo);
+      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\\s+/).map(Number) : [0, 0];
+      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\\/heads\\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      this.git[key] = info;
+      if (!on) this.watch(repo, cx);
+      return !hadPrev || !sameGit(prev, info);
+    } catch {
+      recordRemoteFailure();
+      this.git[key] ??= null;
+      this.unsure.add(key);
+      return !hadPrev;
+    }
+  }''',
+        'spaces refreshGit and check multi-ssh isolation',
     )
     source = _replace_once(
         source,
@@ -531,7 +777,11 @@ def patch_sheet_side_agents(source):
     source = _replace_once(
         source,
         '    this.folded = new Set();\n',
-        '    this.folded = new Set();\n    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n    this._ageTimer = null;\n    this._lastAgentOrderKey = null;\n',
+        '    try {\n'
+        '      const savedFolded = persist ? JSON.parse(localStorage.getItem("agents.folded") ?? "[]") : [];\n'
+        '      this.folded = new Set(Array.isArray(savedFolded) ? savedFolded.filter((x) => typeof x === "string").slice(0, 200) : []);\n'
+        '    } catch { this.folded = new Set(); }\n'
+        '    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n    this._ageTimer = null;\n    this._lastAgentOrderKey = null;\n',
         'agents drag init',
     )
     source = _replace_once(
@@ -745,8 +995,11 @@ def patch_sheet_side_agents(source):
           if (idle) {
             this.idleOpen = !open;
             if (this.persist) localStorage.setItem("idle.open", String(this.idleOpen));
-          } else if (open) this.folded.add(id);
-          else this.folded.delete(id);
+          } else {
+            if (open) this.folded.add(id);
+            else this.folded.delete(id);
+            if (this.persist) try { localStorage.setItem("agents.folded", JSON.stringify([...this.folded].slice(-200))); } catch {}
+          }
           cx.notify();
         }))
         .when(draggable, el => el
@@ -769,6 +1022,7 @@ def patch_sheet_side_agents(source):
             if (finishGroupDrag(space, cx)) return;
             if (from === space && !moved) {
               open ? this.folded.add(id) : this.folded.delete(id);
+              if (this.persist) try { localStorage.setItem("agents.folded", JSON.stringify([...this.folded].slice(-200))); } catch {}
               cx.notify();
             }
           }))

@@ -46,6 +46,11 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("buildTabCwds", patched)
         self.assertIn("this.armTimers(cx);", patched)
         self.assertIn("if (changed) cx.notify();", patched)
+        self.assertIn("timeout: 5000", patched)
+        self.assertIn("this.machineBackoff", patched)
+        self.assertIn("this.inFlightByMachine", patched)
+        self.assertIn("150000", patched)
+        self.assertIn("45000", patched)
 
     def test_patch_agents_adds_space_group_dividers_and_aligns_font_size(self):
         upstream = HERDR_HOME / "mods/session-agents/upstream.js"
@@ -69,6 +74,8 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("const liveKidsByParent = new Map();", patched)
         self.assertIn("this.tree(liveKidsByParent, addr)", patched)
         self.assertIn("getTree(a.address)", patched)
+        self.assertIn('localStorage.getItem("agents.folded")', patched)
+        self.assertIn('localStorage.setItem("agents.folded"', patched)
 
     def test_patch_chrome_refines_sidebar_brand_and_footer(self):
         upstream = HERDR_HOME / "mods/workspace-chrome/main.js"
@@ -203,8 +210,12 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn("machineDisplayName(machine, aliases ?? readMachineAliases())", patched_agents)
         self.assertIn("applyOrder([null, ...remote], savedMachineOrder, machineOrderKey)", patched_spaces)
         self.assertIn("finishMachineDrag", patched_spaces)
+        self.assertIn("timeout: 5000", patched_spaces)
+        self.assertIn("this.machineBackoff", patched_spaces)
+        self.assertIn("this.inFlightByMachine", patched_spaces)
         self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, g => g.space)", patched_agents)
         self.assertIn("finishGroupDrag", patched_agents)
+        self.assertIn('localStorage.getItem("agents.folded")', patched_agents)
 
 
 if __name__ == "__main__":

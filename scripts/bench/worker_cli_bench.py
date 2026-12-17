@@ -334,6 +334,127 @@ def bench_w5_remote_probe_script() -> dict:
     }
 
 
+def bench_w6_remote_cli_sync_10_machines() -> dict:
+    """Measure remote CLI/hook/codex sync across 10 healthy SSH machines (80ms RTT) + 1 slow machine (400ms)."""
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import cli_installer
+    import agy_hooks_installer
+    import codex_copy_installer
+
+    import threading
+    machines = [f"ssh-{i}" for i in range(1, 11)] + ["ssh-slow"]
+    hc_ls_calls = 0
+    remote_exec_calls = 0
+    lock = threading.Lock()
+
+    def fake_runner(cmd, **kwargs):
+        nonlocal hc_ls_calls, remote_exec_calls
+        if len(cmd) >= 3 and cmd[1] == "machine" and cmd[2] == "ls":
+            with lock:
+                hc_ls_calls += 1
+            time.sleep(0.01)
+            payload = {"machines": [{"name": m, "state": "connected", "temporary": False} for m in machines]}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        if "--on" in cmd:
+            machine = cmd[cmd.index("--on") + 1]
+            with lock:
+                remote_exec_calls += 1
+            time.sleep(0.40 if machine == "ssh-slow" else 0.08)
+            joined = " ".join(cmd)
+            if "herdr-remote-bundle-v1" in joined:
+                payload = json.loads(kwargs.get("input") or "{}")
+                clis = {
+                    item["name"]: {"status": "installed", "path": f"/home/u/.local/bin/{item['name']}", "in_path": True}
+                    for item in payload.get("clis", [])
+                }
+                out = json.dumps({
+                    "clis": clis,
+                    "agy_hook": {"status": "unchanged", "path": "/home/u/.gemini/config/hooks.json"},
+                    "codex_copy": {"status": "unchanged", "path": "/home/u/.codex/config.toml"},
+                })
+            elif "codex" in joined:
+                out = json.dumps({"status": "unchanged", "path": "/home/u/.codex/config.toml"})
+            elif "hooks" in joined:
+                out = json.dumps({"status": "unchanged", "path": "/home/u/.gemini/config/hooks.json"})
+            else:
+                out = json.dumps({"status": "installed", "path": "/home/u/.local/bin/cli", "in_path": True})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="herdr-w6-sync-"))
+    try:
+        orig_cli_list = cli_installer.list_connected_remote_machines
+        orig_cli_remote = cli_installer.install_remote_cli
+        orig_agy_list = agy_hooks_installer.list_connected_remote_machines
+        orig_agy_remote = agy_hooks_installer.install_remote_agy_hook
+        orig_codex_list = codex_copy_installer.list_connected_remote_machines
+        orig_codex_remote = codex_copy_installer.install_remote_codex_copy
+        orig_cli_local = cli_installer.install_local_cli
+        orig_agy_local = agy_hooks_installer.install_local_agy_hook
+        orig_codex_local = codex_copy_installer.install_local_codex_copy
+        orig_find_hc = cli_installer.find_hc
+        orig_agy_find_hc = agy_hooks_installer.find_hc
+        orig_codex_find_hc = codex_copy_installer.find_hc
+
+        cli_installer.list_connected_remote_machines = lambda hc_bin=None, runner=fake_runner: orig_cli_list(hc_bin=hc_bin, runner=fake_runner)
+        agy_hooks_installer.list_connected_remote_machines = lambda hc_bin=None, runner=fake_runner: orig_agy_list(hc_bin=hc_bin, runner=fake_runner)
+        codex_copy_installer.list_connected_remote_machines = lambda hc_bin=None, runner=fake_runner: orig_codex_list(hc_bin=hc_bin, runner=fake_runner)
+        cli_installer.install_remote_cli = lambda machine, source_text, hc_bin=None, runner=fake_runner, cli_name="hopen": orig_cli_remote(machine, source_text, hc_bin=hc_bin, runner=fake_runner, cli_name=cli_name)
+        agy_hooks_installer.install_remote_agy_hook = lambda machine, hc_bin=None, runner=fake_runner: orig_agy_remote(machine, hc_bin=hc_bin, runner=fake_runner)
+        codex_copy_installer.install_remote_codex_copy = lambda machine, hc_bin=None, runner=fake_runner: orig_codex_remote(machine, hc_bin=hc_bin, runner=fake_runner)
+        cli_installer.find_hc = lambda env=None: "/usr/local/bin/hc"
+        agy_hooks_installer.find_hc = lambda env=None: "/usr/local/bin/hc"
+        codex_copy_installer.find_hc = lambda env=None: "/usr/local/bin/hc"
+        cli_installer.install_local_cli = lambda *a, **kw: {"status": "installed", "path": str(tmp_dir / "bin"), "in_path": True}
+        agy_hooks_installer.install_local_agy_hook = lambda *a, **kw: {"status": "unchanged", "path": str(tmp_dir / "hooks.json")}
+        codex_copy_installer.install_local_codex_copy = lambda *a, **kw: {"status": "unchanged", "path": str(tmp_dir / "config.toml")}
+
+        t0 = time.perf_counter()
+        try:
+            if hasattr(cli_installer, "sync_all_remote_tools"):
+                cli_installer.sync_all_remote_tools(
+                    cli_sources=[
+                        REPO_ROOT / "bin/hopen",
+                        REPO_ROOT / "bin/hget",
+                        REPO_ROOT / "bin/herdr-agy-title-sync",
+                    ],
+                    include_remote=True,
+                    runner=fake_runner,
+                    print_fn=lambda _msg: None,
+                )
+            else:
+                cli_installer.sync_cli(REPO_ROOT / "bin/hopen", include_remote=True, print_fn=lambda _msg: None)
+                cli_installer.sync_cli(REPO_ROOT / "bin/hget", include_remote=True, print_fn=lambda _msg: None)
+                cli_installer.sync_cli(REPO_ROOT / "bin/herdr-agy-title-sync", include_remote=True, print_fn=lambda _msg: None)
+                agy_hooks_installer.sync_agy_hooks(include_remote=True, print_fn=lambda _msg: None)
+                codex_copy_installer.sync_codex_copy(include_remote=True, print_fn=lambda _msg: None)
+        finally:
+            cli_installer.list_connected_remote_machines = orig_cli_list
+            cli_installer.install_remote_cli = orig_cli_remote
+            agy_hooks_installer.list_connected_remote_machines = orig_agy_list
+            agy_hooks_installer.install_remote_agy_hook = orig_agy_remote
+            codex_copy_installer.list_connected_remote_machines = orig_codex_list
+            codex_copy_installer.install_remote_codex_copy = orig_codex_remote
+            cli_installer.install_local_cli = orig_cli_local
+            agy_hooks_installer.install_local_agy_hook = orig_agy_local
+            codex_copy_installer.install_local_codex_copy = orig_codex_local
+            cli_installer.find_hc = orig_find_hc
+            agy_hooks_installer.find_hc = orig_agy_find_hc
+            codex_copy_installer.find_hc = orig_codex_find_hc
+
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "machines": len(machines),
+            "sync_wall_ms": wall_ms,
+            "hc_machine_ls_calls": hc_ls_calls,
+            "remote_exec_calls": remote_exec_calls,
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def run_worker_cli_suite(filter_str: str = "") -> dict:
     f = filter_str.lower()
     cases = [
@@ -342,6 +463,7 @@ def run_worker_cli_suite(filter_str: str = "") -> dict:
         ("W3_worker_sigterm_orphan_check", "worker.py SIGTERM cleanup (rg orphan & .sock leak check)", bench_w3_worker_sigterm_orphan_check),
         ("W4_cli_startup_and_agy_hook", "CLI startup (hopen/hget) & herdr-agy-title-sync steady-state turns", bench_w4_cli_startup_and_agy_hook),
         ("W5_remote_probe_script", "remote-status PROBE_SCRIPT fork density & sh execution latency", bench_w5_remote_probe_script),
+        ("W6_remote_cli_sync_10_machines", "Remote CLI/hook/codex sync across 10 SSH machines (80ms RTT) + 1 slow (400ms)", bench_w6_remote_cli_sync_10_machines),
     ]
     t_all = time.perf_counter()
     scenarios = {}

@@ -1122,6 +1122,380 @@ register('S12_native_handle_and_keymap_leak_soak', '30 open/close cycles per mod
 });
 
 // ============================================================================
+// S13: Multi-SSH scale (10 remote machines x 30 spaces + 1 blackhole + 80ms RTT)
+// ============================================================================
+register('S13_multi_ssh_scale_and_blackhole', '10 SSH machines x 30 spaces + 1 blackhole timeout machine + 80ms RTT', async () => {
+  const RTT_MS = 80;
+  const HEALTHY_MACHINES = 10;
+  const SPACES_PER_HEALTHY = 3; // 30 healthy remote spaces
+  const BLACKHOLE_MACHINE = 'ssh-blackhole';
+  const BLACKHOLE_SPACES = 6; // Enough to saturate global AT_ONCE=6 if not isolated
+  const OFFLINE_MACHINE = 'ssh-offline';
+  const OFFLINE_SPACES = 2;
+
+  // --- Sub-test A: compact-spaces under 10 healthy + 1 blackhole + 1 offline ---
+  let spacesMetrics;
+  {
+    const rt = new HerdrBenchRuntime();
+    setActiveRuntime(rt);
+
+    const spacesList = [];
+    const panesList = [];
+    const machinesState = [{ name: null, layout: 'ready' }];
+    const hcMachines = [];
+
+    const addMachineSpaces = (machineName, count, layoutState, hcState, activeFirst = false) => {
+      machinesState.push({ name: machineName, layout: layoutState });
+      hcMachines.push({ name: machineName, state: hcState, temporary: false });
+      for (let j = 0; j < count; j++) {
+        const spId = `${machineName}/sp-${j}`;
+        const tabId = `${machineName}/tab-${j}`;
+        const paneId = `${machineName}/pane-${j}`;
+        const cwd = `/srv/work/${machineName}/repo-${j}`;
+        spacesList.push({
+          id: spId,
+          index: spacesList.length + 1,
+          name: `repo-${j}`,
+          named: false,
+          folder: cwd,
+          machine: machineName,
+          branch: 'main',
+          active: activeFirst && j === 0,
+          status: null,
+          tabs: [{ id: tabId, index: 1, name: 'zsh', named: false, active: true, status: null, panes: 1, zoomed: false, settled: false }],
+        });
+        panesList.push({
+          pane: paneId,
+          terminal: `${machineName}/t-${j}`,
+          tab: tabId,
+          title: 'zsh',
+          name: null,
+          cwd,
+          branch: 'main',
+          status: null,
+          app: null,
+          program: { key: 'shell', name: 'zsh', icon: null, tint: true, tile: null, color: null, shell: true, agent: false },
+          focused: activeFirst && j === 0,
+          zoomed: false,
+          movable: false,
+          program_background: null,
+        });
+      }
+    };
+
+    // Place blackhole & offline machines BEFORE healthy machines to stress HoL blocking
+    addMachineSpaces(BLACKHOLE_MACHINE, BLACKHOLE_SPACES, 'ready', 'connected', false);
+    addMachineSpaces(OFFLINE_MACHINE, OFFLINE_SPACES, 'unavailable', 'unreachable', false);
+    for (let m = 1; m <= HEALTHY_MACHINES; m++) {
+      addMachineSpaces(`ssh-${m}`, SPACES_PER_HEALTHY, 'ready', 'connected', m === 1);
+    }
+
+    rt.state.spaces = spacesList;
+    rt.state.machines = machinesState;
+    rt.state.panes = panesList;
+    rt.state.layout = { id: 'root', type: 'row', children: [{ id: 'sidebar', size: { px: 240 }, children: [{ id: 'spaces', size: { px: 240 } }] }] };
+    rt.state.window = { ...rt.state.window, visible: true, active: true };
+
+    const healthyResolved = new Set();
+    let healthyAllResolvedAt = null;
+    let blackholeExecs = 0;
+    let offlineExecs = 0;
+    let healthyExecs = 0;
+    const tStart = rt.nowMs;
+
+    rt.hcHandler = async (args) => {
+      if (args[0] === 'machine' && args[1] === 'ls') {
+        return { code: 0, stdout: JSON.stringify({ machines: hcMachines }), stderr: '' };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+
+    rt.execHandler = async (cmd, args, opts = {}) => {
+      const on = opts?.on ?? null;
+      const timeout = opts?.timeout ?? 30_000; // Herdr default exec timeout is 30,000ms
+      if (on === BLACKHOLE_MACHINE) {
+        blackholeExecs++;
+        await rt.virtualDelay(timeout);
+        throw new Error(`exec timed out after ${timeout}ms`);
+      }
+      if (on === OFFLINE_MACHINE) {
+        offlineExecs++;
+        await rt.virtualDelay(Math.min(timeout, 2000));
+        throw new Error('machine unavailable');
+      }
+      if (on) {
+        healthyExecs++;
+        await rt.virtualDelay(RTT_MS);
+        const cwd = opts?.cwd || '/srv/work/repo';
+        healthyResolved.add(`${on}\0${cwd}`);
+        if (healthyAllResolvedAt === null && healthyResolved.size >= HEALTHY_MACHINES * SPACES_PER_HEALTHY) {
+          healthyAllResolvedAt = rt.nowMs - tStart;
+        }
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          if (args.includes('--symbolic-full-name')) {
+            return { code: 0, stdout: `${cwd}\n${cwd}/.git\nrefs/heads/main\n`, stderr: '' };
+          }
+          if (args.includes('--git-common-dir')) {
+            return { code: 0, stdout: `${cwd}/.git\n`, stderr: '' };
+          }
+          return { code: 0, stdout: `${cwd}\n`, stderr: '' };
+        }
+        if (cmd === 'git' && args[0] === 'symbolic-ref') {
+          return { code: 0, stdout: 'refs/heads/main\n', stderr: '' };
+        }
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const spacesMod = await loadMod('compact-spaces');
+    const mounted = mountView(rt, spacesMod.default, {}, 'compact-spaces-s13');
+    renderMounted(rt, mounted);
+
+    // Run 3 minutes (180s) of virtual active window time
+    await rt.advanceTime(180_000, { maxSteps: 50_000 });
+    const totalRemoteGitExecs3m = healthyExecs + blackholeExecs + offlineExecs;
+    const hcMachineLs3m = rt.metrics.hcCalls;
+    mounted.view.close?.(mounted.cx);
+    rt.clearTimersAndWatches();
+
+    spacesMetrics = {
+      healthy_spaces_total: HEALTHY_MACHINES * SPACES_PER_HEALTHY,
+      healthy_spaces_resolved: healthyResolved.size,
+      healthy_all_resolved_ms: healthyAllResolvedAt ?? 180_000,
+      remote_git_execs_3min: totalRemoteGitExecs3m,
+      healthy_git_execs_3min: healthyExecs,
+      blackhole_git_execs_3min: blackholeExecs,
+      offline_git_execs_3min: offlineExecs,
+      hc_machine_ls_3min: hcMachineLs3m,
+    };
+  }
+
+  // --- Sub-test B: code-search-files opening 3 remote files in same repo over 80ms RTT ---
+  let editorMetrics;
+  {
+    const rt = new HerdrBenchRuntime();
+    setActiveRuntime(rt);
+    globalThis[Symbol.for('herdr.filesGitRemote.v2')]?.clear?.();
+    globalThis[Symbol.for('herdr.filesGitDir.v1')]?.clear?.();
+    globalThis[Symbol.for('herdr.filesGitReview.v1')]?.clear?.();
+    globalThis[Symbol.for('herdr.codeEditor.claimedPanes.v2')]?.clear?.();
+    globalThis[Symbol.for('herdr.codeEditor.tabSessions.v1')]?.clear?.();
+    globalThis[Symbol.for('herdr.codeEditor.spaceSessions.v1')]?.clear?.();
+
+    rt.state.spaces = [{ id: 'ssh-1/sp-0', name: 'repo', folder: '/srv/repo', machine: 'ssh-1', active: true, tabs: [{ id: 'ssh-1/tab-0', active: true }] }];
+    rt.state.panes = [{ pane: 'ssh-1/pane-ed', mod: 'code-search-files', tab: 'ssh-1/tab-0', focused: true, zoomed: false }];
+    rt.state.focused = { space: 'ssh-1/sp-0', tab: 'ssh-1/tab-0', pane: 'ssh-1/pane-ed', terminal: null, cwd: '/srv/repo' };
+
+    const sampleContent = Array.from({ length: 120 }, (_, i) => `export const line_${i} = ${i};`).join('\n') + '\n';
+    const fullPorcelain = Array.from({ length: 120 }, (_, i) =>
+      `${'a'.repeat(40)} ${i + 1} ${i + 1} 1\nauthor Alice\nauthor-time 1760000000\nsummary feat: update handler (!4321)\nfilename f.js\n\texport const line_${i} = ${i};\n`
+    ).join('');
+    const singlePorcelain = `${'a'.repeat(40)} 1 1 1\nauthor Alice\nauthor-time 1760000000\nsummary feat: update handler\nfilename f.js\n\texport const line_0 = 0;\n`;
+
+    let totalRemoteExecs = 0;
+    let eagerFullBlameExecs = 0;
+    let singleBlameExecs = 0;
+    let ancestryPathExecs = 0;
+    let repoMetaExecs = 0;
+
+    rt.readFileHandler = async (filePath, opts) => {
+      if (opts?.on === 'ssh-1') {
+        await rt.virtualDelay(RTT_MS);
+        return sampleContent;
+      }
+      return null;
+    };
+
+    rt.execHandler = async (cmd, args, opts = {}) => {
+      if (!opts?.on) return { code: 0, stdout: '', stderr: '' };
+      totalRemoteExecs++;
+      await rt.virtualDelay(RTT_MS);
+      if (cmd === 'sh') {
+        return { code: 0, stdout: 'OK 1760000000 1760000000 3200 1001\nGIT ref:refs/heads/main:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '' };
+      }
+      if (cmd === 'git') {
+        if (args.includes('blame')) {
+          if (args.includes('-L')) {
+            singleBlameExecs++;
+            return { code: 0, stdout: singlePorcelain, stderr: '' };
+          }
+          eagerFullBlameExecs++;
+          return { code: 0, stdout: fullPorcelain, stderr: '' };
+        }
+        if (args.includes('--ancestry-path')) {
+          ancestryPathExecs++;
+          return { code: 0, stdout: 'Merge branch feat into main\nSee merge request org/repo!4321\x1e', stderr: '' };
+        }
+        if (args.includes('show')) {
+          // Commit body already includes MR reference so ancestry-path should be skippable
+          return { code: 0, stdout: 'feat: update handler\n\nMerge request !4321\n', stderr: '' };
+        }
+        if (args.includes('remote')) {
+          repoMetaExecs++;
+          return { code: 0, stdout: 'git@example.com:org/repo.git\n', stderr: '' };
+        }
+        if (args.includes('rev-parse')) {
+          repoMetaExecs++;
+          return { code: 0, stdout: '/srv/repo/.git\n/srv/repo/.git\n', stderr: '' };
+        }
+        if (args.includes('log')) {
+          // Subject has no MR number -> triggers scheduleReviewLookup (where git show DOES have !4321)
+          return { code: 0, stdout: `${'b'.repeat(40)}\x1fAlice\x1f2 hours ago\x1ffeat: update handler\n`, stderr: '' };
+        }
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const editorMod = await loadMod('code-search-files');
+    const files = ['/srv/repo/src/a.js', '/srv/repo/src/sub/b.js', '/srv/repo/src/deep/c.js'];
+    const mounted = mountView(rt, editorMod.default, {
+      pane: 'ssh-1/pane-ed',
+      initialRequest: { id: 'req-1', path: files[0], cwd: '/srv/repo', on: 'ssh-1', space: 'ssh-1/sp-0', tab: 'ssh-1/tab-0', showTree: false },
+    }, 'editor-s13');
+    await rt.advanceTime(600);
+    mounted.view.openBuffer({ id: 'req-2', path: files[1], cwd: '/srv/repo', on: 'ssh-1', space: 'ssh-1/sp-0', tab: 'ssh-1/tab-0' }, mounted.cx);
+    await rt.advanceTime(600);
+    mounted.view.openBuffer({ id: 'req-3', path: files[2], cwd: '/srv/repo', on: 'ssh-1', space: 'ssh-1/sp-0', tab: 'ssh-1/tab-0' }, mounted.cx);
+    await rt.advanceTime(600);
+
+    await mounted.view.close?.(mounted.cx);
+    rt.clearTimersAndWatches();
+
+    editorMetrics = {
+      files_opened: files.length,
+      total_remote_execs: totalRemoteExecs,
+      eager_full_blame_execs: eagerFullBlameExecs,
+      single_line_blame_execs: singleBlameExecs,
+      ancestry_path_execs: ancestryPathExecs,
+      repo_meta_execs: repoMetaExecs,
+    };
+  }
+
+  // --- Sub-test C: git-changes browsing 6 changed files x 3 passes over 80ms RTT ---
+  let gitChangesMetrics;
+  {
+    const rt = new HerdrBenchRuntime();
+    setActiveRuntime(rt);
+    rt.state.spaces = [{ id: 'ssh-1/sp-0', name: 'repo', folder: '/srv/repo', machine: 'ssh-1', active: true, tabs: [{ id: 'ssh-1/tab-gc', active: true }] }];
+    rt.state.panes = [{ pane: 'ssh-1/pane-gc', mod: 'git-changes', tab: 'ssh-1/tab-gc', focused: true, zoomed: false }];
+    rt.state.focused = { space: 'ssh-1/sp-0', tab: 'ssh-1/tab-gc', pane: 'ssh-1/pane-gc', terminal: null, cwd: '/srv/repo' };
+
+    const changedPaths = Array.from({ length: 6 }, (_, i) => `src/file_${i}.js`);
+    let diffAndLogExecs = 0;
+
+    rt.execHandler = async (cmd, args, opts = {}) => {
+      if (opts?.on) await rt.virtualDelay(RTT_MS);
+      if (cmd !== 'git') return { code: 0, stdout: '', stderr: '' };
+      if (args.includes('rev-parse')) return { code: 0, stdout: '/srv/repo\n', stderr: '' };
+      if (args.includes('branch')) return { code: 0, stdout: 'feat/ssh\n', stderr: '' };
+      if (args.includes('status')) {
+        return { code: 0, stdout: changedPaths.map(p => ` M ${p}\0`).join(''), stderr: '' };
+      }
+      if (args.includes('--numstat')) {
+        return { code: 0, stdout: changedPaths.map(p => `5\t2\t${p}\0`).join(''), stderr: '' };
+      }
+      if (args.includes('diff')) {
+        diffAndLogExecs++;
+        return { code: 0, stdout: 'diff --git a/x b/x\n@@ -1,2 +1,3 @@\n context\n-old\n+new\n', stderr: '' };
+      }
+      if (args.includes('log')) {
+        diffAndLogExecs++;
+        return { code: 0, stdout: 'abc1234\x1fAlice\x1f1h ago\x1ffix\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const gcMod = await loadMod('git-changes');
+    const mounted = mountView(rt, gcMod.default, {
+      target: { root: '/srv/repo', on: 'ssh-1', space: 'ssh-1/sp-0', tab: 'ssh-1/tab-gc' },
+    }, 'gc-s13');
+    await rt.advanceTime(600);
+    const browseStartExecs = diffAndLogExecs;
+    const files = mounted.view.grouped.files;
+    // Browse all 6 files x 3 passes (18 selections)
+    for (let pass = 0; pass < 3; pass++) {
+      for (const f of files) {
+        mounted.view.selectFile(f, mounted.cx);
+        await rt.advanceTime(120);
+      }
+    }
+    const browseExecs = diffAndLogExecs - browseStartExecs;
+    mounted.view.close?.(mounted.cx);
+    rt.clearTimersAndWatches();
+
+    gitChangesMetrics = {
+      selections: files.length * 3,
+      diff_and_log_remote_execs: browseExecs,
+    };
+  }
+
+  // --- Sub-test D: remote-status rapid switching across 6 SSH machines ---
+  let remoteStatusMetrics;
+  {
+    const rt = new HerdrBenchRuntime();
+    setActiveRuntime(rt);
+    const probeOutput = 'CPU 1000 4000\nMEM 1024 4096\nDISK 100 500\n';
+    let rapidSwitchExecs = 0;
+    rt.execHandler = async (cmd, args, opts = {}) => {
+      if (opts?.on) {
+        rapidSwitchExecs++;
+        await rt.virtualDelay(RTT_MS);
+        return { code: 0, stdout: probeOutput, stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const makeSpace = (idx) => ({
+      id: `ssh-${idx}/sp`,
+      name: `sp-${idx}`,
+      folder: '/srv/work',
+      machine: `ssh-${idx}`,
+      active: true,
+      tabs: [{ id: `ssh-${idx}/tab`, active: true }],
+    });
+    rt.state.window = { ...rt.state.window, visible: true, active: true };
+    rt.state.spaces = [makeSpace(1)];
+    rt.state.focused = { space: 'ssh-1/sp', tab: 'ssh-1/tab', pane: null, terminal: null, cwd: '/srv/work' };
+
+    const statusMod = await loadMod('remote-status');
+    const mounted = mountView(rt, statusMod.default, {}, 'remote-status-s13');
+    renderMounted(rt, mounted);
+    await rt.advanceTime(300);
+    rapidSwitchExecs = 0;
+
+    // Rapidly step through ssh-2..ssh-6 (40ms each), then settle on ssh-6 for 400ms
+    for (let m = 2; m <= 6; m++) {
+      const sp = makeSpace(m);
+      rt.state.spaces = [sp];
+      rt.state.focused = { space: sp.id, tab: sp.tabs[0].id, pane: null, terminal: null, cwd: '/srv/work' };
+      renderMounted(rt, mounted);
+      await rt.advanceTime(40);
+    }
+    await rt.advanceTime(400);
+    mounted.view.close?.(mounted.cx);
+    rt.clearTimersAndWatches();
+
+    remoteStatusMetrics = {
+      rapid_switch_probe_execs: rapidSwitchExecs,
+    };
+  }
+
+  return {
+    topology: {
+      healthy_remote_machines: HEALTHY_MACHINES,
+      healthy_remote_spaces: HEALTHY_MACHINES * SPACES_PER_HEALTHY,
+      blackhole_machines: 1,
+      blackhole_spaces: BLACKHOLE_SPACES,
+      offline_machines: 1,
+      simulated_rtt_ms: RTT_MS,
+    },
+    spaces_blackhole_hol: spacesMetrics,
+    editor_remote_open: editorMetrics,
+    git_changes_remote_browsing: gitChangesMetrics,
+    remote_status_rapid_switch: remoteStatusMetrics,
+  };
+});
+
+// ============================================================================
 // Execute selected scenarios
 // ============================================================================
 const results = {};

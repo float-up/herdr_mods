@@ -42,7 +42,7 @@ import {
   parseDotEnv, applyMrBaseUrl, splitFilePath, parseCommitInfo,
   buildLineOffsets, offsetToLine, lineToRange,
   formatRelativeTime, formatIsoDate, parseBlamePorcelain,
-  parseRemoteInfo, buildCommitUrl, extractReviewRef, extractReviewRefFromHistory,
+  parseRemoteInfo, buildCommitUrl, buildReviewUrl, extractReviewRef, extractReviewRefFromHistory,
   buildBlameRows,
 } from './git-info.js';
 import { sessionHistory, HISTORY_CONTEXT, HISTORY_KEYS } from './history.js';
@@ -179,6 +179,37 @@ function putBounded(map, key, value, limit) {
     if (oldest !== undefined) map.delete(oldest);
   }
   map.set(key, value);
+}
+
+function repoRootFromGitDir(gitDir) {
+  if (typeof gitDir !== 'string' || !gitDir.endsWith('/.git')) return null;
+  const root = gitDir.slice(0, -5);
+  return root || '/';
+}
+
+function lookupDirOrRepoCache(cache, on, dir, knownRepoRoot = null) {
+  const prefix = `${on ?? ''}\0`;
+  const exactKey = `${prefix}${dir}`;
+  if (cache.has(exactKey)) return { hit: true, value: cache.get(exactKey) };
+  if (knownRepoRoot) {
+    const rootKey = `${prefix}${knownRepoRoot}`;
+    if (cache.has(rootKey)) return { hit: true, value: cache.get(rootKey) };
+  }
+  let cur = dir;
+  while (cur && cur !== '/') {
+    const parent = parentDirOf(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+    const key = `${prefix}${cur}`;
+    if (cache.has(key)) {
+      const val = cache.get(key);
+      // Only inherit positive repo-root entries from ancestor directories.
+      if (val && typeof val === 'object' && (val._isRepoRoot || val.repoRoot === cur)) {
+        return { hit: true, value: val };
+      }
+    }
+  }
+  return { hit: false, value: undefined };
 }
 
 function alpha(hex, aa) {
@@ -1437,12 +1468,13 @@ export default class SearchFiles extends View {
         const fileCommitChanged = prevSha !== nextSha || (prevCommit === null && nextCommit !== null);
         if (!buf.dirty) {
           const canFullBlame = this.blameMode
-            || (buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && (buf.text?.length ?? 0) <= MAX_FULL_BLAME_BYTES);
+            || (!buf.on && buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && (buf.text?.length ?? 0) <= MAX_FULL_BLAME_BYTES);
           if (!blameAlreadyTriggered && (forceBlame || fileCommitChanged || (this.blameMode && !buf.blameData))) {
             if (canFullBlame) {
               this.loadFullBlame(buf, serial, cx, true);
             } else {
               buf.blameData = null;
+              buf.blameFallbackSingle = true;
               this.loadSingleLineBlame(buf, buf.cursorLine, serial, cx);
             }
           } else if (blameAlreadyTriggered && buf.blameFallbackSingle && fileCommitChanged) {
@@ -2117,10 +2149,11 @@ export default class SearchFiles extends View {
         buf.nextSyncAt = Date.now() + (buf.on ? REMOTE_SYNC_INTERVAL_MS : LOCAL_WATCH_FALLBACK_INTERVAL_MS);
         buf.nextGitHeadCheckAt = Date.now() + LOCAL_GIT_HEAD_INTERVAL_MS;
         if (buf.target) {
-          const cachedGit = GIT_DIR_CACHE.get(`${buf.on ?? ''}\0${buf.target.dir}`);
-          if (cachedGit) {
-            buf.gitDir = cachedGit.gitDir;
-            buf.gitCommonDir = cachedGit.gitCommonDir;
+          const knownRoot = this.treeContext?.on === buf.on ? this.treeContext?.gitRoot ?? null : null;
+          const cachedGit = lookupDirOrRepoCache(GIT_DIR_CACHE, buf.on, buf.target.dir, knownRoot);
+          if (cachedGit.hit && cachedGit.value) {
+            buf.gitDir = cachedGit.value.gitDir;
+            buf.gitCommonDir = cachedGit.value.gitCommonDir;
             buf.inGitRepo = true;
           }
         }
@@ -2169,7 +2202,11 @@ export default class SearchFiles extends View {
         if (buf.on) this.seedRemoteStatSig(buf, serial, cx);
 
         if (buf.target) {
-          if (this.blameMode || (buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES)) {
+          // For remote SSH files, use lightweight single-line blame by default so opening a file
+          // shows status-bar blame faster without running full-file `git blame --porcelain` over SSH;
+          // entering full Blame mode upgrades on demand.
+          const canEagerFull = !buf.on && buf.lineOffsets.length <= MAX_FULL_BLAME_LINES && text.length <= MAX_FULL_BLAME_BYTES;
+          if (this.blameMode || canEagerFull) {
             this.loadFullBlame(buf, serial, cx, this.blameMode);
           } else {
             buf.blameFallbackSingle = true;
@@ -2241,7 +2278,7 @@ export default class SearchFiles extends View {
       this.recomputeFind(cx, { text: buf.text ?? '', jump: false, skipNotify: true });
     }
     if (this.blameMode) {
-      if (buf.text !== null && buf.blameData && !buf.blameRows.rows.length) {
+      if (buf.text !== null && buf.blameData && !buf.blameFallbackSingle && !buf.blameRows.rows.length) {
         buf.blameRows = buildBlameRows(buf.text, buf.blameData);
         buf.blameRevision++;
       } else if (buf.target && (!buf.blameData || buf.blameFallbackSingle)) {
@@ -2359,7 +2396,10 @@ export default class SearchFiles extends View {
       try {
         const mrBaseUrl = await this.readMrBaseUrl();
         if (serial !== buf.serial || !this.buffers.includes(buf)) return;
-        let rawInfo = REMOTE_CACHE.has(cacheKey) ? REMOTE_CACHE.get(cacheKey) : undefined;
+        const treeGitRoot = this.treeContext?.on === buf.on ? this.treeContext?.gitRoot ?? null : null;
+        const knownRepoRoot = repoRootFromGitDir(buf.gitDir) ?? treeGitRoot;
+        const cached = lookupDirOrRepoCache(REMOTE_CACHE, buf.on, buf.target.dir, knownRepoRoot);
+        let rawInfo = cached.hit ? cached.value : undefined;
         if (rawInfo === undefined) {
           let res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', 'origin'],
             { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
@@ -2376,6 +2416,10 @@ export default class SearchFiles extends View {
           if (serial !== buf.serial || !this.buffers.includes(buf)) return;
           rawInfo = res?.code === 0 ? parseRemoteInfo(res.stdout) : null;
           putBounded(REMOTE_CACHE, cacheKey, rawInfo, 64);
+          const resolvedRoot = repoRootFromGitDir(buf.gitDir) ?? treeGitRoot;
+          if (rawInfo && resolvedRoot) {
+            putBounded(REMOTE_CACHE, `${buf.on ?? ''}\0${resolvedRoot}`, { ...rawInfo, _isRepoRoot: true, repoRoot: resolvedRoot }, 64);
+          }
         }
         const info = applyMrBaseUrl(rawInfo, mrBaseUrl);
         buf.remoteInfo = info;
@@ -2390,13 +2434,25 @@ export default class SearchFiles extends View {
     const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}`;
     cx.spawn(async () => {
       try {
-        let info = GIT_DIR_CACHE.has(cacheKey) ? GIT_DIR_CACHE.get(cacheKey) : undefined;
+        const treeGitRoot = this.treeContext?.on === buf.on ? this.treeContext?.gitRoot ?? null : null;
+        const cached = lookupDirOrRepoCache(GIT_DIR_CACHE, buf.on, buf.target.dir, treeGitRoot);
+        let info = cached.hit ? cached.value : undefined;
         if (info === undefined) {
           const res = await exec('git', [...GIT_READ_FLAGS, 'rev-parse', '--git-dir', '--git-common-dir'],
             { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
           if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
           info = res?.code === 0 ? parseGitDirOutput(res.stdout, buf.target.dir) : null;
+          const repoRoot = info ? repoRootFromGitDir(info.gitDir) : null;
+          if (info && repoRoot) info = { ...info, repoRoot };
           putBounded(GIT_DIR_CACHE, cacheKey, info, 64);
+          if (info && repoRoot) {
+            putBounded(GIT_DIR_CACHE, `${buf.on ?? ''}\0${repoRoot}`, { ...info, _isRepoRoot: true, repoRoot }, 64);
+            // If loadRemoteInfo finished first for this subdir, promote its cache entry to repoRoot too.
+            const dirRemote = REMOTE_CACHE.get(cacheKey);
+            if (dirRemote && !REMOTE_CACHE.has(`${buf.on ?? ''}\0${repoRoot}`)) {
+              putBounded(REMOTE_CACHE, `${buf.on ?? ''}\0${repoRoot}`, { ...dirRemote, _isRepoRoot: true, repoRoot }, 64);
+            }
+          }
         }
         if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || !info) return;
         buf.gitDir = info.gitDir;
@@ -2500,7 +2556,8 @@ export default class SearchFiles extends View {
       buf.reviewLoading = false;
       return;
     }
-    const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}\0${sha}`;
+    const repoKey = repoRootFromGitDir(buf.gitDir) ?? buf.target.dir;
+    const cacheKey = `${buf.on ?? ''}\0${repoKey}\0${sha}`;
     if (REVIEW_CACHE.has(cacheKey)) {
       const cached = REVIEW_CACHE.get(cacheKey);
       buf.activeReview = cached && !cached.url && buf.remoteInfo?.webBase
@@ -2519,19 +2576,24 @@ export default class SearchFiles extends View {
       if (serial !== buf.serial || !this.buffers.includes(buf)) return;
       cx.spawn(async cx => {
         try {
-          const [showRes, mergeRes] = await Promise.all([
-            exec('git', [...GIT_READ_FLAGS, 'show', '-s', '--format=%B', sha],
-              { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null),
-            exec('git', [...GIT_READ_FLAGS, 'log', '--ancestry-path', '--merges', '--reverse',
-              '-n', '5', '--format=%B%x1e', `${sha}..HEAD`],
-              { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null),
-          ]);
+          // Run cheap `git show` first; skip the heavier `--ancestry-path --merges` graph walk
+          // whenever the commit body already references its MR/PR.
+          const showRes = await exec('git', [...GIT_READ_FLAGS, 'show', '-s', '--format=%B', sha],
+            { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
           if (serial !== buf.serial || !this.buffers.includes(buf)) return;
-          const review = extractReviewRefFromHistory(
-            showRes?.code === 0 ? showRes.stdout : summaryText,
-            mergeRes?.code === 0 ? mergeRes.stdout : '',
-            remote,
-          );
+          const commitBody = showRes?.code === 0 ? showRes.stdout : summaryText;
+          let review = extractReviewRef(commitBody, remote);
+          if (!review) {
+            const mergeRes = await exec('git', [...GIT_READ_FLAGS, 'log', '--ancestry-path', '--merges', '--reverse',
+              '-n', '5', '--format=%B%x1e', `${sha}..HEAD`],
+              { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
+            if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+            review = extractReviewRefFromHistory(
+              commitBody,
+              mergeRes?.code === 0 ? mergeRes.stdout : '',
+              remote,
+            );
+          }
           putBounded(REVIEW_CACHE, cacheKey, review, 400);
           if (buf.activeReviewSha === sha) {
             buf.activeReview = review;
@@ -2601,7 +2663,7 @@ export default class SearchFiles extends View {
     if (this.findOpen) this.closeFind(cx);
     this.blameMode = true;
     this.expandZoomForBlame();
-    if (buf.text !== null && buf.blameData && !buf.blameRows.rows.length) {
+    if (buf.text !== null && buf.blameData && !buf.blameFallbackSingle && !buf.blameRows.rows.length) {
       buf.blameRows = buildBlameRows(buf.text, buf.blameData);
       buf.blameRevision++;
     } else if (!buf.blameData || buf.blameFallbackSingle) {

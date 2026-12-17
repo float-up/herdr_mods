@@ -12,9 +12,9 @@ except ImportError:  # Python < 3.11
     tomllib = None
 
 try:
-    from cli_installer import find_hc, list_connected_remote_machines
+    from cli_installer import DEFAULT_REMOTE_WORKERS, _map_parallel, find_hc, list_connected_remote_machines
 except ImportError:
-    from scripts.cli_installer import find_hc, list_connected_remote_machines
+    from scripts.cli_installer import DEFAULT_REMOTE_WORKERS, _map_parallel, find_hc, list_connected_remote_machines
 
 TABLE_HEADER_RE = re.compile(r"^\s*\[(.+?)\]\s*(?:#.*)?$")
 TUI_HEADER_RE = re.compile(r"^\s*\[tui\]\s*(?:#.*)?$")
@@ -257,9 +257,13 @@ def sync_codex_copy(include_remote=True, remote_targets=None, backup_dir=None, p
         else:
             machines, warn = list_connected_remote_machines(hc_bin=hc_bin)
         if not warn:
-            for machine in machines:
-                result = install_remote_codex_copy(machine, hc_bin=hc_bin)
-                remote_results.append(result)
+            remote_results = _map_parallel(
+                machines,
+                lambda machine: install_remote_codex_copy(machine, hc_bin=hc_bin),
+                max_workers=DEFAULT_REMOTE_WORKERS,
+            )
+            for result in remote_results:
+                machine = result.get("machine")
                 if result["status"] in ("updated", "unchanged"):
                     print_fn(f"Codex copy_on_select ({machine}): ✓ {result['status']}")
                 elif result["status"] == "skipped":
