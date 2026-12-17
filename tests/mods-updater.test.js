@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   DAILY_INTERVAL_MS,
   FAILURE_RETRY_MS,
@@ -163,4 +164,32 @@ test('runOneClickUpdate refuses dirty tracked workspace and runs pull + install 
   const updated = markUpdated(markSkipped(null, '2222'), meta, 9999);
   assert.equal(updated.skippedCommit, null);
   assert.equal(updated.latest.hasUpdate, false);
+});
+
+test('checkForUpdates and runOneClickUpdate handle exec rejection cleanly', async () => {
+  const meta = normalizeMeta({
+    repo_path: '/tmp/missing-repo',
+    commit: '1111111111111111111111111111111111111111',
+    branch: 'main',
+    remote: 'origin',
+  });
+  const failingExec = async () => {
+    throw new Error('spawn ENOENT');
+  };
+
+  const checkRes = await checkForUpdates(meta, failingExec, 12345);
+  assert.equal(checkRes.ok, false);
+  assert.equal(checkRes.reason, 'fetch-failed');
+  assert.match(checkRes.error, /ENOENT/);
+
+  const updateRes = await runOneClickUpdate(meta, failingExec);
+  assert.equal(updateRes.ok, false);
+  assert.match(updateRes.error, /ENOENT/);
+});
+
+test('mods-updater dialog passes live on_click cx to startUpdate and refresh', () => {
+  const src = fs.readFileSync(new URL('../mods/mods-updater/main.js', import.meta.url), 'utf8');
+  assert.match(src, /renderFooter\s*\(\s*t\s*,\s*p\s*\)/);
+  assert.match(src, /btn\('mods-updater-apply'[\s\S]*?\(_e,\s*cx\)\s*=>\s*this\.startUpdate\(cx\)/);
+  assert.match(src, /btn\('mods-updater-recheck'[\s\S]*?\(_e,\s*cx\)\s*=>\s*this\.refresh\(cx,\s*true\)/);
 });
