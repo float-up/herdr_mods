@@ -221,13 +221,15 @@ function makeTextState(kind, rt, opts = {}) {
 function makeScrollHandle(kind, rt) {
   let released = false;
   let off = { x: 0, y: 0 };
+  let lastScrollItem = -1;
   rt._trackHandleCreate(kind);
   return {
     offset() { return { ...off }; },
     content_size() { return { width: 800, height: 2400 }; },
     viewport_size() { return { width: 800, height: 600 }; },
     set_offset(pt) { if (pt) off = { x: pt.x ?? 0, y: pt.y ?? 0 }; },
-    scroll_to_item() {},
+    scroll_to_item(idx) { lastScrollItem = Number(idx); },
+    last_scroll_item() { return lastScrollItem; },
     scroll_to_top() { off = { x: 0, y: 0 }; },
     scroll_to_bottom() {},
     release() {

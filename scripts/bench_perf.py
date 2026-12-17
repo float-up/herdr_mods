@@ -2,8 +2,9 @@
 """Unified CPU & Memory benchmark runner for herdr_mods.
 
 Suites:
-  mods   - Deterministic Node (--expose-gc) real-mod FFI, render, timer, memory & leak suite (S1-S12)
-  worker - Real Python worker.py/rpc.py, SIGTERM orphan check, CLI & remote probe suite (W1-W5)
+  mods   - Deterministic Node (--expose-gc) real-mod FFI, render, timer, memory & leak suite (S1-S13)
+  worker - Real Python worker.py/rpc.py, SIGTERM orphan check, CLI & remote probe suite (W1-W6)
+  ux     - Product UX-First Invariant Gate (tests/ux-invariants.test.js); runs automatically with mods/all
   live   - Non-invasive live Herdr App / herdr-core / footprint / disk telemetry probe
 
 Examples:
@@ -20,10 +21,12 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 BENCH_DIR = Path(__file__).resolve().parent / "bench"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +72,47 @@ def run_mod_suite(filter_str: str = "") -> dict:
         shutil.rmtree(stage_root, ignore_errors=True)
 
 
+def run_ux_gate() -> dict:
+    """Run product UX-first invariants so performance gains cannot come from degrading UX."""
+    ux_test = REPO_ROOT / "tests" / "ux-invariants.test.js"
+    t0 = time.perf_counter()
+    res = subprocess.run(
+        ["node", "--test", "--test-reporter=tap", str(ux_test)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    total = passed = failed = 0
+    failures: list[str] = []
+    for line in (res.stdout or "").splitlines():
+        m_t = re.match(r"^# tests\s+(\d+)$", line.strip())
+        if m_t:
+            total = int(m_t.group(1))
+            continue
+        m_p = re.match(r"^# pass\s+(\d+)$", line.strip())
+        if m_p:
+            passed = int(m_p.group(1))
+            continue
+        m_f = re.match(r"^# fail\s+(\d+)$", line.strip())
+        if m_f:
+            failed = int(m_f.group(1))
+            continue
+        if line.startswith("not ok "):
+            failures.append(line.strip())
+    if res.returncode != 0 and not failures and res.stderr.strip():
+        failures.append(res.stderr.strip().splitlines()[-1])
+    ok = (res.returncode == 0 and failed == 0 and passed > 0)
+    return {
+        "passed": ok,
+        "total": total,
+        "pass": passed,
+        "fail": failed,
+        "wall_ms": wall_ms,
+        "failures": failures,
+    }
+
+
 def _flatten_numeric(obj, prefix="") -> dict[str, float]:
     out: dict[str, float] = {}
     if isinstance(obj, dict):
@@ -88,6 +132,7 @@ def _key_metrics_from_report(report: dict) -> list[tuple[str, str, float | int |
     mods = report.get("mods", {}).get("scenarios", {})
     worker = report.get("worker", {}).get("scenarios", {})
     live = report.get("live", {})
+    ux_gate = report.get("ux_gate", {})
 
     def add(label: str, source: dict, path_str: str):
         cur = source
@@ -97,6 +142,10 @@ def _key_metrics_from_report(report: dict) -> list[tuple[str, str, float | int |
             cur = cur[part]
         if isinstance(cur, (int, float, bool)):
             rows.append((label, path_str, cur))
+
+    if ux_gate:
+        add("UX Gate: all invariants pass", ux_gate, "passed")
+        add("UX Gate: invariant failures (must be 0)", ux_gate, "fail")
 
     if live.get("available") and "herdr_app" in live:
         add("Live Herdr avg CPU (%)", live, "herdr_app.avg_cpu_pct")
@@ -184,6 +233,10 @@ def print_summary(report: dict):
     meta = report.get("meta", {})
     print(f"# Herdr Mods CPU & Memory Benchmark")
     print(f"- Timestamp: {meta.get('timestamp')} | Host: {meta.get('platform')} | Git: {meta.get('git', {}).get('branch')}@{meta.get('git', {}).get('commit')}")
+    if "ux_gate" in report:
+        ug = report["ux_gate"]
+        status_label = "PASS" if ug.get("passed") else "FAIL"
+        print(f"- UX Gate: {status_label} ({ug.get('pass', 0)}/{ug.get('total', 0)} invariants, {ug.get('wall_ms')} ms)")
     if "mods" in report:
         m = report["mods"]
         print(f"- Mod suite: {len(m.get('scenarios', {}))} scenarios ({m.get('total_wall_ms')} ms), Node {m.get('node_version')}, gc_exposed={m.get('gc_exposed')}, errors={len(m.get('errors', {}))}")
@@ -202,6 +255,10 @@ def print_summary(report: dict):
         fmt = ("YES (1)" if val else "NO (0)") if isinstance(val, bool) else str(val)
         print(f"| {label} | {fmt} |")
 
+    if "ux_gate" in report and not report["ux_gate"].get("passed", False):
+        print("\n[UX GATE FAILED — performance gains MUST NOT degrade UX invariants]")
+        for item in report["ux_gate"].get("failures") or []:
+            print(f"  - {item}")
     for suite_name in ("mods", "worker"):
         errs = report.get(suite_name, {}).get("errors") or {}
         if errs:
@@ -235,9 +292,10 @@ def compare_reports(before_path: Path, after_path: Path):
 
 def main():
     parser = argparse.ArgumentParser(description="Herdr Mods CPU & Memory benchmark suite")
-    parser.add_argument("--suite", default="mods,worker", help="Comma-separated: mods,worker,live,all")
+    parser.add_argument("--suite", default="mods,worker", help="Comma-separated: mods,worker,ux,live,all")
     parser.add_argument("--live-secs", type=float, default=10.0, help="Live Herdr sampling duration (s)")
     parser.add_argument("--filter", default="", help="Substring filter for scenario IDs/titles")
+    parser.add_argument("--skip-ux-gate", action="store_true", help="Skip the automatic UX invariant gate (diagnostic use only)")
     parser.add_argument("--save", help="Write full JSON benchmark report to this path")
     parser.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"), help="Compare two saved JSON reports")
     parser.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
@@ -249,7 +307,9 @@ def main():
 
     suites = set(s.strip().lower() for s in args.suite.split(",") if s.strip())
     if "all" in suites:
-        suites = {"live", "mods", "worker"}
+        suites = {"live", "mods", "worker", "ux"}
+    if "mods" in suites and not args.skip_ux_gate:
+        suites.add("ux")
 
     report = {
         "meta": {
@@ -259,6 +319,8 @@ def main():
         }
     }
 
+    if "ux" in suites:
+        report["ux_gate"] = run_ux_gate()
     if "live" in suites:
         report["live"] = run_live_probe(duration_s=args.live_secs)
     if "mods" in suites:
@@ -279,7 +341,7 @@ def main():
     has_err = any(
         bool(report.get(s, {}).get("errors"))
         for s in ("mods", "worker")
-    )
+    ) or (report.get("ux_gate") is not None and not report["ux_gate"].get("passed", False))
     if has_err:
         sys.exit(1)
 

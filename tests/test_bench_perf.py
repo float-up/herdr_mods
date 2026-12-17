@@ -30,9 +30,13 @@ class BenchPerfSuiteTests(unittest.TestCase):
                 check=True,
             )
             self.assertIn("S11 ScratchClose", res.stdout)
+            self.assertIn("UX Gate: PASS", res.stdout)
             data = json.loads(p1.read_text(encoding="utf-8"))
             self.assertEqual(data["mods"]["errors"], {})
             self.assertIn("S11_scratch_hotpath_ffi", data["mods"]["scenarios"])
+            self.assertTrue(data["ux_gate"]["passed"])
+            self.assertEqual(data["ux_gate"]["fail"], 0)
+            self.assertGreaterEqual(data["ux_gate"]["pass"], 11)
 
             # Mutate metrics in both snapshots so --compare always verifies an exact -100.0% delta
             before_snap = json.loads(p1.read_text(encoding="utf-8"))
