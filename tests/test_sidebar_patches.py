@@ -51,6 +51,10 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("this.inFlightByMachine", patched)
         self.assertIn("150000", patched)
         self.assertIn("45000", patched)
+        self.assertIn("machine-reconnect-", patched)
+        self.assertIn("machines-reconnect-all", patched)
+        self.assertIn("dialMachine(", patched)
+        self.assertIn("dialAllOffline(", patched)
 
     def test_patch_agents_adds_space_group_dividers_and_aligns_font_size(self):
         upstream = HERDR_HOME / "mods/session-agents/upstream.js"
@@ -172,6 +176,8 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn("renderShortcutsDialog", patched)
         self.assertIn('const machineAliases = shared("machine.aliases");', patched)
         self.assertIn("machineDisplayName(space?.machine, machineAliases)", patched)
+        self.assertIn("status-machine-reconnect", patched)
+        self.assertIn("dialActiveMachine(", patched)
         self.assertNotIn("const list = agents();", patched)
 
     def test_patch_tabs_snapshots_panes_once_per_render(self):
@@ -213,6 +219,9 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn("timeout: 5000", patched_spaces)
         self.assertIn("this.machineBackoff", patched_spaces)
         self.assertIn("this.inFlightByMachine", patched_spaces)
+        self.assertIn("machine-reconnect-", patched_spaces)
+        self.assertIn("dialMachine(", patched_spaces)
+        self.assertIn("machines-reconnect-all", patched_main)
         self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, g => g.space)", patched_agents)
         self.assertIn("finishGroupDrag", patched_agents)
         self.assertIn('localStorage.getItem("agents.folded")', patched_agents)

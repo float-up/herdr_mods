@@ -7,12 +7,13 @@ def patch_spaces(source):
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
         'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         'import { MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, applyOrder, machineOrderKey, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
+        'import { MACHINE_RECONNECT_SHARED_KEY, canQuickReconnect, getMachineReconnectState, listReconnectableMachines, mergeMachineUpdate, reconnectMachineNow, shortenReconnectReason } from "./machine-reconnect.js";\n'
         + source
     )
     edits = [
         (
             'import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";',
-            'import { spaces, machines, panes, run, openOverlay, props, checking, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";',
+            'import { spaces, machines, panes, run, openOverlay, props, checking, exec, hc, theme, shared, setShared, watchFolder, window, layout, notify, settings } from "herdr";',
         ),
         (
             '  init(_props, cx) {\n',
@@ -30,6 +31,8 @@ def patch_spaces(source):
     this._checkTimer = null;
     this._machineTimer = null;
     this._lastMachinesSig = null;
+    this._lastReconnectSeq = 0;
+    this._dialingLocal = new Set();
     this.inFlightKeys = new Set();
     this.inFlightByMachine = new Map();
     this.machineBackoff = new Map();
@@ -56,7 +59,8 @@ def patch_spaces(source):
         const ms = machines();
         const hasLoading = ms.some((m) => m.layout === "loading");
         const hasNeedsLogin = (this.machines ?? []).some((m) => m.state === "needs_login");
-        return (hasPendingReconnect || hasLoading || hasNeedsLogin) ? 15000 : 45000;
+        const hasOffline = (this.machines ?? []).some((m) => m.state === "unreachable" || m.state === "connecting");
+        return (hasPendingReconnect || hasLoading || hasNeedsLogin || hasOffline) ? 15000 : 45000;
       };
       const tickMachines = (cx) => {
         this._machineTimer = null;
@@ -223,6 +227,91 @@ function place(s, ps) {
       } catch {}
       this.machinesInFlight = false;
       if (changed) cx.notify();
+    });
+  }
+
+  dialMachine(name, cx, { silent = false } = {}) {
+    if (!name || this._dialingLocal?.has(name)) return;
+    const aliases = readMachineAliases();
+    const displayName = machineDisplayName(name, aliases);
+    this._dialingLocal ??= new Set();
+    this._dialingLocal.add(name);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await reconnectMachineNow(name, {
+          execFn: exec,
+          coreBin: typeof settings()?.core === "string" ? settings().core : "",
+          readShared: shared,
+          writeShared: setShared,
+          notifyFn: notify,
+          displayName,
+          silent,
+        });
+        if (res?.machine) {
+          this.machines = mergeMachineUpdate(this.machines, res.machine);
+          this.machinesLoaded = true;
+        }
+        if (res?.ok) {
+          this.machineBackoff?.delete(name);
+        }
+      } finally {
+        this._dialingLocal.delete(name);
+        this.refreshMachines(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  dialAllOffline(names, cx) {
+    this._dialingLocal ??= new Set();
+    const targets = (names ?? []).filter((n) => n && !this._dialingLocal.has(n));
+    if (!targets.length) return;
+    const aliases = readMachineAliases();
+    for (const name of targets) this._dialingLocal.add(name);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let okCount = 0;
+      let failCount = 0;
+      try {
+        await Promise.all(targets.map(async (name) => {
+          try {
+            const res = await reconnectMachineNow(name, {
+              execFn: exec,
+              coreBin: typeof settings()?.core === "string" ? settings().core : "",
+              readShared: shared,
+              writeShared: setShared,
+              displayName: machineDisplayName(name, aliases),
+              silent: true,
+            });
+            if (res?.machine) {
+              this.machines = mergeMachineUpdate(this.machines, res.machine);
+              this.machinesLoaded = true;
+            }
+            if (res?.ok) {
+              okCount++;
+              this.machineBackoff?.delete(name);
+            } else if (!res?.deduplicated) {
+              failCount++;
+            }
+          } finally {
+            this._dialingLocal.delete(name);
+          }
+        }));
+        if (okCount + failCount > 0) {
+          try {
+            notify({
+              title: failCount === 0 ? `已重连全部 ${okCount} 台远端机器` : `重连完成：${okCount} 台成功，${failCount} 台仍不可达`,
+              body: failCount === 0 ? "SSH 空间连接已恢复" : "可点击单台机器旁的「重试」再次发起重连",
+              level: failCount === 0 ? "success" : "warning",
+              timeout: failCount === 0 ? 2500 : 4500,
+            });
+          } catch {}
+        }
+      } finally {
+        this.refreshMachines(cx);
+        cx.notify();
+      }
     });
   }''',
         ),
@@ -606,12 +695,27 @@ function place(s, ps) {
     this.finishMachineDrag = finishMachineDrag;
     this.machineDividers = Math.max(0, machineNames.length - 1);
     const aliases = readMachineAliases();
+    const reconnectStore = shared(MACHINE_RECONNECT_SHARED_KEY);
+    const layoutByName = new Map(ms.map((k) => [k.name ?? null, k.layout]));
     return machineNames.flatMap((m, machineIndex) => {
       const machineKey = machineOrderKey(m);''',
         ),
         (
             'const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();',
             'const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(12.5).flex_none();',
+        ),
+        (
+            'const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);',
+            '''const layoutState = layoutByName.get(m) ?? null;
+      const rState = m ? getMachineReconnectState(reconnectStore, m) : null;
+      const dialing = Boolean(m && (this._dialingLocal?.has(m) || rState?.busy));
+      const quickReconnect = Boolean(m && (dialing || canQuickReconnect(m, machine, layoutState)));
+      const effectiveConnected = !m || (connected && layoutState !== "unavailable" && !dialing);
+      const rawStateLabel = (machine?.state ?? (layoutState === "unavailable" ? "unreachable" : "asleep")).replace(/_/g, " ");
+      const reconnectErr = !dialing && rState?.error ? shortenReconnectReason(rState.error, 120) : null;
+      const reconnectWhy = machine?.why ? shortenReconnectReason(machine.why, 120) : null;
+      const dotColor = effectiveConnected ? t.ansi2 : dialing ? t.accent : (rebuilt || login || quickReconnect) ? t.blocked : t.dim;
+      const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(dotColor);''',
         ),
         (
             '''      const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
@@ -628,9 +732,18 @@ function place(s, ps) {
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))''',
             '''      const displayName = machineDisplayName(m, aliases);
       const tooltipName = machineTooltipName(m, aliases);
+      const reconnectTooltip = dialing
+        ? `正在立即重连 ${displayName}…`
+        : reconnectErr
+          ? `上次重连失败：${reconnectErr} · 点击重试`
+          : machine?.state === "connecting"
+            ? "正在连接（网络切换后可能阻塞）· 点击立即重新拨号"
+            : reconnectWhy
+              ? `当前状态：${rawStateLabel}（${reconnectWhy}）· 点击立即重连`
+              : `当前状态：${rawStateLabel} · 点击立即重连`;
       const head = h_flex().relative().id(`machine-${m ?? "local"}`).h(24).flex_none().px(collapsed ? 0 : 6).gap(6).items_center().rounded(6).text_size(11.5).text_color(t.dim)
-        .when(collapsed, el => el.w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${tooltipName} needs a login: run ${login}. Click for Copy.` : m ? `${tooltipName} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : tooltipName))
-        .when(!collapsed, el => el.tooltip(`${tooltipName} · 拖动排序 · 右键设置别名`))
+        .when(collapsed, el => el.w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${tooltipName} needs a login: run ${login}. Click for Copy.` : m ? `${tooltipName} · ${effectiveConnected ? "connected" : rawStateLabel} · 右键重连/设别名` : tooltipName))
+        .when(!collapsed, el => el.tooltip(m ? `${tooltipName} · 拖动排序 · 右键重连/设别名` : `${tooltipName} · 拖动排序 · 右键设置别名`))
         .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.muted))
         .when(!collapsed && this.dragMachine === machineKey && this.dragMachineOver !== machineKey, el => el.opacity(0.5))
         .when(!collapsed && this.dragMachine !== null && this.dragMachineOver === machineKey && this.dragMachine !== machineKey && dragFromMachineIdx >= 0, el => el.child(
@@ -668,7 +781,7 @@ function place(s, ps) {
               cx.notify();
             }
           }))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "compact-spaces", kind: "dialog", width: 400, height: 186, props: { renameMachineDialog: true, machine: m ?? null } }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "compact-spaces", kind: "dialog", width: 400, height: 186, props: { renameMachineDialog: true, machine: m ?? null, iconMod: "compact-spaces" } }); })
         .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
           .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -680,15 +793,32 @@ function place(s, ps) {
             '.when(!collapsed, el => el.child(div().flex_1().truncate().child(displayName))',
         ),
         (
+            '          .when(!connected && !rebuilt && !login, el => el.child(div().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " "))))',
+            '''          .when(quickReconnect, el => el.child(
+            h_flex().id(`machine-reconnect-${m}`).h(18).px(6).gap(3.5).flex_none().items_center().rounded(5)
+              .bg(t.raised).border_1().border_color(dialing ? t.accent : (reconnectErr ? t.blocked : t.border))
+              .text_size(10.5).font_medium()
+              .text_color(dialing ? t.accent : (reconnectErr ? t.blocked : t.foreground))
+              .when(!dialing, b => b.cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent)))
+              .tooltip(reconnectTooltip)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); if (!dialing) this.dialMachine(m, cx); })
+              .child(dialing || machine?.state === "connecting"
+                ? svg("mods/workspace-chrome/spinner.svg").size(10.5).flex_none().text_color(dialing ? t.accent : t.blocked).spin(900)
+                : svg("mods/compact-spaces/reconnect.svg").size(10.5).flex_none())
+              .child(dialing ? "重连中" : (reconnectErr ? "重试" : "重连"))))''',
+        ),
+        (
             '''          .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));''',
-            '''          .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+            '''          .when(effectiveConnected, el => el.child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(4).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child(svg("mods/workspace-chrome/plus.svg").size(11))))
-          .child(div().size(5.5).rounded_full().flex_none().opacity(connected ? 0.85 : 0.5).bg(connected ? t.ansi2 : t.dim))
+          .child(div().size(5.5).rounded_full().flex_none().opacity(effectiveConnected || dialing ? 0.9 : 0.8).bg(dotColor))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));''',
         ),
         (
@@ -872,6 +1002,16 @@ function place(s, ps) {
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
     const ms = machines();
+    const rStore = shared(MACHINE_RECONNECT_SHARED_KEY);
+    if (rStore?.seq && rStore.seq !== this._lastReconnectSeq) {
+      this._lastReconnectSeq = rStore.seq;
+      const lastName = rStore.lastMachine;
+      const lastEntry = lastName ? rStore.machines?.[lastName] : null;
+      if (lastName && lastEntry && !lastEntry.busy) {
+        if (lastEntry.state === "connected") this.machineBackoff?.delete(lastName);
+        if (!checking()) this.refreshMachines(cx);
+      }
+    }
     const existingColors = shared("space.colors") ?? {};
     const ids = new Set(sp.map(p => p.id));
     const canPrune = sp.length > 0 && this.machinesLoaded && ms.length > 0 && ms.every(m => m.layout === "ready");
@@ -902,6 +1042,9 @@ function place(s, ps) {
       setShared("space.colors", kept);
     }
     const list = this.grouped(t, collapsed, sp, ms);
+    const offlineMachines = listReconnectableMachines(this.machines, ms, sp.map((s) => s.machine).filter(Boolean));
+    const headerAliases = offlineMachines.length ? readMachineAliases() : null;
+    const anyOfflineDialing = offlineMachines.some((name) => this._dialingLocal?.has(name) || getMachineReconnectState(rStore, name)?.busy);
     const targetPx = compactSpacesHeight(list.length, collapsed, this.machineDividers ?? 0);
     const currentSpacesPx = find(root, "spaces")?.size?.px;
     if (this.lastAutoPx !== targetPx || typeof currentSpacesPx !== "number") {
@@ -921,8 +1064,20 @@ function place(s, ps) {
       .child(h_flex().h(28).pl(12).pr(8).items_center().justify_between().text_size(11.5).font_semibold().text_color(t.muted)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child("SPACES"))
-        .child(div().id("space-new").size(22).flex_none().flex().items_center().justify_center().rounded(5).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(13))))
+        .child(h_flex().gap(2).items_center().flex_none()
+          .when(!collapsed && offlineMachines.length > 0, el => el.child(
+            div().id("machines-reconnect-all").size(22).flex_none().flex().items_center().justify_center().rounded(5)
+              .text_color(anyOfflineDialing ? t.accent : t.blocked)
+              .when(!anyOfflineDialing, b => b.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)))
+              .tooltip(anyOfflineDialing
+                ? "正在重连离线远端机器…"
+                : `立即重连全部离线机器（${offlineMachines.length} 台：${offlineMachines.map((name) => machineDisplayName(name, headerAliases)).join("、")}）`)
+              .on_click((_e, cx) => { if (!anyOfflineDialing) this.dialAllOffline(offlineMachines, cx); })
+              .child(anyOfflineDialing
+                ? svg("mods/workspace-chrome/spinner.svg").size(12.5).spin(900)
+                : svg("mods/compact-spaces/reconnect.svg").size(12.5))))
+          .child(div().id("space-new").size(22).flex_none().flex().items_center().justify_center().rounded(5).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(13)))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(8).overflow_y_scrollbar()''',
         ),
         (
