@@ -379,7 +379,7 @@ elif not (spaces_mod / '.herdr-code-search-owned').exists():
 else:
     backup_mod_dir(spaces_mod, backup / 'compact-spaces')
 patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
-for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'group-order.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg'):
+for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg', 'reconnect.svg'):
     shutil.copy2(source.parent / 'compact-spaces' / name, spaces_mod / name)
 (spaces_mod / 'main.js').write_text(patched_spaces)
 subprocess.run(['herdr-app', 'check', str(spaces_mod)], check=True)
@@ -453,7 +453,8 @@ else:
 patched_status = patch_status((status_mod / 'upstream.js').read_text())
 for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg', 'update.svg'):
     shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
-shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', status_mod / 'machine-aliases.js')
+for name in ('machine-aliases.js', 'machine-reconnect.js', 'reconnect.svg'):
+    shutil.copy2(source.parent / 'compact-spaces' / name, status_mod / name)
 (status_mod / 'main.js').write_text(patched_status)
 subprocess.run(['herdr-app', 'check', str(status_mod)], check=True)
 
@@ -468,7 +469,7 @@ if (home / 'mods/sheet-side').exists():
         raise SystemExit('sheet-side-aliases name already taken; refusing to overwrite')
     else:
         backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
-    for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'group-order.js'):
+    for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'reconnect.svg'):
         shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
     (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
     (sheet_side_mod / 'spaces.js').write_text(patch_sheet_side_spaces((sheet_side_mod / 'upstream-spaces.js').read_text()))

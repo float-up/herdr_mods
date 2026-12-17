@@ -80,6 +80,7 @@
 - Freehand 图标安装：完整安装或 `python3 scripts/install.py --only freehand` 仅合并本机 Herdr 的程序名称、启动入口及图标，不修改 Freehand 配置、不安装 hook。手动通知仅上报 `idle` 以识别 Agent 身份，不跟踪工作中/完成状态。
 - 克隆官方 `agents` 模块，保留状态、优先级/分组排序、pin、键盘导航与子 agent 树；侧边栏条目与子 agent 采用更紧凑的 11px 字号。
 - **侧栏分组拖拽排序**：SPACES 栏目支持直接鼠标拖动不同 machine 标题调整各机器分组的相对顺序（保留折叠、右键设别名与组内 Space 拖拽）；AGENTS 栏目在按 Space 分组（`Grouped by space`）模式下支持鼠标拖动不同 Space 组标题调整分组相对顺序并同步键盘导航顺序，排序持久化保存。
+- **SSH 远端空间一键立即重连**：网络切换（如 Wi-Fi / 有线切换）导致远端机器进入 `unreachable` 或阻塞在 `connecting` 时，无需等待 `herdr-core` 的退避重试周期——SPACES 侧栏每台离线机器标题右侧自动出现 **「重连」** 按钮（`SPACES` 栏顶提供 **重连全部离线机器** 图标按钮），右键机器标题弹窗与底部状态栏（当前远端空间离线时）亦提供 **「立即重连」** 入口；点击后通过 `hc connect` 调用 `herdr-core` 原生 `machine.connect` 立即发起拨号并刷新空间与资源状态（不移除已有机器或终端，`needs_login` 与 `rebuilt` 原有提示流程保持不变）。
 - Codex 等使用自己上报的实时终端标题；agy 使用 hook 提供的明确 conversation ID 读取真实标题（ConversationService，不可用时读取该 ID 对应的 ≤64 KiB `annotations/<id>.pbtxt`）。`report.msg` 是提示词/状态摘要，不作为 agy 会话标题。
 - 标签绑定 conversation ID、终端创建时间与前台进程 PID；切换会话先清空旧标题，延迟 worker 校验身份后才写入；旧版无身份标签不再采信。标题缓存也按会话/进程隔离，避免退出重开或切换后串名。完整标题、space 与主机名放入 tooltip。
 - 未取得有效标题时回退手动标签名或程序名；不按 cwd/最近会话猜测，不扫描聊天记录，不新增后台轮询。hook 不依赖 LS 环境变量必定存在，标题重试在有界后台任务执行。安装后已有空闲会话在下一次 hook 事件刷新，重命名在下一次事件同步。

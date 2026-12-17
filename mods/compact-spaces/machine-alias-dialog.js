@@ -1,6 +1,6 @@
 import { div, svg } from 'gpui-kit';
 import { h_flex, v_flex, Input, InputState } from 'gpui-base';
-import { closeOverlay, setShared, shared } from 'herdr';
+import { closeOverlay, exec, notify, setShared, settings, shared } from 'herdr';
 import {
   MACHINE_ALIASES_SHARED_KEY,
   loadStoredMachineAliases,
@@ -10,6 +10,12 @@ import {
   persistMachineAliases,
   setMachineAlias,
 } from './machine-aliases.js';
+import {
+  MACHINE_RECONNECT_SHARED_KEY,
+  getMachineReconnectState,
+  reconnectMachineNow,
+  shortenReconnectReason,
+} from './machine-reconnect.js';
 
 let aliasesHydrated = false;
 
@@ -44,8 +50,11 @@ export function initMachineAliasDialog(dialogProps, cx) {
   const state = {
     machine,
     rawName,
+    iconMod: dialogProps?.iconMod || 'compact-spaces',
     copyValue: machineCopyValue(machine),
     copied: false,
+    reconnecting: false,
+    reconnectNotice: null,
     currentAlias,
     overlayId,
     handle: cx.focus_handle(),
@@ -65,6 +74,34 @@ export function initMachineAliasDialog(dialogProps, cx) {
   };
   state.cancel = () => {
     closeOverlay(state.overlayId);
+  };
+  state.reconnect = (clickCx) => {
+    if (!state.machine || state.reconnecting) return;
+    state.reconnecting = true;
+    state.reconnectNotice = null;
+    clickCx.notify();
+    clickCx.spawn(async (spawnCx) => {
+      try {
+        const res = await reconnectMachineNow(state.machine, {
+          execFn: exec,
+          coreBin: typeof settings()?.core === 'string' ? settings().core : '',
+          readShared: shared,
+          writeShared: setShared,
+          notifyFn: notify,
+          displayName: state.currentAlias || state.rawName,
+        });
+        if (res?.ok) {
+          state.reconnectNotice = { ok: true, text: '已连接' };
+        } else if (res?.deduplicated) {
+          state.reconnectNotice = { ok: true, text: '重连中' };
+        } else {
+          state.reconnectNotice = { ok: false, text: shortenReconnectReason(res?.why || res?.error || '重连失败', 60) };
+        }
+      } finally {
+        state.reconnecting = false;
+        spawnCx.notify();
+      }
+    });
   };
 
   state.input.on('submit', () => state.submit());
@@ -88,6 +125,8 @@ export function releaseMachineAliasDialog(state) {
 
 export function renderMachineAliasDialog(state, t) {
   const hasAlias = Boolean(state.currentAlias);
+  const rState = state.machine ? getMachineReconnectState(shared(MACHINE_RECONNECT_SHARED_KEY), state.machine) : null;
+  const dialing = Boolean(state.machine && (state.reconnecting || rState?.busy));
   return v_flex()
     .id('machine-alias-dialog')
     .track_focus(state.handle)
@@ -196,15 +235,49 @@ export function renderMachineAliasDialog(state, t) {
         .border_t(1)
         .border_color(t.border)
         .child(
-          div()
-            .id('machine-alias-reset')
-            .px(8)
-            .py(4)
-            .rounded(5)
-            .text_size(12)
-            .text_color(hasAlias ? t.muted : t.dim)
-            .when(hasAlias, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(() => state.reset()))
-            .child('恢复默认'),
+          h_flex()
+            .gap(6)
+            .items_center()
+            .when(Boolean(state.machine), el => el.child(
+              h_flex()
+                .id('machine-alias-reconnect')
+                .px(8)
+                .py(4)
+                .gap(5)
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(dialing ? t.accent : (state.reconnectNotice?.ok === false ? t.blocked : t.border))
+                .bg(t.raised)
+                .text_size(12)
+                .text_color(dialing ? t.accent : (state.reconnectNotice?.ok === true ? t.ansi2 : (state.reconnectNotice?.ok === false ? t.blocked : t.foreground)))
+                .when(!dialing, b => b.cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent)))
+                .tooltip(dialing
+                  ? '正在向该远端机器发起重连…'
+                  : (state.reconnectNotice?.ok === false
+                    ? `上次重连失败：${state.reconnectNotice.text} · 点击重试`
+                    : '立即向该远端机器发起 SSH 重连'))
+                .on_click((_e, cx) => { cx.stop_propagation(); state.reconnect(cx); })
+                .child(dialing
+                  ? svg('mods/workspace-chrome/spinner.svg').size(12).flex_none().spin(900)
+                  : svg(`mods/${state.iconMod}/reconnect.svg`).size(12).flex_none())
+                .child(dialing
+                  ? '重连中…'
+                  : (state.reconnectNotice?.ok === true
+                    ? '已连接'
+                    : (state.reconnectNotice?.ok === false ? '重试重连' : '立即重连'))),
+            ))
+            .child(
+              div()
+                .id('machine-alias-reset')
+                .px(8)
+                .py(4)
+                .rounded(5)
+                .text_size(12)
+                .text_color(hasAlias ? t.muted : t.dim)
+                .when(hasAlias, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(() => state.reset()))
+                .child('恢复默认'),
+            ),
         )
         .child(
           h_flex()

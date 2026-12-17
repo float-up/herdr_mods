@@ -6,6 +6,7 @@ def patch_status(source):
         'import { RemoteMetricsMonitor, renderRemoteMetrics } from "./monitor.js";\n'
         'import { renderShortcutsDialog } from "./shortcuts.js";\n'
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
+        'import { MACHINE_RECONNECT_SHARED_KEY, getMachineReconnectState, reconnectMachineNow, shortenReconnectReason } from "./machine-reconnect.js";\n'
         + source
     )
 
@@ -14,7 +15,7 @@ def patch_status(source):
         raise ValueError('Installed workspace-status version is incompatible (herdr import missing)')
     source = source.replace(
         import_anchor,
-        'import { spaces, agents, theme, run, window, keys, openOverlay, props, shared } from "herdr";\n',
+        'import { spaces, agents, machines, theme, run, window, keys, openOverlay, props, shared, setShared, exec, notify, settings } from "herdr";\n',
         1,
     )
 
@@ -26,7 +27,30 @@ def patch_status(source):
         class_anchor
         + '  init(_props, cx) {\n'
         + '    if (props()?.shortcutsHelp) return;\n'
+        + '    this._dialingMachine = null;\n'
         + '    this.metrics = new RemoteMetricsMonitor(cx);\n'
+        + '  }\n\n'
+        + '  dialActiveMachine(machineName, cx) {\n'
+        + '    if (!machineName || this._dialingMachine === machineName) return;\n'
+        + '    this._dialingMachine = machineName;\n'
+        + '    const displayName = machineDisplayName(machineName, shared("machine.aliases"));\n'
+        + '    cx.notify();\n'
+        + '    cx.spawn(async (cx) => {\n'
+        + '      try {\n'
+        + '        const res = await reconnectMachineNow(machineName, {\n'
+        + '          execFn: exec,\n'
+        + '          coreBin: typeof settings()?.core === "string" ? settings().core : "",\n'
+        + '          readShared: shared,\n'
+        + '          writeShared: setShared,\n'
+        + '          notifyFn: notify,\n'
+        + '          displayName,\n'
+        + '        });\n'
+        + '        if (res?.ok) this.metrics?.refreshNow(cx);\n'
+        + '      } finally {\n'
+        + '        if (this._dialingMachine === machineName) this._dialingMachine = null;\n'
+        + '        cx.notify();\n'
+        + '      }\n'
+        + '    });\n'
         + '  }\n\n'
         + '  close() {\n'
         + '    this.metrics?.stopPolling();\n'
@@ -50,7 +74,11 @@ def patch_status(source):
         space_anchor,
         space_anchor
         + '    this.metrics?.sync(space, cx);\n'
-        + '    const machineAliases = shared("machine.aliases");\n',
+        + '    const machineAliases = shared("machine.aliases");\n'
+        + '    const activeMachineLayout = space?.machine ? (machines().find(m => m.name === space.machine)?.layout ?? null) : null;\n'
+        + '    const activeReconnect = space?.machine ? getMachineReconnectState(shared(MACHINE_RECONNECT_SHARED_KEY), space.machine) : null;\n'
+        + '    const activeDialing = Boolean(space?.machine && (this._dialingMachine === space.machine || activeReconnect?.busy));\n'
+        + '    const showStatusReconnect = Boolean(space?.machine && (activeMachineLayout === "unavailable" || activeDialing));\n',
         1,
     )
 
@@ -81,6 +109,32 @@ def patch_status(source):
     source = source.replace(
         body_anchor,
         '''      .child(label(space?.machine ? "server" : "monitor", machineDisplayName(space?.machine, machineAliases)).tooltip(machineTooltipName(space?.machine, machineAliases)))
+      .when(showStatusReconnect, el => el.child(
+        h_flex()
+          .id("status-machine-reconnect")
+          .h(20)
+          .px(7)
+          .gap(4)
+          .items_center()
+          .rounded(5)
+          .bg(t.raised)
+          .border_1()
+          .border_color(activeDialing ? t.accent : t.blocked)
+          .text_size(11)
+          .font_medium()
+          .text_color(activeDialing ? t.accent : t.blocked)
+          .when(!activeDialing, b => b.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground).border_color(t.accent)))
+          .tooltip(activeDialing
+            ? `正在向 ${machineDisplayName(space.machine, machineAliases)} 发起重连…`
+            : (activeReconnect?.error
+              ? `上次重连失败：${shortenReconnectReason(activeReconnect.error, 120)} · 点击重试`
+              : "当前 SSH 空间离线，点击立即发起重连"))
+          .on_click((_e, cx) => { if (!activeDialing) this.dialActiveMachine(space.machine, cx); })
+          .child(activeDialing
+            ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().spin(900)
+            : svg("mods/remote-status/reconnect.svg").size(11).flex_none())
+          .child(activeDialing ? "重连中…" : "离线 · 重连"),
+      ))
       .when(Boolean(space?.machine), el => el.child(renderRemoteMetrics(this.metrics, space, t, cx)))
       .child(div().flex_1())
       .child(

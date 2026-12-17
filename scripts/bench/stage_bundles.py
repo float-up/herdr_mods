@@ -144,6 +144,8 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
         d.mkdir(parents=True, exist_ok=True)
         shutil.copy2(mods_src / "session-agents" / "names.js", d / "names.js")
         shutil.copy2(mods_src / "compact-spaces" / "machine-aliases.js", d / "machine-aliases.js")
+        shutil.copy2(mods_src / "compact-spaces" / "machine-reconnect.js", d / "machine-reconnect.js")
+        shutil.copy2(mods_src / "compact-spaces" / "reconnect.svg", d / "reconnect.svg")
         shutil.copy2(mods_src / "compact-spaces" / "group-order.js", d / "group-order.js")
         (d / "main.js").write_text(patch_agents(src), encoding="utf-8")
         record("session-agents", d / "main.js", "patched")
@@ -154,7 +156,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
         _copy_files(
             mods_src / "compact-spaces",
             d,
-            ("sizing.js", "machine-aliases.js", "machine-alias-dialog.js", "group-order.js"),
+            ("sizing.js", "machine-aliases.js", "machine-alias-dialog.js", "machine-reconnect.js", "group-order.js", "reconnect.svg"),
         )
         (d / "main.js").write_text(patch_spaces(src), encoding="utf-8")
         record("compact-spaces", d / "main.js", "patched")
@@ -173,6 +175,8 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
         shutil.copy2(mods_src / "session-agents" / "names.js", d / "names.js")
         shutil.copy2(mods_src / "smart-picker" / "tab-label.js", d / "tab-label.js")
         shutil.copy2(mods_src / "compact-spaces" / "machine-aliases.js", d / "machine-aliases.js")
+        shutil.copy2(mods_src / "compact-spaces" / "machine-reconnect.js", d / "machine-reconnect.js")
+        shutil.copy2(mods_src / "compact-spaces" / "reconnect.svg", d / "reconnect.svg")
         (d / "main.js").write_text(patch_picker(src), encoding="utf-8")
         record("smart-picker", d / "main.js", "patched")
 
@@ -206,6 +210,8 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
             ("metrics.js", "monitor.js", "shortcuts-data.js", "shortcuts.js"),
         )
         shutil.copy2(mods_src / "compact-spaces" / "machine-aliases.js", d / "machine-aliases.js")
+        shutil.copy2(mods_src / "compact-spaces" / "machine-reconnect.js", d / "machine-reconnect.js")
+        shutil.copy2(mods_src / "compact-spaces" / "reconnect.svg", d / "reconnect.svg")
         (d / "main.js").write_text(patch_status(src), encoding="utf-8")
         record("remote-status", d / "main.js", "patched")
 
@@ -215,7 +221,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
     sheet_agents = _upstream_source(home, "sheet-side-aliases", "sheet-side", "agents.js", "upstream-agents.js")
     if all(x is not None for x in (sheet_main, sheet_spaces, sheet_menus, sheet_agents)):
         d = stage_root / "sheet-side-aliases"
-        _copy_files(mods_src / "compact-spaces", d, ("machine-aliases.js", "machine-alias-dialog.js", "group-order.js"))
+        _copy_files(mods_src / "compact-spaces", d, ("machine-aliases.js", "machine-alias-dialog.js", "machine-reconnect.js", "group-order.js", "reconnect.svg"))
         sidebar_js = home / "mods" / "sheet-side-aliases" / "sidebar.js"
         if not sidebar_js.is_file():
             sidebar_js = home / "mods" / "sheet-side" / "sidebar.js"
@@ -229,7 +235,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
 
     # Standalone helper dialog
     d = stage_root / "machine-alias-dialog"
-    _copy_files(mods_src / "compact-spaces", d, ("machine-aliases.js", "machine-alias-dialog.js"))
+    _copy_files(mods_src / "compact-spaces", d, ("machine-aliases.js", "machine-alias-dialog.js", "machine-reconnect.js"))
     record("machine-alias-dialog", d / "machine-alias-dialog.js", "source")
 
     return manifest
