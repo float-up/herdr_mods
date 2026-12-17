@@ -16,6 +16,12 @@ const STATE = globalThis[Symbol.for('herdr.scratchTerminal.v2')] ??= {
 };
 if (!('session' in STATE)) STATE.session = null;
 const REGISTRY = STATE.registry;
+const UPDATER_RUNNER_STATE = globalThis[Symbol.for('herdr.modsUpdater.runner.v1')] ??= {
+  active: null,
+  lastClosedAt: 0,
+  lastClosedTerminal: null,
+  lastClosedStatus: null,
+};
 let scratchCloseBoundKeysSig = null;
 
 function ensureScratchCloseKeysBound(cx, bindings) {
@@ -59,6 +65,22 @@ export default class ScratchClose extends View {
     if (justClosedScratch) {
       STATE.lastClosedAt = 0;
       if (selfOverlay) closeOverlay(selfOverlay);
+      return;
+    }
+
+    // Same guard for the embedded mods-updater terminal dialog: never close the user's
+    // underlying tab on Cmd+W; if the update run already finished, clean up the waiting shell.
+    const justClosedUpdater = UPDATER_RUNNER_STATE.lastClosedAt > 0 && Date.now() - UPDATER_RUNNER_STATE.lastClosedAt < 500;
+    if (justClosedUpdater) {
+      const finishedTerm = UPDATER_RUNNER_STATE.lastClosedTerminal;
+      const finishedStatus = UPDATER_RUNNER_STATE.lastClosedStatus;
+      UPDATER_RUNNER_STATE.lastClosedAt = 0;
+      UPDATER_RUNNER_STATE.lastClosedTerminal = null;
+      UPDATER_RUNNER_STATE.lastClosedStatus = null;
+      if (selfOverlay) closeOverlay(selfOverlay);
+      if (finishedTerm && (finishedStatus === 'ok' || finishedStatus === 'error')) {
+        run('terminal.kill', { terminal: finishedTerm });
+      }
       return;
     }
 

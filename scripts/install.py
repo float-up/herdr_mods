@@ -44,6 +44,20 @@ repo_root = Path(__file__).resolve().parents[1]
 BACKUP_IGNORE = shutil.ignore_patterns('gpui-kit.d.ts', 'herdr.d.ts', 'jsconfig.json', '__pycache__', '*.pyc')
 
 
+def copy_if_changed(src, dst):
+    """Copy a file only when destination is missing or differs, avoiding needless mod hot-reloads."""
+    src_path = Path(src)
+    dst_path = Path(dst)
+    if dst_path.exists():
+        try:
+            if dst_path.read_bytes() == src_path.read_bytes():
+                return False
+        except OSError:
+            pass
+    shutil.copy2(src_path, dst_path)
+    return True
+
+
 def backup_mod_dir(src, dst):
     """Copy an installed mod into backup/staging without duplicating huge generated .d.ts files."""
     shutil.copytree(src, dst, ignore=BACKUP_IGNORE)
@@ -260,11 +274,6 @@ if updater_destination.exists():
     if not (updater_destination / '.herdr-code-search-owned').exists():
         raise SystemExit('mods-updater name already taken; refusing to overwrite')
     backup_mod_dir(updater_destination, backup / 'mods-updater')
-updater_destination.mkdir(parents=True, exist_ok=True)
-for name in ('model.js', 'mod.json', 'main.js'):
-    shutil.copy2(updater_source / name, updater_destination / name)
-(updater_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
-subprocess.run(['herdr-app', 'check', str(updater_destination)], check=True)
 
 notes_source = source.parent / 'sticky-notes'
 notes_destination = home / 'mods/sticky-notes'
@@ -650,6 +659,15 @@ sync_all_remote_tools(
     include_remote=not cli_args.skip_remote_cli,
     backup_dir=backup,
 )
+# Install mods-updater last (and only write changed files) so a live one-click update
+# dialog does not reload mid-installation before metadata is updated.
+updater_destination.mkdir(parents=True, exist_ok=True)
+for name in ('model.js', 'mod.json', 'main.js'):
+    copy_if_changed(updater_source / name, updater_destination / name)
+owned_marker = updater_destination / '.herdr-code-search-owned'
+if not owned_marker.exists() or owned_marker.read_text() != 'herdr-code-search\n':
+    owned_marker.write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(updater_destination)], check=True)
 write_install_meta(repo_root, home)
 print("Installed:", destination)
 print("Backup:", backup)

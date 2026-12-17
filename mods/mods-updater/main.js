@@ -1,30 +1,46 @@
-// Update detail & one-click updater dialog for Herdr Mods.
-import { View, div } from 'gpui-kit';
+// Update detail & one-click embedded-terminal updater dialog for Herdr Mods.
+import { View, div, svg } from 'gpui-kit';
 import { h_flex, v_flex } from 'gpui-base';
 import {
   appHome,
   checking,
   closeOverlay,
   exec,
+  hc,
   notify,
+  openOverlay,
   props,
   readTextFile,
+  run,
   setShared,
   shared,
   theme,
 } from 'herdr';
 import {
   MANUAL_REFRESH_STALE_MS,
+  RUN_STATE_REL_PATH,
   UPDATER_STATE_KEY,
   buildManualUpdateCommand,
+  buildUpdateTerminalRunArgs,
   checkForUpdates,
+  checkWorkspaceClean,
+  createRunId,
+  describeRunnerStep,
   markCheckSucceeded,
   markSkipped,
   markUpdated,
   normalizeState,
+  parseRunAddress,
+  parseRunState,
   readInstallMeta,
-  runOneClickUpdate,
 } from './model.js';
+
+const RUNNER_STATE = globalThis[Symbol.for('herdr.modsUpdater.runner.v1')] ??= {
+  active: null,
+  lastClosedAt: 0,
+  lastClosedTerminal: null,
+  lastClosedStatus: null,
+};
 
 function alpha(hex, aa) {
   return typeof hex === 'string' && hex.length === 7 ? hex + aa : hex;
@@ -50,20 +66,59 @@ function palette(t) {
 }
 
 export default class ModsUpdaterDialog extends View {
-  init(_props, cx) {
-    const p = props() ?? {};
+  init(initialProps, cx) {
+    const p = props() ?? initialProps ?? {};
+    this.props = p;
     this.overlayId = p.overlay ?? null;
+    this.mode = p.mode === 'runner' ? 'runner' : 'dialog';
+    this.requestGen = 0;
+    this.copiedCommand = false;
+    this.focusTimer = null;
+    this.pollTimer = null;
+    this.cancelResetTimer = null;
+    this.handle = null;
+
+    if (this.mode === 'runner') {
+      this.terminal = p.terminal ?? null;
+      this.runId = typeof p.runId === 'string' ? p.runId : '';
+      this.statusFile = typeof p.statusFile === 'string' ? p.statusFile : '';
+      this.repoPath = typeof p.repoPath === 'string' ? p.repoPath : '';
+      this.remote = typeof p.remote === 'string' && p.remote ? p.remote : 'origin';
+      this.branch = typeof p.branch === 'string' && p.branch ? p.branch : 'main';
+      this.installedShort = typeof p.installedShort === 'string' ? p.installedShort : '';
+      this.latestShort = typeof p.latestShort === 'string' ? p.latestShort : '';
+      this.updatedShort = '';
+      this.runnerStatus = 'running'; // 'running' | 'ok' | 'error'
+      this.runnerStep = 'starting';
+      this.runnerExitCode = 0;
+      this.pollInFlight = false;
+      this.finalized = false;
+      this.confirmCancel = false;
+      this.userClosed = false;
+
+      RUNNER_STATE.lastClosedAt = 0;
+      RUNNER_STATE.active = {
+        terminal: this.terminal,
+        overlayId: this.overlayId,
+        runId: this.runId,
+        status: this.runnerStatus,
+      };
+
+      if (!checking() && this.statusFile) {
+        this.pollRunState(cx);
+        this.pollTimer = cx.timer.every(250, (tickCx) => this.pollRunState(tickCx));
+      }
+      return;
+    }
+
     this.forceRefresh = Boolean(p.forceRefresh);
     this.meta = null;
     this.info = this.forceRefresh ? null : normalizeState(shared(UPDATER_STATE_KEY)).latest;
     this.phase = this.info ? 'ready' : 'checking'; // 'checking' | 'ready' | 'updating' | 'done' | 'error'
     this.statusText = '正在检查更新…';
     this.error = null;
-    this.copiedCommand = false;
-    this.requestGen = 0;
 
     this.handle = cx.focus_handle();
-    this.focusTimer = null;
     if (!checking()) {
       this.focusTimer = cx.timer.after(15, () => {
         this.focusTimer = null;
@@ -73,18 +128,165 @@ export default class ModsUpdaterDialog extends View {
     }
   }
 
+  stopRunnerPolling() {
+    this.pollTimer?.cancel();
+    this.pollTimer = null;
+  }
+
+  clearCancelTimer() {
+    this.cancelResetTimer?.cancel();
+    this.cancelResetTimer = null;
+  }
+
+  armCancel(cx) {
+    if (this.runnerStatus !== 'running') return;
+    this.confirmCancel = true;
+    this.clearCancelTimer();
+    this.cancelResetTimer = cx.timer.after(4000, (tickCx) => {
+      this.cancelResetTimer = null;
+      if (this.confirmCancel) {
+        this.confirmCancel = false;
+        tickCx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  async finalizeSuccess() {
+    if (this.finalized) return;
+    this.finalized = true;
+    const freshMeta = await readInstallMeta(readTextFile, appHome());
+    const shortCommit = freshMeta?.shortCommit || this.latestShort || '';
+    this.updatedShort = shortCommit;
+    const prevState = normalizeState(shared(UPDATER_STATE_KEY));
+    const alreadyNotified = Boolean(this.runId && prevState.lastCompletedRunId === this.runId);
+    const nextState = markUpdated(prevState, freshMeta, Date.now(), this.runId || null);
+    setShared(UPDATER_STATE_KEY, nextState);
+    if (!alreadyNotified) {
+      notify({
+        title: 'Herdr Mods 已更新',
+        body: shortCommit ? `当前版本 ${shortCommit}` : '已完成重新安装',
+        level: 'success',
+        timeout: 6000,
+      });
+    }
+  }
+
+  async syncFinalResultOnClose() {
+    if (this.finalized || !this.statusFile) return;
+    try {
+      const raw = await readTextFile(this.statusFile);
+      const parsed = parseRunState(raw, this.runId || null);
+      if (parsed?.status === 'ok') {
+        this.runnerStatus = 'ok';
+        this.runnerStep = 'done';
+        RUNNER_STATE.lastClosedStatus = 'ok';
+        await this.finalizeSuccess();
+      } else if (parsed?.status === 'error') {
+        this.runnerStatus = 'error';
+        this.runnerStep = parsed.step || this.runnerStep;
+        this.runnerExitCode = parsed.exitCode || 1;
+        RUNNER_STATE.lastClosedStatus = 'error';
+      }
+    } catch { /* ignore */ }
+  }
+
+  pollRunState(cx) {
+    if (this.mode !== 'runner' || this.pollInFlight || !this.statusFile) return;
+    if (this.runnerStatus === 'ok' || this.runnerStatus === 'error') {
+      this.stopRunnerPolling();
+      return;
+    }
+    this.pollInFlight = true;
+    const gen = this.requestGen;
+    cx.spawn(async (taskCx) => {
+      try {
+        const raw = await readTextFile(this.statusFile);
+        if (gen !== this.requestGen) return;
+        const parsed = parseRunState(raw, this.runId || null);
+        if (!parsed) return;
+
+        const changed = (
+          parsed.status !== this.runnerStatus ||
+          parsed.step !== this.runnerStep ||
+          parsed.exitCode !== this.runnerExitCode
+        );
+        this.runnerStatus = parsed.status;
+        this.runnerStep = parsed.step || this.runnerStep;
+        this.runnerExitCode = parsed.exitCode;
+        if (RUNNER_STATE.active?.runId === this.runId) {
+          RUNNER_STATE.active.status = this.runnerStatus;
+        }
+
+        if (parsed.status === 'ok') {
+          this.stopRunnerPolling();
+          this.clearCancelTimer();
+          this.confirmCancel = false;
+          await this.finalizeSuccess();
+          if (gen !== this.requestGen) return;
+          taskCx.notify();
+          return;
+        }
+        if (parsed.status === 'error') {
+          this.stopRunnerPolling();
+          this.clearCancelTimer();
+          this.confirmCancel = false;
+          taskCx.notify();
+          return;
+        }
+        if (changed) taskCx.notify();
+      } catch {
+        // Status file may not exist yet while shell starts.
+      } finally {
+        this.pollInFlight = false;
+      }
+    });
+  }
+
+  closeRunner({ killTerminal = true } = {}) {
+    if (this.userClosed) return;
+    this.userClosed = true;
+    this.stopRunnerPolling();
+    this.clearCancelTimer();
+    if (RUNNER_STATE.active?.runId === this.runId) {
+      RUNNER_STATE.active = null;
+    }
+    RUNNER_STATE.lastClosedAt = 0;
+    const id = this.overlayId ?? props()?.overlay;
+    if (id) closeOverlay(id);
+    if (killTerminal && this.terminal) {
+      run('terminal.kill', { terminal: this.terminal });
+    }
+  }
+
   dismiss() {
     if (this.phase === 'updating') return;
     const id = this.overlayId ?? props()?.overlay;
     if (id) closeOverlay(id);
   }
 
-  close() {
+  async close() {
     this.requestGen++;
     this.focusTimer?.cancel();
     this.focusTimer = null;
+    this.stopRunnerPolling();
+    this.clearCancelTimer();
     try { this.handle?.release?.(); } catch { /* ignore */ }
     this.handle = null;
+
+    if (this.mode === 'runner') {
+      if (RUNNER_STATE.active?.runId === this.runId) {
+        RUNNER_STATE.active = null;
+      }
+      if (!this.userClosed) {
+        // Record teardown so `scratch-close` (`cmd-w`) never closes the tab underneath.
+        // Never kill a still-running terminal here because mod hot-reload also calls `close()`.
+        RUNNER_STATE.lastClosedAt = Date.now();
+        RUNNER_STATE.lastClosedTerminal = this.terminal;
+        RUNNER_STATE.lastClosedStatus = this.runnerStatus;
+        await this.syncFinalResultOnClose();
+      }
+    }
   }
 
   bootstrap(cx) {
@@ -180,7 +382,7 @@ export default class ModsUpdaterDialog extends View {
     this.phase = 'updating';
     this.error = null;
     this.copiedCommand = false;
-    this.statusText = '正在准备更新…';
+    this.statusText = '正在检查本地仓库状态…';
     cx.notify();
 
     cx.spawn(async (taskCx) => {
@@ -189,35 +391,82 @@ export default class ModsUpdaterDialog extends View {
         if (gen !== this.requestGen) return;
         this.meta = meta;
 
-        const res = await runOneClickUpdate(meta, exec, (msg) => {
-          if (gen !== this.requestGen) return;
-          this.statusText = msg;
-          taskCx.notify();
-        });
+        const cleanRes = await checkWorkspaceClean(meta, exec);
         if (gen !== this.requestGen) return;
-
-        if (!res.ok) {
+        if (!cleanRes.ok) {
           this.phase = 'error';
-          this.error = res.error || '自动更新失败';
+          this.error = cleanRes.error || '无法自动更新';
           taskCx.notify();
           return;
         }
 
-        const freshMeta = await readInstallMeta(readTextFile, appHome());
-        if (gen !== this.requestGen) return;
-        this.meta = freshMeta ?? this.meta;
-        const nextState = markUpdated(shared(UPDATER_STATE_KEY), this.meta, Date.now());
-        setShared(UPDATER_STATE_KEY, nextState);
-        this.info = nextState.latest;
-        this.phase = 'done';
-        this.statusText = '已更新并重新安装完成';
-        notify({
-          title: 'Herdr Mods 已更新',
-          body: this.meta?.shortCommit ? `当前版本 ${this.meta.shortCommit}` : '已完成重新安装',
-          level: 'success',
-          timeout: 6000,
-        });
+        this.statusText = '正在启动更新终端…';
         taskCx.notify();
+
+        const runId = createRunId();
+        const appHomeDir = appHome();
+        const statusFile = `${appHomeDir}/${RUN_STATE_REL_PATH}`;
+        const runArgs = buildUpdateTerminalRunArgs({
+          meta,
+          runId,
+          statusFile,
+          appHomeDir,
+        });
+        const runRes = await hc(runArgs);
+        if (gen !== this.requestGen) return;
+        if (!runRes || runRes.code !== 0) {
+          this.phase = 'error';
+          this.error = (runRes?.stderr || runRes?.stdout || '').trim() || '无法启动更新终端';
+          taskCx.notify();
+          return;
+        }
+
+        const address = parseRunAddress(runRes.stdout);
+        if (!address) {
+          this.phase = 'error';
+          this.error = `未获取到更新终端地址：${String(runRes.stdout || '').trim()}`;
+          taskCx.notify();
+          return;
+        }
+
+        // Close info dialog BEFORE opening the terminal dialog so teardown
+        // does not steal keyboard focus away from the embedded terminal.
+        const selfId = this.overlayId ?? props()?.overlay;
+        if (selfId) closeOverlay(selfId);
+
+        openOverlay({
+          kind: 'dialog',
+          modal: true,
+          width: 0.64,
+          height: 0.58,
+          layout: {
+            type: 'column',
+            children: [
+              {
+                type: 'block',
+                size: { px: 62 },
+                content: {
+                  mod: 'mods-updater',
+                  props: {
+                    mode: 'runner',
+                    terminal: address,
+                    runId,
+                    statusFile,
+                    repoPath: meta.repoPath,
+                    remote: meta.remote,
+                    branch: meta.branch,
+                    installedShort: this.info?.installedShort || meta.shortCommit || '',
+                    latestShort: this.info?.latestShort || '',
+                  },
+                },
+              },
+              {
+                type: 'block',
+                content: { terminal: address },
+              },
+            ],
+          },
+        });
       } catch (err) {
         if (gen !== this.requestGen) return;
         this.phase = 'error';
@@ -227,6 +476,149 @@ export default class ModsUpdaterDialog extends View {
     });
   }
 
+  renderRunnerHeader(t, p) {
+    const desc = describeRunnerStep({
+      status: this.runnerStatus,
+      step: this.runnerStep,
+      exitCode: this.runnerExitCode,
+      remote: this.remote,
+      branch: this.branch,
+      shortCommit: this.updatedShort,
+    });
+    const toneColor = desc.tone === 'green'
+      ? p.green
+      : desc.tone === 'red'
+        ? p.red
+        : p.accent;
+    const versionText = this.installedShort && this.latestShort && this.installedShort !== this.latestShort
+      ? `${this.installedShort} → ${this.latestShort}`
+      : (this.updatedShort || this.latestShort || '');
+    const cmd = buildManualUpdateCommand({ repoPath: this.repoPath });
+
+    const btn = (id, label, style, onClick) =>
+      div()
+        .id(id)
+        .flex_none()
+        .px(10)
+        .py(4)
+        .rounded(5)
+        .text_size(11.5)
+        .font_medium()
+        .cursor_pointer()
+        .bg(
+          style === 'primary'
+            ? p.accent
+            : style === 'danger'
+              ? p.red
+              : t.raised,
+        )
+        .text_color(style === 'primary' || style === 'danger' ? '#ffffff' : t.foreground)
+        .when(style === 'secondary', (el) => el.border(1).border_color(t.border))
+        .hover((s) =>
+          s.bg(
+            style === 'primary'
+              ? alpha(p.accent, 'dd')
+              : style === 'danger'
+                ? alpha(p.red, 'dd')
+                : t.hover,
+          ),
+        )
+        .on_click(onClick)
+        .child(label);
+
+    return v_flex()
+      .id('mods-updater-runner-header')
+      .size_full()
+      .px(14)
+      .py(8)
+      .justify_center()
+      .gap(4)
+      .bg(t.surface)
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .items_center()
+              .gap(8)
+              .child(
+                this.runnerStatus === 'running'
+                  ? svg('mods/workspace-chrome/spinner.svg').size(13).flex_none().spin(900).text_color(toneColor)
+                  : svg('mods/workspace-chrome/terminal.svg').size(13).flex_none().text_color(toneColor),
+              )
+              .child(div().flex_none().text_size(13).font_semibold().text_color(t.foreground).child('Herdr Mods 一键更新'))
+              .child(
+                div()
+                  .flex_none()
+                  .px(7)
+                  .py(1.5)
+                  .rounded(5)
+                  .bg(alpha(toneColor, '22'))
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(toneColor)
+                  .child(desc.badge),
+              )
+              .when(Boolean(versionText), (el) =>
+                el.child(
+                  div()
+                    .min_w(0)
+                    .truncate()
+                    .px(6)
+                    .py(1.5)
+                    .rounded(4)
+                    .bg(t.raised)
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .child(versionText),
+                ),
+              ),
+          )
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .gap(6)
+              .when(this.runnerStatus === 'running' && !this.confirmCancel, (el) =>
+                el.child(btn('mods-updater-abort', '终止', 'secondary', (_e, cx) => this.armCancel(cx))),
+              )
+              .when(this.runnerStatus === 'running' && this.confirmCancel, (el) =>
+                el.child(btn('mods-updater-abort-confirm', '确认终止', 'danger', () => this.closeRunner({ killTerminal: true }))),
+              )
+              .when(this.runnerStatus === 'ok', (el) =>
+                el.child(btn('mods-updater-finish', '完成并关闭', 'primary', () => this.closeRunner({ killTerminal: true }))),
+              )
+              .when(this.runnerStatus === 'error', (el) =>
+                el
+                  .child(
+                    btn('mods-updater-runner-copy', this.copiedCommand ? '已复制' : '复制命令', 'secondary', (_e, cx) => {
+                      cx.write_to_clipboard(cmd);
+                      this.copiedCommand = true;
+                      cx.notify();
+                    }),
+                  )
+                  .child(btn('mods-updater-runner-close', '关闭', 'secondary', () => this.closeRunner({ killTerminal: true }))),
+              ),
+          ),
+      )
+      .child(
+        div()
+          .w_full()
+          .min_w(0)
+          .truncate()
+          .text_size(11)
+          .text_color(this.runnerStatus === 'error' ? p.red : t.muted)
+          .child(desc.detail),
+      );
+  }
+
   renderHeader(t, p) {
     const info = this.info;
     const hasUpdate = Boolean(info?.hasUpdate) && this.phase !== 'done';
@@ -234,7 +626,7 @@ export default class ModsUpdaterDialog extends View {
     if (this.phase === 'done') {
       badge = { text: '已更新', color: p.green };
     } else if (this.phase === 'updating') {
-      badge = { text: '更新中', color: p.accent };
+      badge = { text: '准备中', color: p.accent };
     } else if (this.phase === 'checking') {
       badge = { text: '检查中', color: t.muted };
     } else if (hasUpdate) {
@@ -312,7 +704,7 @@ export default class ModsUpdaterDialog extends View {
         .items_center()
         .gap(8)
         .child(div().text_size(13).font_medium().text_color(t.foreground).child(this.statusText))
-        .child(div().text_size(11).text_color(t.muted).child('请稍候，完成后将自动生效'));
+        .child(div().text_size(11).text_color(t.muted).child('即将打开更新终端实时展示命令输出'));
     }
 
     if (this.phase === 'error') {
@@ -509,6 +901,9 @@ export default class ModsUpdaterDialog extends View {
   render() {
     const t = theme();
     const p = palette(t);
+    if (this.mode === 'runner') {
+      return this.renderRunnerHeader(t, p);
+    }
     return v_flex()
       .id('mods-updater-dialog')
       .size_full()
