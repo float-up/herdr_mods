@@ -167,3 +167,92 @@ test('toggleFlag flips case/word flags, reschedules search and stops propagation
   assert.equal(scheduled, 3);
   assert.equal(stopped, 3);
 });
+
+test('search dialogs fill height on frame 1 via flex_1/size_full without on_size_change fallback jump', () => {
+  const fileSearchSource = readFileSync(new URL('../mods/file-search/main.js', import.meta.url), 'utf8');
+  for (const [name, text] of [['code-search', source], ['file-search', fileSearchSource]]) {
+    assert.ok(!text.includes('on_size_change'), `${name} should not defer list sizing to post-layout on_size_change`);
+    assert.match(text, /flex_1\(\)\.min_h\(0\)\.w_full\(\)\.overflow_hidden\(\)/, `${name} list container must flex-fill on frame 1`);
+    assert.match(text, /v_virtual_list\([\s\S]*?\.size_full\(\)/, `${name} virtual list must fill definite flex container`);
+  }
+});
+
+test('worker/rpc loader caches scripts, skips idle redraw, notifies on error, and guards close()', async () => {
+  let reads = 0, notifies = 0;
+  let failRead = false;
+  let releasePending;
+  const tasks = [];
+  const makeInput = () => ({ value: () => '', on() {}, focus() {}, release() {} });
+  const Native = vm.runInNewContext(source + '\nCodeSearch;', {
+    View: class {}, ...searchTask, groupResults,
+    HISTORY_CONTEXT: 'SearchKeywordHistory || (SearchKeywordHistory > Input)',
+    HISTORY_KEYS: [['up', 'previous'], ['down', 'next']],
+    sessionHistory: () => new SearchHistory(),
+    modProps: () => ({ target: { root: '/repo', on: null } }),
+    spaces: () => [], panes: () => [], focused: () => null, location: () => ({ root: '/repo', on: null }),
+    shared: () => null, EDITOR_ROOTS_KEY: 'code-search-files.roots',
+    checking: () => false,
+    appHome: () => '/app-home',
+    readTextFile: async p => {
+      reads++;
+      if (releasePending) await releasePending;
+      if (failRead) throw new Error('disk fail');
+      return `src:${p}`;
+    },
+    nextCommand: () => new Promise(() => {}),
+    InputState: { new: makeInput },
+    VirtualListScrollHandle: { new: () => ({ release() {} }) },
+  });
+  const makeCx = () => ({
+    focus_handle: () => ({ release() {} }),
+    bind_keys() {},
+    timer: { after: () => ({ cancel() {} }) },
+    notify: () => { notifies++; },
+    spawn: fn => { tasks.push(fn(makeCx())); },
+  });
+
+  // Failed first read notifies and is NOT cached.
+  failRead = true;
+  const vErr = new Native();
+  vErr.init({}, makeCx());
+  const errLoad = tasks[0];
+  tasks.length = 0;
+  await errLoad;
+  assert.equal(notifies, 1);
+  assert.match(vErr.message, /disk fail/);
+  assert.equal(vErr.ready, undefined);
+
+  // Successful load populates cache without triggering a redundant idle redraw.
+  failRead = false;
+  reads = 0; notifies = 0;
+  const v1 = new Native();
+  v1.init({}, makeCx());
+  const v1Load = tasks[0];
+  tasks.length = 0;
+  await v1Load;
+  assert.equal(reads, 2);
+  assert.equal(v1.ready, true);
+  assert.equal(notifies, 0);
+
+  // Second open reuses cached worker/rpc synchronously with zero disk reads or redraws.
+  const v2 = new Native();
+  v2.init({}, makeCx());
+  tasks.length = 0;
+  assert.equal(reads, 2);
+  assert.equal(v2.ready, true);
+  assert.equal(notifies, 0);
+
+  // Closing before an in-flight read completes does not touch released state or notify.
+  let resolveGate;
+  releasePending = new Promise(resolve => { resolveGate = resolve; });
+  const vFile = new Native();
+  vFile.fileMode = true;
+  vFile.init({}, makeCx());
+  const fileLoad = tasks[0];
+  tasks.length = 0;
+  await vFile.close({});
+  resolveGate();
+  await fileLoad;
+  assert.equal(notifies, 0);
+  assert.equal(vFile.ready, undefined);
+});

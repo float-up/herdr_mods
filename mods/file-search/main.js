@@ -2,7 +2,7 @@
 import CodeSearch from './search-base.js';
 import { div, svg } from 'gpui-kit';
 import { v_flex, h_flex, v_virtual_list, Scrollbar } from 'gpui-base';
-import { theme, settings, closeOverlay, shared } from 'herdr';
+import { theme, closeOverlay, shared } from 'herdr';
 
 import { RECENT_FILES_KEY, recentFileRows } from './recent-files.js';
 
@@ -53,15 +53,11 @@ export default class FileSearch extends CodeSearch {
   }
 
   render(cx) {
-    const t = theme(), height = Math.max(100, (this.height ?? 650) - 164);
+    const t = theme();
     // Capture this snapshot: a click queued before reranking still names its file.
     const rows = this.rows, revision = this.revision;
     return v_flex().id('file-search').size_full().min_h(0).overflow_hidden().bg(t.background)
       .text_color(t.foreground).text_size(12).track_focus(this.handle)
-      .on_size_change((size, cx) => {
-        const height = Math.round(size.height / (settings().zoom ?? 1));
-        if (this.height !== height) { this.height = height; cx.notify(); }
-      })
       .on_key_down((event, cx) => {
         if (event.key === 'down' || event.key === 'up') {
           this.select(Math.max(0, Math.min(this.rows.length - 1, this.selected + (event.key === 'down' ? 1 : -1))), cx);
@@ -84,18 +80,18 @@ export default class FileSearch extends CodeSearch {
         }, '', t))))
       .child(h_flex().h(32).flex_none().px(18).items_center().border_b(1).border_color(t.border)
         .child(div().truncate().text_color(t.dim).text_size(11).child(this.message)))
-      .child(div().relative().h(height).w_full().flex_none().overflow_hidden()
+      .child(div().relative().flex_1().min_h(0).w_full().overflow_hidden()
         .when(rows.length > 0, el => el.child(v_virtual_list('file-results', rows.length, 40,
           i => rows[i].path, range => rows.slice(range.start, range.end).map((row, offset) => {
             if (row._name === undefined) enrichFileRow(row);
             const active = range.start + offset === this.selected;
-            return h_flex().h(40).px(18).gap(12).items_center().cursor_pointer()
+            return h_flex().w_full().h(40).px(18).gap(12).items_center().cursor_pointer()
               .bg(active ? t.selected : t.background).hover(s => s.bg(t.hover))
               .child(svg('mods/files/file.svg').size(14).flex_none().text_color(active ? t.accent : t.dim))
               .child(div().max_w(460).truncate().font_semibold().text_size(13).child(row._name))
               .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(row._dir))
-              .when(active, el => el.child(div().text_size(11).text_color(t.accent).child('Enter ↗')));
-          })).w_full().h(height).track_scroll(this.scroll).on_item_click((path, cx) => {
+              .when(active, el => el.child(div().flex_none().text_size(11).text_color(t.accent).child('Enter ↗')));
+          })).size_full().track_scroll(this.scroll).on_item_click((path, cx) => {
             if (revision !== this.revision) return;
             const index = this.rows.findIndex(row => row.path === path);
             if (index >= 0) this.openFile(index, cx);
