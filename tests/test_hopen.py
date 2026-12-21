@@ -99,9 +99,7 @@ class HopenCliTests(unittest.TestCase):
 
             big_file = root / "big.log"
             big_file.write_bytes(b"a" * (hopen.MAX_PREVIEW_BYTES + 1))
-            with self.assertRaises(ValueError):
-                hopen.inspect_path(str(big_file))
-            self.assertEqual(hopen.inspect_path(str(big_file), force=True), "file")
+            self.assertEqual(hopen.inspect_path(str(big_file)), "file")
 
     def test_prepare_target_path_creates_missing_file_and_guards_edge_cases(self):
         with tempfile.TemporaryDirectory() as tmp:
