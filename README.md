@@ -105,7 +105,8 @@
 - 在有 Agent 的普通标签页内按 `⌘W`，弹出关闭确认；`Enter` 或点「确认关闭」才结束该标签页的终端与会话。`Esc`、点取消或弹窗外均取消，不关闭标签页。普通 shell 标签页仍直接关闭；临时终端和 Files 沿用各自的关闭行为。
 
 ### 10. Cupertino Studio 主题与浮动圆角工作区（`themes/cupertino-dark.json` / `themes/cupertino-light.json`）
-- 依据 Apple Human Interface Guidelines 设计的深浅双外观主题对：深色采用低眩光冷灰黑外壳（`#13151a`）配微浮工作区卡片（`#1a1d24`），浅色采用 macOS 瓷白卡片（`#ffffff`）配冷灰外壳（`#eceef3`），所有正文、次级元数据、状态信号与 16 色 ANSI 终端配色均通过 WCAG AA（≥4.5:1）对比度校验。
+- 依据 Apple Human Interface Guidelines 设计的深浅双外观主题对：深色采用中性低眩光黑曜石外壳（`#141518`）配微浮工作区卡片（`#1b1c20`），浅色采用 macOS 瓷白卡片（`#ffffff`）配暖中性浅灰外壳（`#eceef1`），所有正文、次级元数据、状态信号与 16 色 ANSI 终端配色均通过 WCAG AA（≥4.5:1）对比度校验。
+- **Space 与 Agent 分层色彩标识（`theme-palette.js`）**：不同 Space 依据 `space.colors` 6 色语义色板渲染柔光图标徽章、激活左侧色条与顶栏激活标签色条；`AGENTS` 侧栏同步在 Space 分组头、置顶/优先级/LFU 行展示对应 Space 色点，并为不同 Agent 程序（Codex、Claude、Antigravity、Gemini、Cursor、Copilot、OpenCode 等）提供深浅自适应品牌色与柔光图标底托，普通终端标签（zsh/bash 等）保持中性灰，确保色彩语义清晰克制。
 - 增强布局统一顶部栏高度至 `46px`（与左侧品牌区齐平），去除外壳多余分割线与单窗格高亮外框（`focus_lone: false`），将主终端区与右侧 Files 面板纳入一致的 `11px` 圆角浮动卡片，并启用 `sheet-pane` 无割裂标题栏（支持 `program_background`）与分屏淡化（`veil: 0.14`）。
 - 布局默认配置为 `{"light": "cupertino-light", "dark": "cupertino-dark"}` 跟随系统/应用外观；可在 Herdr Settings 随时切换其他主题，也可运行 `python3 scripts/install.py --only theme` 单独安装或重新应用该主题与布局外观。
 

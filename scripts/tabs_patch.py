@@ -5,6 +5,7 @@ def patch_tabs(source):
     source = (
         'import { openChangesTab, isChangesTabActive } from "./changes-tab.js";\n'
         'import { toggleFilesPane, isFilesPaneActive } from "./files-tab.js";\n'
+        'import { activeTabAccentStyle, resolveAgentColor, resolveSpaceColor } from "./theme-palette.js";\n'
         'import { consumeTerminalOpenRequests, startTerminalOpenWatcher } from "./open-file-listener.js";\n'
         'import { createCopyToastWatcher } from "./copy-toast-watcher.js";\n'
         'import { startModsUpdateWatcher } from "./mods-updater-watcher.js";\n'
@@ -60,6 +61,8 @@ def patch_tabs(source):
         '      const cur = leadByTab.get(p.tab);\n'
         '      if (!cur || (!cur.program?.agent && p.program?.agent)) leadByTab.set(p.tab, p);\n'
         '    }\n'
+        '    const spaceColor = space ? resolveSpaceColor(space, shared("space.colors") ?? {}, t) : t.accent;\n'
+        '    const tabAccent = activeTabAccentStyle(spaceColor, t);\n'
         '    const filesActive = isFilesPaneActive(selected, allPanes);\n'
         '    const changesActive = isChangesTabActive(selected, allPanes);\n'
         '    const item = (c, i) => {\n'
@@ -122,8 +125,18 @@ def patch_tabs(source):
         raise ValueError('Installed Tabs version is incompatible with copy toast watcher: ' + root_mouse_before.strip())
     source = source.replace(root_mouse_before, root_mouse_after, 1)
 
+    tab_border_before = 'return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)'
+    tab_border_after = 'return h_flex().relative().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)'
+    if source.count(tab_border_before) == 1:
+        source = source.replace(tab_border_before, tab_border_after, 1)
+
+    active_border_before = '.border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)'
+    active_border_after = '.border(1).border_color(c.active ? tabAccent.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted).when(c.active, el => el.child(div().absolute().left(10).right(10).bottom(0).h(2).rounded(1).bg(tabAccent.indicator)))'
+    if source.count(active_border_before) == 1:
+        source = source.replace(active_border_before, active_border_after, 1)
+
     icon_before = '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))'
-    icon_after = '.when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon === "icons/codex.svg" ? "mods/session-agents/codex.svg" : program.icon).size(14)))'
+    icon_after = '.when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.82).child(program.tint ? svg(program.icon).size(14).text_color(program.agent ? resolveAgentColor(program, t, spaceColor) : (c.active ? t.foreground : t.muted)) : image(program.icon === "icons/codex.svg" ? "mods/session-agents/codex.svg" : program.icon).size(14))))'
     if source.count(icon_before) != 1:
         raise ValueError('Installed Tabs version is incompatible with Codex icon patch: ' + icon_before)
     return source.replace(icon_before, icon_after, 1)

@@ -4,6 +4,7 @@
 def patch_agents(source):
     source = (
         'import { sessionLabel, agentIconPath } from "./names.js";\n'
+        'import { agentBadgeStyle, resolveAgentColor, resolveSpaceColor, spaceRowStyle, withAlpha } from "./theme-palette.js";\n'
         'import { machineDisplayName } from "./machine-aliases.js";\n'
         'import { AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, applyOrder, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
         'import { createLfuTracker, getAgentLfuEntry, readLfuConfig, saveLfuConfig, selectLfuTopN, touchLfuAgent, updateLfuTracker } from "./lfu.js";\n'
@@ -87,7 +88,10 @@ def patch_agents(source):
       .gap(0)
       .items_center()
       .text_size(12.5)''',
-            '''    const pic = icon(k.program, 13, t.foreground);
+            '''    const subSpaceColor = groupSpace ? resolveSpaceColor(groupSpace, spaceColors ?? (shared("space.colors") ?? {}), t) : null;
+    const subAgentColor = resolveAgentColor(k.program, t, subSpaceColor);
+    const subBadge = agentBadgeStyle(subAgentColor, t, { focused: k.address === shown, activeStatus: st === "working" || st === "blocked" || st === "done" });
+    const pic = icon(k.program, 11.5, subAgentColor);
     const on = k.address === shown;
     return h_flex()
       .id(`sub-${k.address}`)
@@ -205,7 +209,11 @@ def patch_agents(source):
         ),
         (
             '  subRow(t, s, shown, compact) {',
-            '  subRow(t, s, shown, compact, groupSpace = null) {',
+            '  subRow(t, s, shown, compact, groupSpace = null, spaceColors = null) {',
+        ),
+        (
+            '.when(Boolean(pic), el => el.child(div().mr(8).child(pic)))',
+            '.when(Boolean(pic), el => el.child(h_flex().size(18).rounded(4.5).mr(7).flex_none().items_center().justify_center().bg(subBadge.bg).border_1().border_color(subBadge.border).child(pic)))',
         ),
         (
             '''      .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))''',
@@ -234,13 +242,55 @@ def patch_agents(source):
             '''    if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
     if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     if (a.status === "blocked") return div().flex_none().px(5).h(18).rounded(4).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
-    // Idle: a ring; done: a dot.
+    // Idle: a ring; done: a dot with a soft halo.
     if (a.status === "idle") return div().size(6.5).mx(3).flex_none().rounded(3.5).border(1.3).border_color(t.idle ?? t.dim);
-    return div().size(6.5).mx(3).flex_none().rounded(3.5).bg(a.status === "done" ? color : t.dim + "00");''',
+    if (a.status === "done") return h_flex().size(13).flex_none().rounded_full().items_center().justify_center().bg(withAlpha(color, "2a")).child(div().size(6.5).rounded_full().bg(color));
+    return div().size(6.5).mx(3).flex_none().rounded(3.5).bg(t.dim + "00");''',
         ),
         (
             'const pic = icon(a.program, 16, t.foreground);',
-            'const pic = icon(a.program, 15, t.foreground);',
+            '''const spaceColor = resolveSpaceColor({ id: a.space, name: a.space_name }, spaceColors, t);
+      const agentColor = resolveAgentColor(a.program, t, spaceColor);
+      const rowStyle = spaceRowStyle(spaceColor, t, a.focused);
+      const badgeStyle = agentBadgeStyle(agentColor, t, { focused: a.focused, activeStatus: a.status === "working" || a.status === "blocked" || a.status === "done" });
+      const pic = icon(a.program, 13.5, agentColor);''',
+        ),
+        (
+            '''      if (collapsed) {
+        return h_flex()
+          .id(`ag-${a.address}`)
+          .h(26)
+          .mx(6)
+          .px(2)
+          .rounded(6)
+          .flex_none()
+          .items_center()
+          .gap(4)
+          .when(a.focused, (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => run("pane.focus", { pane: a.pane }))
+          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
+      }''',
+            '''      if (collapsed) {
+        return h_flex()
+          .id(`ag-${a.address}`)
+          .h(26)
+          .mx(6)
+          .px(2)
+          .rounded(6)
+          .flex_none()
+          .items_center()
+          .gap(4)
+          .when(a.focused, (el) => el.bg(rowStyle.rowBg))
+          .hover((s) => s.bg(t.hover))
+          .tooltip([a.space_name, label(a)].filter(Boolean).join(" · "))
+          .on_click(() => run("pane.focus", { pane: a.pane }))
+          .child(h_flex().flex_1().min_w(0).justify_end().child(pic
+            ? h_flex().size(18).rounded(4.5).items_center().justify_center().bg(badgeStyle.bg).border_1().border_color(badgeStyle.border).child(pic)
+            : div().whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
+      }''',
         ),
         (
             '''      return h_flex()
@@ -263,8 +313,8 @@ def patch_agents(source):
         .flex_none()
         .rounded(6)
         .items_center()
-        .gap(8)
-        .when(a.focused, (el) => el.bg(t.selected).child(div().absolute().left(0).top(5).bottom(5).w(2).rounded(1).bg(t.accent)))''',
+        .gap(7)
+        .when(a.focused, (el) => el.bg(rowStyle.rowBg).child(div().absolute().left(0).top(5).bottom(5).w(2.5).rounded(1.5).bg(rowStyle.barColor)))''',
         ),
         (
             '''    const withKids = (a, i) => {
@@ -277,7 +327,7 @@ def patch_agents(source):
       const subs = collapsed ? [] : getTree(a.address);
       const r = row(a, i, subs, groupSpace);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, groupSpace))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, groupSpace ?? a.space, spaceColors))];
     };''',
         ),
         (
@@ -319,7 +369,9 @@ def patch_agents(source):
           touchLfuAgent(this.lfu, a.address, Date.now());
           run("pane.focus", { pane: a.pane });
         })
-        .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)''',
+        .when(Boolean(pic), el => el.child(h_flex().id(`agent-fold-${a.address}`)
+          .size(20).rounded(5).flex_none().items_center().justify_center()
+          .bg(badgeStyle.bg).border_1().border_color(badgeStyle.border)''',
         ),
         (
             '''    const label = (a) => labels.get(a.address);
@@ -333,7 +385,8 @@ def patch_agents(source):
     this.sessionTitles ??= new Map();
     for (const addr of this.sessionTitles.keys()) if (!raw.has(addr)) this.sessionTitles.delete(addr);
     const label = (a) => sessionLabel(a, raw.get(a.address), labels.get(a.address), this.sessionTitles);
-    const machineAliases = shared("machine.aliases");''',
+    const machineAliases = shared("machine.aliases");
+    const spaceColors = shared("space.colors") ?? {};''',
         ),
         (
             '      const more = detail.get(a.address);',
@@ -350,8 +403,11 @@ def patch_agents(source):
             '''        .child(lfuActive && lfuMeta
           ? v_flex().flex_1().min_w(0).gap(1).justify_center()
               .child(div().min_w(0).truncate().when(a.focused, el => el.font_medium()).text_color(idle ? t.muted : t.foreground).child(name))
-              .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(lfuMeta))
+              .child(h_flex().min_w(0).gap(4).items_center()
+                .child(div().size(6).rounded(2).flex_none().bg(spaceColor))
+                .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(lfuMeta)))
           : h_flex().flex_1().min_w(0).gap(5).items_center()
+              .when(full && Boolean(a.space), el => el.child(div().size(6).rounded(2).flex_none().bg(spaceColor)))
               .child(div().min_w(0).flex_1().truncate().when(a.focused, el => el.font_medium()).text_color(idle ? t.muted : t.foreground).child(name)))''',
         ),
         (
@@ -364,7 +420,7 @@ def patch_agents(source):
         ),
         (
             '.when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))',
-            '.when(this.hovered !== a.address && (lfuActive || Boolean(when)), el => el.child(div().flex_none().text_size(11).text_color(lfuActive && lfuEntry.count > 0 ? t.muted : t.dim).child(lfuActive ? `${lfuEntry.count}×` : duration(now - when))))',
+            '.when(this.hovered !== a.address && (lfuActive || Boolean(when)), el => el.child(div().flex_none().text_size(11).text_color(a.status === "working" ? t.working : (lfuActive && lfuEntry.count > 0 ? t.muted : t.dim)).child(lfuActive ? `${lfuEntry.count}×` : duration(now - when))))',
         ),
         (
             '.child(k.name || k.template || k.program?.name || k.address)',
@@ -472,6 +528,7 @@ def patch_agents(source):
       const open = !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
       const draggable = !byPriority && Boolean(g.space);
+      const groupColor = g.space ? resolveSpaceColor({ id: g.space, name: g.label }, spaceColors, t) : null;
       const groupIdx = draggable ? spaceGroupKeys.indexOf(g.space) : -1;
       const headRow = h_flex()
         .relative()
@@ -522,7 +579,8 @@ def patch_agents(source):
               cx.notify();
             }
           }))
-        .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
+        .when(Boolean(groupColor), (el) => el.child(div().size(7).rounded(2.5).flex_none().bg(groupColor)))
+        .child(div().truncate().text_color(g.status ? (t[g.status] ?? t.dim) : (groupColor ? t.muted : t.dim)).child(g.label))
         .when(byPriority || !open, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
         .when(!open, (el) => el
