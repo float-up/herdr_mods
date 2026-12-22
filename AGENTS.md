@@ -60,7 +60,7 @@ Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.j
 - 打开搜索时固定机器、目录、space/tab；点击结果在原目标的 Files 打开并关闭弹窗。代码搜索保留 90% 弹窗、默认收起筛选、可折叠文件分组，避免重复路径和底部预览布局。
 - 输入防抖 800ms；空输入/纯空格不枚举、不启动 worker。清空取消任务：代码搜索清空结果，**⌘P 恢复最近打开列表**。
 - 当前 `exec()` 缓冲完整输出：远端 Python worker 管理 rg 和队列，UI 串行 RPC 拉取（间隔 ≥180ms，每批 ≤160 行）；完成即停。取消须 kill/wait rg，处理取消早于启动；失联租约 8s、扫描 25s、exec 40s 兜底。
-- 内容搜索最多 2,000 匹配行或 2 MiB 结果，单文件 ≤2 MiB；Files 读取上限是 1 MiB。rg 使用 2 线程、禁 mmap、regex/DFA 各 1 MiB、无 PCRE2，超 2,000 字节长行保留位置并省略内容。修改边界需同步测试。
+- 内容搜索最多 2,000 匹配行或 2 MiB 结果，单文件 ≤2 MiB；Files 常规编辑读取上限是 1 MiB。Files 遇到 >1 MiB 文件自动切入 `mods/code-search-files/large-file.js` 的分块只读预览（256 KiB 窗口、行/UTF-8 对齐、4,000 字节长行截断保护）、`rg --byte-offset` 索引搜索（顺带批量预取前 6 窗口 + 12 块内存 LRU + 防抖）、`/tmp/herdr-large-preview-<uid>/`（`0700`/`0600`、512 MiB LRU）本地缓存加速，以及通过 `hc exec -i` 二进制流的原子字节区间 splice 片段编辑与 ≤8 MiB 降级全量编辑（`fs/promises` 读写暂存经 `appHome()/data/code-editor/stage/` 以遵守 Herdr 能力沙箱，不改动 `file-save.js` `REMOTE_WRITE_PY` 的 `stdin` 入口 1 MiB 策略）。rg 使用 2 线程、禁 mmap、regex/DFA 各 1 MiB、无 PCRE2，超 2,000 字节长行保留位置并省略内容。修改边界需同步测试。
 - 文件名搜索为 casefold 连续片段/顺序子序列，空格词全部匹配，文件名优先；查询 ≤256 字符。`rg --files --null` 不应用内容搜索的文件大小限制；有界堆保留 top 200，仍须扫描后续路径。RPC 是 ≤512 KiB 的 `replace: true` 快照，不追加分页；超时保留候选并提示不完整。
 - 用户值走 argv/JSON，查询放 rg `--` 后；glob 按分号/换行分隔，不拆花括号内逗号，`.git` 始终排除。正确处理 NUL 文件名分隔与 LF 内容终止、中文/冒号/引号/换行路径。兼容 rg 0.10.0（无 `--max-columns-preview`），新增参数前核验目标版本。
 - socket 使用短路径 `/tmp/herdr-code-search-<uid>/<token>.sock`，目录 0700 并校验归属。空闲无搜索 worker；Files 自身 watch/poll 不属于搜索任务。`worker.py` 的 preview 仅保留内部操作/测试，当前搜索 UI 不调用。

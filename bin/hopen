@@ -28,7 +28,7 @@ HELP_TEXT = f"""hopen {VERSION} — 在当前 Herdr 终端命令行中将文件/
   -k, --keep-focus    不切换键盘焦点，继续留在终端输入
   -c, --close         关闭/收起右侧 Files 面板
   -q, --quiet         静默模式，成功时不打印提示
-  --force             跳过 1 MiB 大小上限与二进制检测（仍受 Herdr App 预览上限约束）
+  --force             跳过二进制检测
   --check, --doctor   诊断当前终端环境
   -V, --version       显示版本号
   -h, --help          显示本帮助
@@ -183,12 +183,6 @@ def inspect_path(abs_path, force=False):
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"仅支持普通文本文件或目录: {abs_path}")
     if not force:
-        size = st.st_size
-        if size > MAX_PREVIEW_BYTES:
-            mib = size / (1024 * 1024)
-            raise ValueError(
-                f"文件大小 {mib:.2f} MiB，超过 Herdr Files 的 1 MiB 预览上限（可加 --force 强制尝试）"
-            )
         try:
             with open(abs_path, "rb") as handle:
                 chunk = handle.read(BINARY_SNIFF_BYTES)

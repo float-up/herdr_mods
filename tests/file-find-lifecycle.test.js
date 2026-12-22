@@ -9,6 +9,7 @@ import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
 import * as drafts from '../mods/code-search-files/drafts.js';
 import * as fileSync from '../mods/code-search-files/file-sync.js';
+import * as largeFile from '../mods/code-search-files/large-file.js';
 import { findSpotlightMutedColor } from '../mods/code-search-files/syntax.js';
 
 // Exercise the actual controller, with only native GPUI/Herdr calls replaced.
@@ -30,7 +31,7 @@ let mockGpuiTheme = {
 const setThemeCalls = [];
 const mockShared = new Map();
 const vmSandbox = {
-  View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, findSpotlightMutedColor,
+  View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, ...largeFile, findSpotlightMutedColor,
   buildLineOffsets, offsetToLine, splitFilePath,
   checking: () => false,
   shared: key => (mockShared.has(key) ? mockShared.get(key) : null),

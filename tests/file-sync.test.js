@@ -14,6 +14,7 @@ import * as router from '../mods/code-search-files/editor-router.js';
 import * as explorer from '../mods/code-search-files/explorer.js';
 import * as drafts from '../mods/code-search-files/drafts.js';
 import * as fileSync from '../mods/code-search-files/file-sync.js';
+import * as largeFile from '../mods/code-search-files/large-file.js';
 import { findSpotlightMutedColor } from '../mods/code-search-files/syntax.js';
 
 const {
@@ -130,7 +131,7 @@ const mainSource = readFileSync(new URL('../mods/code-search-files/main.js', imp
 
 function createHarness({ readTextFile, exec, watchFolder, windowState = { visible: true, active: true } }) {
   const sandbox = {
-    View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, findSpotlightMutedColor,
+    View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, ...largeFile, findSpotlightMutedColor,
     GIT_READ_FLAGS, MAX_FULL_BLAME_LINES, MAX_FULL_BLAME_BYTES,
     buildLineOffsets, offsetToLine, splitFilePath, parseCommitInfo,
     checking: () => false,
