@@ -159,8 +159,10 @@ if cli_args.only == 'session-agents':
             raise SystemExit('session-agents name already taken; refusing to overwrite')
         backup_mod_dir(agents_mod, backup / 'session-agents')
         patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
-        for name in ('names.js', 'lru.js', 'sort-menu.js', 'codex.svg'):
+        for name in ('names.js', 'lfu.js', 'sort-menu.js', 'codex.svg'):
             shutil.copy2(source.parent / 'session-agents' / name, agents_mod / name)
+        if (agents_mod / 'lru.js').exists():
+            (agents_mod / 'lru.js').unlink()
         for name in ('machine-aliases.js', 'group-order.js'):
             shutil.copy2(source.parent / 'compact-spaces' / name, agents_mod / name)
         (agents_mod / 'main.js').write_text(patched_agents)
@@ -173,8 +175,10 @@ if cli_args.only == 'session-agents':
         backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
         for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'reconnect.svg'):
             shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
-        for name in ('lru.js', 'sort-menu.js'):
+        for name in ('lfu.js', 'sort-menu.js'):
             shutil.copy2(source.parent / 'session-agents' / name, sheet_side_mod / name)
+        if (sheet_side_mod / 'lru.js').exists():
+            (sheet_side_mod / 'lru.js').unlink()
         (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
         (sheet_side_mod / 'spaces.js').write_text(patch_sheet_side_spaces((sheet_side_mod / 'upstream-spaces.js').read_text()))
         (sheet_side_mod / 'menus.js').write_text(patch_sheet_side_menus((sheet_side_mod / 'upstream-menus.js').read_text()))
@@ -407,8 +411,10 @@ elif not (agents_mod / '.herdr-code-search-owned').exists():
 else:
     backup_mod_dir(agents_mod, backup / 'session-agents')
 patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
-for name in ('names.js', 'lru.js', 'sort-menu.js', 'codex.svg'):
+for name in ('names.js', 'lfu.js', 'sort-menu.js', 'codex.svg'):
     shutil.copy2(source.parent / 'session-agents' / name, agents_mod / name)
+if (agents_mod / 'lru.js').exists():
+    (agents_mod / 'lru.js').unlink()
 shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', agents_mod / 'machine-aliases.js')
 shutil.copy2(source.parent / 'compact-spaces/group-order.js', agents_mod / 'group-order.js')
 (agents_mod / 'main.js').write_text(patched_agents)
@@ -516,8 +522,10 @@ if (home / 'mods/sheet-side').exists():
         backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
     for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'reconnect.svg'):
         shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
-    for name in ('lru.js', 'sort-menu.js'):
+    for name in ('lfu.js', 'sort-menu.js'):
         shutil.copy2(source.parent / 'session-agents' / name, sheet_side_mod / name)
+    if (sheet_side_mod / 'lru.js').exists():
+        (sheet_side_mod / 'lru.js').unlink()
     (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
     (sheet_side_mod / 'spaces.js').write_text(patch_sheet_side_spaces((sheet_side_mod / 'upstream-spaces.js').read_text()))
     (sheet_side_mod / 'menus.js').write_text(patch_sheet_side_menus((sheet_side_mod / 'upstream-menus.js').read_text()))

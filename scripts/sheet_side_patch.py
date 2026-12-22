@@ -12,7 +12,7 @@ def patch_sheet_side_main(source):
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
         'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         'import { MACHINE_RECONNECT_SHARED_KEY, getMachineReconnectState, listReconnectableMachines } from "./machine-reconnect.js";\n'
-        'import { readLruConfig, saveLruConfig } from "./lru.js";\n'
+        'import { readLfuConfig, saveLfuConfig } from "./lfu.js";\n'
         'import { SORT_MENU_HEIGHT, SORT_MENU_WIDTH, initSortMenuState, releaseSortMenuState, renderSortMenu } from "./sort-menu.js";\n'
         + source
     )
@@ -120,17 +120,17 @@ def patch_sheet_side_main(source):
   }''',
         '''  agentsTitle(t) {
     const list = agents();
-    const lruSummary = this.agents?.lastLruSummary;
-    const lruActive = Boolean(lruSummary?.enabled);
-    const needs = (!lruActive && groupedBySpace()) ? list.filter(a => a.status === "blocked").length : 0;
-    const countText = lruActive && lruSummary.hidden > 0
-      ? `${lruSummary.visible}/${lruSummary.total}`
+    const lfuSummary = this.agents?.lastLfuSummary;
+    const lfuActive = Boolean(lfuSummary?.enabled);
+    const needs = (!lfuActive && groupedBySpace()) ? list.filter(a => a.status === "blocked").length : 0;
+    const countText = lfuActive && lfuSummary.hidden > 0
+      ? `${lfuSummary.visible}/${lfuSummary.total}`
       : String(list.length);
     return h_flex().gap(6).items_center().child("Agents")
       .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(countText)))
       .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
   }''',
-        'main agentsTitle lru count',
+        'main agentsTitle lfu count',
     )
     source = _replace_once(
         source,
@@ -149,30 +149,30 @@ def patch_sheet_side_main(source):
         '''  agentList(t, narrow) {
     const agentRows = this.agents.rows(t, narrow);
     const grouped = groupedBySpace();
-    const lruCfg = readLruConfig(shared, setShared, localStorage, !checking());
-    const lruActive = lruCfg.enabled;
+    const lfuCfg = readLfuConfig(shared, setShared, localStorage, !checking());
+    const lfuActive = lfuCfg.enabled;
     const openSortMenu = () => openOverlay({ mod: "sheet-side-aliases", kind: "popup", width: SORT_MENU_WIDTH, height: SORT_MENU_HEIGHT, props: { sortMenu: true } });
-    const lruToggle = h_flex().id("sheet-agent-lru").h(20).px(6).rounded(5).flex_none().items_center().justify_center()
+    const lfuToggle = h_flex().id("sheet-agent-lfu").h(20).px(6).rounded(5).flex_none().items_center().justify_center()
       .text_size(10.5).font_medium().cursor_pointer()
-      .when(lruActive, el => el.bg(t.accent + "22").border_1().border_color(t.accent + "66").text_color(t.accent).hover(s => s.bg(t.accent + "33")))
-      .when(!lruActive, el => el.text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)))
-      .tooltip(lruActive
-        ? `LRU Top ${lruCfg.topN} 已开启 · 左键关闭 · 右键调整数量`
-        : `开启 LRU Top ${lruCfg.topN} 展示 · 右键调整数量`)
+      .when(lfuActive, el => el.bg(t.accent + "22").border_1().border_color(t.accent + "66").text_color(t.accent).hover(s => s.bg(t.accent + "33")))
+      .when(!lfuActive, el => el.text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(lfuActive
+        ? `LFU Top ${lfuCfg.topN} 已开启 · 左键关闭 · 右键调整数量`
+        : `开启 LFU Top ${lfuCfg.topN} 展示 · 右键调整数量`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openSortMenu(); })
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        saveLruConfig({ enabled: !lruActive }, shared, setShared);
+        saveLfuConfig({ enabled: !lfuActive }, shared, setShared);
         cx.notify();
       })
-      .child(lruActive ? `LRU ${lruCfg.topN}` : "LRU");
-    const sort = this.button(t, "sheet-agent-sort", lruActive ? "clock" : (grouped ? "layers" : "clock"),
-      lruActive ? `Agents 显示设置：LRU Top ${lruCfg.topN}` : `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
+      .child(lfuActive ? `LFU ${lfuCfg.topN}` : "LFU");
+    const sort = this.button(t, "sheet-agent-sort", lfuActive ? "clock" : (grouped ? "layers" : "clock"),
+      lfuActive ? `Agents 显示设置：LFU Top ${lfuCfg.topN}` : `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       openSortMenu);
     return v_flex().size_full().min_h(0).text_size(13)
       .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6)
-        .child(h_flex().gap(4).items_center().flex_none().child(lruToggle).child(sort))))
+        .child(h_flex().gap(4).items_center().flex_none().child(lfuToggle).child(sort))))
       .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
@@ -192,7 +192,7 @@ def patch_sheet_side_main(source):
           if (this.agents.dragGroup !== null) this.agents.finishGroupDrag?.(this.agents.dragGroupOver, cx);
         })
         .children(agentRows))''',
-        'main agentList lru and drag release',
+        'main agentList lfu and drag release',
     )
     source = _replace_once(
         source,
@@ -1037,7 +1037,7 @@ def patch_sheet_side_agents(source):
         'import { machineDisplayName } from "./machine-aliases.js";\n'
         'import { readMachineAliases } from "./machine-alias-dialog.js";\n'
         'import { AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, applyOrder, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
-        'import { createLruTracker, getAgentLruTime, readLruConfig, saveLruConfig, selectLruTopN, touchLruAgent, updateLruTracker } from "./lru.js";\n'
+        'import { createLfuTracker, getAgentLfuEntry, readLfuConfig, saveLfuConfig, selectLfuTopN, touchLfuAgent, updateLfuTracker } from "./lfu.js";\n'
         + source
     )
     source = _replace_once(
@@ -1054,7 +1054,7 @@ def patch_sheet_side_agents(source):
         '      this.folded = new Set(Array.isArray(savedFolded) ? savedFolded.filter((x) => typeof x === "string").slice(0, 200) : []);\n'
         '    } catch { this.folded = new Set(); }\n'
         '    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n    this._ageTimer = null;\n    this._lastAgentOrderKey = null;\n'
-        '    this.lru = createLruTracker(localStorage, persist);\n    this.lastLruSummary = null;\n',
+        '    this.lfu = createLfuTracker(localStorage, persist);\n    this.lastLfuSummary = null;\n',
         'agents drag init',
     )
     source = _replace_once(
@@ -1083,21 +1083,21 @@ def patch_sheet_side_agents(source):
     source = _replace_once(
         source,
         '  row(t, a, { label, detail }, members, now, byPriority, folded, forced) {',
-        '  row(t, a, { label, detail }, members, now, byPriority, folded, forced, groupSpace = null, aliases = null, lruActive = false) {',
+        '  row(t, a, { label, detail }, members, now, byPriority, folded, forced, groupSpace = null, aliases = null, lfuActive = false) {',
         'agents row signature',
     )
     source = _replace_once(
         source,
         '    const duration = age(now - this.changed[a.address].at);\n',
-        '    const lruTs = lruActive ? getAgentLruTime(this.lru, a, this.changed) : this.changed[a.address].at;\n'
-        '    const duration = age(now - (lruTs || this.changed[a.address].at));\n',
-        'agents row duration lru',
+        '    const lfuEntry = lfuActive ? getAgentLfuEntry(this.lfu, a, this.changed) : null;\n'
+        '    const duration = lfuActive ? `${lfuEntry.count}×` : age(now - this.changed[a.address].at);\n',
+        'agents row duration lfu',
     )
     source = _replace_once(
         source,
         '    const full = byPriority || a.pinned;\n',
-        '    const full = lruActive || byPriority || a.pinned;\n',
-        'agents row full title in lru',
+        '    const full = lfuActive || byPriority || a.pinned;\n',
+        'agents row full title in lfu',
     )
     source = _replace_once(
         source,
@@ -1107,7 +1107,7 @@ def patch_sheet_side_agents(source):
         else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })''',
-        '''      .tooltip([a.space_name, detail, machine ? machineDisplayName(machine, aliases ?? readMachineAliases()) : null].filter(Boolean).join(" · "))
+        '''      .tooltip([a.space_name, detail, machine ? machineDisplayName(machine, aliases ?? readMachineAliases()) : null, lfuEntry && lfuEntry.count > 0 ? `使用 ${lfuEntry.count} 次` : null].filter(Boolean).join(" · "))
       .on_hover((over, cx) => {
         const next = over ? a.address : (this.hovered === a.address ? null : this.hovered);
         if (next === this.hovered) return;
@@ -1121,14 +1121,14 @@ def patch_sheet_side_agents(source):
         '      .on_click(() => run("pane.focus", { pane: a.pane }))\n',
         '      .on_mouse_move((_e, cx) => { if (groupSpace && this.dragGroup !== null && this.dragGroupOver !== groupSpace) { this.dragGroupOver = groupSpace; this.dragGroupMoved = true; cx.notify(); } })\n'
         '      .on_mouse_up("left", (_e, cx) => { if (groupSpace && this.dragGroup !== null) { cx.stop_propagation(); this.finishGroupDrag?.(groupSpace, cx); } })\n'
-        '      .on_click(() => { touchLruAgent(this.lru, a.address, Date.now()); run("pane.focus", { pane: a.pane }); })\n',
+        '      .on_click(() => { touchLfuAgent(this.lfu, a.address, Date.now()); run("pane.focus", { pane: a.pane }); })\n',
         'agents row drag target',
     )
     source = _replace_once(
         source,
         '      .child(mark(t, a.status, byPriority && !a.pinned));\n',
-        '      .child(mark(t, a.status, !lruActive && byPriority && !a.pinned));\n',
-        'agents row status badge lru',
+        '      .child(mark(t, a.status, !lfuActive && byPriority && !a.pinned));\n',
+        'agents row status badge lfu',
     )
     source = _replace_once(
         source,
@@ -1161,36 +1161,38 @@ def patch_sheet_side_agents(source):
       ?? (focusedState?.terminal && listed.has(focusedState.terminal) ? focusedState.terminal : null)
       ?? focusedState?.agent
       ?? null;
-    this.lru ??= createLruTracker(localStorage, this.persist);
-    updateLruTracker(this.lru, list, {
+    this.lfu ??= createLfuTracker(localStorage, this.persist);
+    const lfuCfg = readLfuConfig(shared, setShared, localStorage, this.persist);
+    updateLfuTracker(this.lfu, list, {
       now,
       focusedAddr: focusedAgentAddr,
       changedMap: this.changed,
       helpersMap: helpers,
+      config: lfuCfg,
     });
-    const lruCfg = readLruConfig(shared, setShared, localStorage, this.persist);
-    const lruActive = lruCfg.enabled;
+    const lfuActive = lfuCfg.enabled;
     const totalCount = pinned.length + rest.length;
-    let lruSelection = { visible: rest, hidden: [], hiddenBlocked: 0, hiddenWorking: 0 };
-    if (lruActive) {
-      lruSelection = selectLruTopN([...pinned, ...rest], {
-        topN: lruCfg.topN,
+    let lfuSelection = { visible: rest, hidden: [], hiddenBlocked: 0, hiddenWorking: 0 };
+    if (lfuActive) {
+      lfuSelection = selectLfuTopN([...pinned, ...rest], {
+        topN: lfuCfg.topN,
         getAgent: item => item.agent,
-        getTime: item => getAgentLruTime(this.lru, item.agent, this.changed),
+        getCount: item => getAgentLfuEntry(this.lfu, item.agent, this.changed).count,
+        getLastUsed: item => getAgentLfuEntry(this.lfu, item.agent, this.changed).lastUsed,
         getFallbackTime: item => this.changed[item.agent.address]?.at ?? 0,
         getSeq: item => item.agent.seq ?? 0,
         getState: item => item.state,
       });
     }
-    const activePinned = lruActive ? [] : pinned;
-    const activeRest = lruActive ? lruSelection.visible : rest;
+    const activePinned = lfuActive ? [] : pinned;
+    const activeRest = lfuActive ? lfuSelection.visible : rest;
     const ordered = [...activePinned, ...activeRest];
-    this.lastLruSummary = {
-      enabled: lruActive,
-      topN: lruCfg.topN,
+    this.lastLfuSummary = {
+      enabled: lfuActive,
+      topN: lfuCfg.topN,
       visible: ordered.length,
       total: totalCount,
-      hidden: lruSelection.hidden.length,
+      hidden: lfuSelection.hidden.length,
     };
     const emitOrder = (addrs) => {
       const key = addrs.join("\\0");
@@ -1250,14 +1252,14 @@ def patch_sheet_side_agents(source):
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [])];
     });''',
-        '''    const savedSpaceOrder = !lruActive && !byPriority
+        '''    const savedSpaceOrder = !lfuActive && !byPriority
       ? readSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, shared, setShared)
       : [];
     const pinnedGroup = activePinned.length ? [{ id: "pinned", label: "Pinned", members: activePinned, state: null, space: null }] : [];
     let bodyGroups = [];
-    if (lruActive) {
+    if (lfuActive) {
       if (activeRest.length) {
-        bodyGroups = [{ id: "lru-recent", label: `Recent · Top ${lruCfg.topN}`, members: activeRest, state: null, space: null, hideHeader: true }];
+        bodyGroups = [{ id: "lfu-top", label: `Frequent · Top ${lfuCfg.topN}`, members: activeRest, state: null, space: null, hideHeader: true }];
       }
     } else if (byPriority) {
       for (const item of activeRest) {
@@ -1282,8 +1284,8 @@ def patch_sheet_side_agents(source):
       bodyGroups = applyOrder(bodyGroups, savedSpaceOrder, g => g.space);
     }
     const groups = [...pinnedGroup, ...bodyGroups];
-    const spaceGroupKeys = !lruActive && !byPriority ? bodyGroups.map(g => g.space) : [];
-    const dragFromGroupIdx = !lruActive && !byPriority && this.dragGroup !== null ? spaceGroupKeys.indexOf(this.dragGroup) : -1;
+    const spaceGroupKeys = !lfuActive && !byPriority ? bodyGroups.map(g => g.space) : [];
+    const dragFromGroupIdx = !lfuActive && !byPriority && this.dragGroup !== null ? spaceGroupKeys.indexOf(this.dragGroup) : -1;
     const finishGroupDrag = (targetSpace, cx) => {
       const from = this.dragGroup;
       const over = this.dragGroupOver;
@@ -1291,7 +1293,7 @@ def patch_sheet_side_agents(source):
       this.dragGroup = null;
       this.dragGroupOver = null;
       this.dragGroupMoved = false;
-      if (!lruActive && !byPriority && from !== null && targetSpace && over === targetSpace && from !== targetSpace) {
+      if (!lfuActive && !byPriority && from !== null && targetSpace && over === targetSpace && from !== targetSpace) {
         const next = reorderKeys(spaceGroupKeys, savedSpaceOrder, from, targetSpace);
         if (next) saveSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, next, setShared);
         cx.notify();
@@ -1309,7 +1311,7 @@ def patch_sheet_side_agents(source):
       const idle = state === "idle";
       const open = hideHeader ? true : (idle ? this.idleOpen : !this.folded.has(id));
       const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
-      const draggable = !lruActive && !byPriority && Boolean(space);
+      const draggable = !lfuActive && !byPriority && Boolean(space);
       const groupIdx = draggable ? spaceGroupKeys.indexOf(space) : -1;
       const header = hideHeader ? null : h_flex().relative().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
@@ -1365,24 +1367,24 @@ def patch_sheet_side_agents(source):
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? defaultFolded) && !forced;
-        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, draggable ? space : null, aliases, lruActive),
-          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, !lruActive && byPriority, draggable ? space : null)))];
+        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, draggable ? space : null, aliases, lfuActive),
+          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, !lfuActive && byPriority, draggable ? space : null)))];
       }) : [];
       return header ? [header, ...itemRows] : itemRows;
     });
-    if (lruActive && lruSelection.hidden.length > 0) {
+    if (lfuActive && lfuSelection.hidden.length > 0) {
       groupRows.push(
-        h_flex().id("sheet-lru-more").mt(4).px(8).h(26).flex_none().rounded(7).items_center().justify_between().gap(6)
+        h_flex().id("sheet-lfu-more").mt(4).px(8).h(26).flex_none().rounded(7).items_center().justify_between().gap(6)
           .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("关闭 LRU 限制并展示全部 Agent")
+          .tooltip("关闭 LFU 限制并展示全部 Agent")
           .on_click((_e, cx) => {
-            saveLruConfig({ enabled: false }, shared, setShared);
+            saveLfuConfig({ enabled: false }, shared, setShared);
             cx.notify();
           })
           .child(h_flex().min_w(0).gap(5).items_center()
-            .child(div().truncate().child(`还有 ${lruSelection.hidden.length} 个较早的 Agent`))
-            .when(lruSelection.hiddenBlocked > 0, el => el.child(div().flex_none().text_color(t.blocked).child(`· ${lruSelection.hiddenBlocked} 待处理`)))
-            .when(lruSelection.hiddenBlocked === 0 && lruSelection.hiddenWorking > 0, el => el.child(div().flex_none().text_color(t.working).child(`· ${lruSelection.hiddenWorking} 运行中`))))
+            .child(div().truncate().child(`还有 ${lfuSelection.hidden.length} 个低频 Agent`))
+            .when(lfuSelection.hiddenBlocked > 0, el => el.child(div().flex_none().text_color(t.blocked).child(`· ${lfuSelection.hiddenBlocked} 待处理`)))
+            .when(lfuSelection.hiddenBlocked === 0 && lfuSelection.hiddenWorking > 0, el => el.child(div().flex_none().text_color(t.working).child(`· ${lfuSelection.hiddenWorking} 运行中`))))
           .child(div().flex_none().text_color(t.accent).child("展开全部")),
       );
     }
