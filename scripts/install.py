@@ -163,7 +163,7 @@ if cli_args.only == 'session-agents':
             shutil.copy2(source.parent / 'session-agents' / name, agents_mod / name)
         if (agents_mod / 'lru.js').exists():
             (agents_mod / 'lru.js').unlink()
-        for name in ('machine-aliases.js', 'group-order.js'):
+        for name in ('machine-aliases.js', 'group-order.js', 'theme-palette.js'):
             shutil.copy2(source.parent / 'compact-spaces' / name, agents_mod / name)
         (agents_mod / 'main.js').write_text(patched_agents)
         subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
@@ -417,6 +417,7 @@ if (agents_mod / 'lru.js').exists():
     (agents_mod / 'lru.js').unlink()
 shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', agents_mod / 'machine-aliases.js')
 shutil.copy2(source.parent / 'compact-spaces/group-order.js', agents_mod / 'group-order.js')
+shutil.copy2(source.parent / 'compact-spaces/theme-palette.js', agents_mod / 'theme-palette.js')
 (agents_mod / 'main.js').write_text(patched_agents)
 subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
 
@@ -430,7 +431,7 @@ elif not (spaces_mod / '.herdr-code-search-owned').exists():
 else:
     backup_mod_dir(spaces_mod, backup / 'compact-spaces')
 patched_spaces = patch_spaces((spaces_mod / 'upstream.js').read_text())
-for name in ('sizing.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg', 'reconnect.svg'):
+for name in ('sizing.js', 'theme-palette.js', 'machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'space-repo.svg', 'space-folder.svg', 'space-home.svg', 'reconnect.svg'):
     shutil.copy2(source.parent / 'compact-spaces' / name, spaces_mod / name)
 (spaces_mod / 'main.js').write_text(patched_spaces)
 subprocess.run(['herdr-app', 'check', str(spaces_mod)], check=True)
@@ -483,6 +484,7 @@ for name in ('changes-tab.js', 'files-tab.js', 'open-file-model.js', 'open-file-
     shutil.copy2(source.parent / 'git-tabs' / name, tabs_mod / name)
 shutil.copy2(source.parent / 'mods-updater' / 'model.js', tabs_mod / 'mods-updater-model.js')
 shutil.copy2(source.parent / 'mods-updater' / 'watcher.js', tabs_mod / 'mods-updater-watcher.js')
+shutil.copy2(source.parent / 'compact-spaces' / 'theme-palette.js', tabs_mod / 'theme-palette.js')
 shutil.copy2(router_source, tabs_mod / 'editor-router.js')
 (tabs_mod / 'main.js').write_text(patched_tabs)
 subprocess.run(['herdr-app', 'check', str(tabs_mod)], check=True)

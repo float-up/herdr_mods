@@ -25,6 +25,15 @@ import {
   setMachineAlias,
 } from '../mods/compact-spaces/machine-aliases.js';
 import {
+  activeTabAccentStyle,
+  agentBadgeStyle,
+  isDarkTheme,
+  resolveAgentColor,
+  resolveSpaceColor,
+  spaceRowStyle,
+  withAlpha,
+} from '../mods/compact-spaces/theme-palette.js';
+import {
   AGENT_SPACE_ORDER_SHARED_KEY,
   AGENT_SPACE_ORDER_STORAGE_KEY,
   LOCAL_MACHINE_ORDER_KEY,
@@ -188,4 +197,62 @@ test('group-order applies saved order, appends unseen items, and reorders both d
     ['sp-2', 'sp-1'],
   );
   assert.deepEqual(sharedState.get(AGENT_SPACE_ORDER_SHARED_KEY), ['sp-2', 'sp-1']);
+});
+
+test('theme-palette resolves distinct theme-aware space and agent brand colors in dark and light modes', () => {
+  const darkTheme = {
+    chrome: '#141518',
+    background: '#1b1c20',
+    accent: '#58a6ff',
+    ansi1: '#f46d86',
+    ansi2: '#45cc84',
+    ansi3: '#f0a356',
+    ansi4: '#5b9dff',
+    ansi5: '#a58bff',
+    ansi6: '#3ec9be',
+  };
+  const lightTheme = {
+    chrome: '#eceef1',
+    background: '#ffffff',
+    accent: '#155ec9',
+    ansi1: '#be1f46',
+    ansi2: '#11703f',
+    ansi3: '#9c4a04',
+    ansi4: '#185cc7',
+    ansi5: '#663ede',
+    ansi6: '#0b6b70',
+  };
+  assert.equal(isDarkTheme(darkTheme), true);
+  assert.equal(isDarkTheme(lightTheme), false);
+  assert.equal(withAlpha('#45cc84ff', '20'), '#45cc8420');
+
+  const colorMap = { sp1: 'ansi6', sp2: 'ansi3', sp3: '#d9649a' };
+  assert.equal(resolveSpaceColor({ id: 'sp1', name: 'herdr_mods' }, colorMap, darkTheme), '#3ec9be');
+  assert.equal(resolveSpaceColor({ id: 'sp1', name: 'herdr_mods' }, colorMap, lightTheme), '#0b6b70');
+  assert.equal(resolveSpaceColor({ id: 'sp2', name: 'search' }, colorMap, darkTheme), '#f0a356');
+  assert.equal(resolveSpaceColor({ id: 'sp3', name: 'custom' }, colorMap, darkTheme), '#d9649a');
+  assert.equal(resolveSpaceColor({ id: 'home', name: '~' }, {}, darkTheme), '#58a6ff');
+  assert.equal(resolveSpaceColor('sp-unseen', {}, darkTheme), resolveSpaceColor('sp-unseen', {}, darkTheme));
+
+  const codexDark = resolveAgentColor({ key: 'codex', name: 'Codex' }, darkTheme);
+  const claudeDark = resolveAgentColor({ key: 'claude', name: 'Claude Code' }, darkTheme);
+  const cursorDark = resolveAgentColor({ key: 'cursor', name: 'Cursor' }, darkTheme);
+  const copilotDark = resolveAgentColor({ key: 'copilot', name: 'Copilot' }, darkTheme);
+  assert.equal(new Set([codexDark, claudeDark, cursorDark, copilotDark]).size, 4);
+  assert.notEqual(codexDark, resolveAgentColor({ key: 'codex', name: 'Codex' }, lightTheme));
+  assert.equal(resolveAgentColor({ key: 'zsh', name: 'zsh', shell: true }, { ...darkTheme, muted: '#b8bfcc' }), '#b8bfcc');
+
+  const rowStyle = spaceRowStyle('#45cc84', darkTheme, true);
+  assert.equal(rowStyle.rowBg, '#45cc8420');
+  assert.equal(rowStyle.barColor, '#45cc84');
+  assert.equal(rowStyle.badgeBg, '#45cc8438');
+
+  const idleBadge = agentBadgeStyle('#8da4ff', darkTheme, { focused: false, activeStatus: false });
+  const activeBadge = agentBadgeStyle('#8da4ff', darkTheme, { focused: true, activeStatus: false });
+  assert.notEqual(idleBadge.bg, activeBadge.bg);
+  assert.notEqual(idleBadge.border, activeBadge.border);
+
+  const tabAccent = activeTabAccentStyle('#45cc84', darkTheme);
+  assert.equal(tabAccent.indicator, '#45cc84');
+  assert.equal(tabAccent.border, '#45cc8458');
 });

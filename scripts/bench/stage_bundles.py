@@ -148,6 +148,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
         shutil.copy2(mods_src / "compact-spaces" / "machine-reconnect.js", d / "machine-reconnect.js")
         shutil.copy2(mods_src / "compact-spaces" / "reconnect.svg", d / "reconnect.svg")
         shutil.copy2(mods_src / "compact-spaces" / "group-order.js", d / "group-order.js")
+        shutil.copy2(mods_src / "compact-spaces" / "theme-palette.js", d / "theme-palette.js")
         (d / "main.js").write_text(patch_agents(src), encoding="utf-8")
         record("session-agents", d / "main.js", "patched")
 
@@ -157,7 +158,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
         _copy_files(
             mods_src / "compact-spaces",
             d,
-            ("sizing.js", "machine-aliases.js", "machine-alias-dialog.js", "machine-reconnect.js", "group-order.js", "reconnect.svg"),
+            ("sizing.js", "theme-palette.js", "machine-aliases.js", "machine-alias-dialog.js", "machine-reconnect.js", "group-order.js", "reconnect.svg"),
         )
         (d / "main.js").write_text(patch_spaces(src), encoding="utf-8")
         record("compact-spaces", d / "main.js", "patched")
@@ -198,6 +199,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
         )
         shutil.copy2(mods_src / "mods-updater" / "model.js", d / "mods-updater-model.js")
         shutil.copy2(mods_src / "mods-updater" / "watcher.js", d / "mods-updater-watcher.js")
+        shutil.copy2(mods_src / "compact-spaces" / "theme-palette.js", d / "theme-palette.js")
         shutil.copy2(router_src, d / "editor-router.js")
         (d / "main.js").write_text(patch_tabs(src), encoding="utf-8")
         record("git-tabs", d / "main.js", "patched")

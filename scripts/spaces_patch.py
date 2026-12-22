@@ -4,6 +4,7 @@
 def patch_spaces(source):
     source = (
         'import { compactSpacesHeight, spaceIconSpec, spaceDisplayName } from "./sizing.js";\n'
+        'import { resolveSpaceColor, spaceRowStyle } from "./theme-palette.js";\n'
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
         'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         'import { MACHINE_ORDER_SHARED_KEY, MACHINE_ORDER_STORAGE_KEY, applyOrder, machineOrderKey, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
@@ -634,10 +635,11 @@ function place(s, ps) {
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
         || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };''',
-            '''  grouped(t, collapsed, sp = spaces(), ms = machines()) {
+            '''  grouped(t, collapsed, sp = spaces(), ms = machines(), spaceColors = null) {
     const rows = this.ordered(sp, ms);
+    const colors = spaceColors ?? (shared("space.colors") ?? {});
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t, fromIndex, sp));
+    const draw = (r) => (collapsed ? this.compact(r, t, colors) : this.row(r, t, fromIndex, sp, colors));
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
@@ -890,9 +892,11 @@ function place(s, ps) {
       .rounded(8)
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))''',
-            '''  row({ w, i, g, tree }, t, fromIndex = -1, sp = null) {
+            '''  row({ w, i, g, tree }, t, fromIndex = -1, sp = null, spaceColors = null) {
     const on = w.active;
     const iconSpec = spaceIconSpec(w, g, tree);
+    const color = resolveSpaceColor(w, spaceColors ?? (shared("space.colors") ?? {}), t);
+    const style = spaceRowStyle(color, t, on);
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -901,7 +905,7 @@ function place(s, ps) {
       .flex_none()
       .justify_center()
       .rounded(6)
-      .when(on, (el) => el.bg(t.selected).child(div().absolute().left(0).top(5).bottom(5).w(2).rounded(1).bg(t.accent)))
+      .when(on, (el) => el.bg(style.rowBg).child(div().absolute().left(0).top(5).bottom(5).w(2.5).rounded(1.5).bg(style.barColor)))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))''',
         ),
         (
@@ -915,11 +919,49 @@ function place(s, ps) {
             '''        h_flex()
           .gap(7)
           .items_center()
-          .when(Boolean(tree), el => el.pl(18).child(svg(iconSpec.path).size(iconSpec.size).flex_none().text_color(on ? t.accent : t.dim)))
-          .when(!tree && iconSpec.kind === "emoji", el => el.child(h_flex().w(16).flex_none().items_center().justify_center().text_size(12.5).child(iconSpec.glyph)))
-          .when(!tree && iconSpec.kind === "svg", el => el.child(h_flex().w(16).flex_none().items_center().justify_center().child(svg(iconSpec.path).size(iconSpec.size).flex_none().text_color(on ? t.accent : t.dim))))
+          .when(Boolean(tree), el => el.pl(18).child(svg(iconSpec.path).size(iconSpec.size).flex_none().text_color(style.treeIconColor)))
+          .when(!tree && iconSpec.kind === "emoji", el => el.child(h_flex().size(18).flex_none().items_center().justify_center().text_size(12.5).child(iconSpec.glyph)))
+          .when(!tree && iconSpec.kind === "svg", el => el.child(h_flex().size(18).rounded(5).flex_none().items_center().justify_center().bg(style.badgeBg).border_1().border_color(style.badgeBorder).child(svg(iconSpec.path).size(12).flex_none().text_color(style.iconColor))))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_size(12.5).when(on, el => el.font_medium().text_color(t.foreground)).when(!on, el => el.text_color(t.muted)).child(spaceDisplayName(w.name)))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),''',
+        ),
+        (
+            '''  compact({ w, i }, t) {
+    return railCell(h_flex()
+      .id(`space-${w.id}`)
+      .relative()
+      .w(RAIL_CELL)
+      .h(26)
+      .rounded(6)
+      .justify_center()
+      .items_center()
+      .when(w.active, (el) => el.bg(t.selected))
+      .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click(() => run("space.select", { id: w.id }))
+      .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
+      .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
+  }''',
+            '''  compact({ w, i }, t, spaceColors = null) {
+    const color = resolveSpaceColor(w, spaceColors ?? (shared("space.colors") ?? {}), t);
+    const style = spaceRowStyle(color, t, w.active);
+    const iconSpec = spaceIconSpec(w, null, null);
+    return railCell(h_flex()
+      .id(`space-${w.id}`)
+      .relative()
+      .w(RAIL_CELL)
+      .h(26)
+      .rounded(6)
+      .justify_center()
+      .items_center()
+      .when(w.active, (el) => el.bg(style.rowBg))
+      .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+      .tooltip(w.name)
+      .on_click(() => run("space.select", { id: w.id }))
+      .on_mouse_down("right", () => this.menu(w))
+      .when(iconSpec.kind === "emoji", (el) => el.child(div().text_size(13).child(iconSpec.glyph)))
+      .when(iconSpec.kind !== "emoji", (el) => el.child(h_flex().size(18).rounded(5).items_center().justify_center().bg(style.badgeBg).border_1().border_color(style.badgeBorder).text_size(10.5).font_semibold().text_color(style.iconColor).child(String(i + 1))))
+      .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
+  }''',
         ),
         (
             '''      .on_mouse_move((_e, cx) => {
@@ -1026,6 +1068,7 @@ function place(s, ps) {
         if (!existingColors[p.id] && p.name !== "~") { colorChanged = true; break; }
       }
     }
+    let activeColors = existingColors;
     if (colorChanged) {
       const kept = canPrune
         ? Object.fromEntries(Object.entries(existingColors).filter(([id]) => ids.has(id)))
@@ -1040,8 +1083,9 @@ function place(s, ps) {
         counts.set(best, counts.get(best) + 1);
       }
       setShared("space.colors", kept);
+      activeColors = kept;
     }
-    const list = this.grouped(t, collapsed, sp, ms);
+    const list = this.grouped(t, collapsed, sp, ms, activeColors);
     const offlineMachines = listReconnectableMachines(this.machines, ms, sp.map((s) => s.machine).filter(Boolean));
     const headerAliases = offlineMachines.length ? readMachineAliases() : null;
     const anyOfflineDialing = offlineMachines.some((name) => this._dialingLocal?.has(name) || getMachineReconnectState(rStore, name)?.busy);
