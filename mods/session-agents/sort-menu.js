@@ -1,22 +1,23 @@
-// Shared Agents display & LRU Top-N settings popup menu for both
+// Shared Agents display & LFU Top-N settings popup menu for both
 // `session-agents` and `sheet-side-aliases`.
 
 import { div, svg } from 'gpui-kit';
 import { h_flex, v_flex, Input, InputState } from 'gpui-base';
 import { checking, closeOverlay, props, setShared, shared } from 'herdr';
 import {
-  DEFAULT_LRU_TOP_N,
-  LRU_TOP_N_PRESETS,
-  MAX_LRU_TOP_N,
-  MIN_LRU_TOP_N,
-  clampLruTopN,
+  DEFAULT_LFU_TOP_N,
+  LFU_TOP_N_PRESETS,
+  MAX_LFU_TOP_N,
+  MIN_LFU_TOP_N,
+  clampLfuTopN,
+  clearStoredLfuStats,
   parseTopNInput,
-  readLruConfig,
-  saveLruConfig,
-} from './lru.js';
+  readLfuConfig,
+  saveLfuConfig,
+} from './lfu.js';
 
-export const SORT_MENU_WIDTH = 252;
-export const SORT_MENU_HEIGHT = 286;
+export const SORT_MENU_WIDTH = 256;
+export const SORT_MENU_HEIGHT = 296;
 
 const SORTS = [
   { id: 'priority', label: 'Priority', icon: 'clock' },
@@ -24,22 +25,23 @@ const SORTS = [
 ];
 
 export function initSortMenuState(options, cx) {
-  const cfg = readLruConfig(shared, setShared, globalThis.localStorage, !checking());
+  const cfg = readLfuConfig(shared, setShared, globalThis.localStorage, !checking());
   const state = {
     overlayId: options?.overlay ?? props()?.overlay ?? null,
     handle: cx.focus_handle(),
     input: InputState.new({
       value: String(cfg.topN),
-      placeholder: String(DEFAULT_LRU_TOP_N),
+      placeholder: String(DEFAULT_LFU_TOP_N),
     }),
     lastSyncedTopN: cfg.topN,
+    resetDone: false,
   };
 
   state.commitInput = (clickCx) => {
-    const current = readLruConfig(shared, setShared, globalThis.localStorage, !checking());
+    const current = readLfuConfig(shared, setShared, globalThis.localStorage, !checking());
     const parsed = parseTopNInput(state.input?.value?.(), current.topN);
     if (parsed !== null) {
-      const next = saveLruConfig({ topN: parsed }, shared, setShared);
+      const next = saveLfuConfig({ topN: parsed }, shared, setShared);
       state.lastSyncedTopN = next.topN;
       if (state.input && state.input.value() !== String(next.topN)) {
         state.input.set_value(String(next.topN));
@@ -52,16 +54,16 @@ export function initSortMenuState(options, cx) {
   };
 
   state.setTopN = (value, clickCx) => {
-    const next = saveLruConfig({ topN: clampLruTopN(value, DEFAULT_LRU_TOP_N) }, shared, setShared);
+    const next = saveLfuConfig({ topN: clampLfuTopN(value, DEFAULT_LFU_TOP_N) }, shared, setShared);
     state.lastSyncedTopN = next.topN;
     if (state.input) state.input.set_value(String(next.topN));
     clickCx?.notify?.();
   };
 
-  state.toggleLru = (clickCx) => {
-    const current = readLruConfig(shared, setShared, globalThis.localStorage, !checking());
+  state.toggleLfu = (clickCx) => {
+    const current = readLfuConfig(shared, setShared, globalThis.localStorage, !checking());
     const parsed = parseTopNInput(state.input?.value?.(), current.topN);
-    const next = saveLruConfig(
+    const next = saveLfuConfig(
       { enabled: !current.enabled, topN: parsed ?? current.topN },
       shared,
       setShared,
@@ -73,12 +75,20 @@ export function initSortMenuState(options, cx) {
     clickCx?.notify?.();
   };
 
+  state.resetCounts = (clickCx) => {
+    const current = readLfuConfig(shared, setShared, globalThis.localStorage, !checking());
+    clearStoredLfuStats(globalThis.localStorage);
+    saveLfuConfig({ resetSeq: (current.resetSeq ?? 0) + 1 }, shared, setShared);
+    state.resetDone = true;
+    clickCx?.notify?.();
+  };
+
   state.input.on('submit', (_e, eventCx) => state.commitInput(eventCx));
   state.input.on('blur', (_e, eventCx) => state.commitInput(eventCx));
   state.input.on('change', (_e, eventCx) => {
     const parsed = parseTopNInput(state.input?.value?.(), state.lastSyncedTopN);
     if (parsed !== null && parsed !== state.lastSyncedTopN) {
-      const next = saveLruConfig({ topN: parsed }, shared, setShared);
+      const next = saveLfuConfig({ topN: parsed }, shared, setShared);
       state.lastSyncedTopN = next.topN;
       eventCx?.notify?.();
     }
@@ -97,7 +107,7 @@ export function releaseSortMenuState(state) {
 
 export function renderSortMenu(state, t) {
   const sortId = shared('agents.sort') === 'grouped' ? 'grouped' : 'priority';
-  const cfg = readLruConfig(shared, setShared, globalThis.localStorage, !checking());
+  const cfg = readLfuConfig(shared, setShared, globalThis.localStorage, !checking());
   const overlayId = state?.overlayId ?? props()?.overlay;
   const close = () => { if (overlayId) closeOverlay(overlayId); };
 
@@ -132,7 +142,7 @@ export function renderSortMenu(state, t) {
       .hover((el) => el.bg(t.hover))
       .on_click(() => {
         setShared('agents.sort', s.id);
-        if (cfg.enabled) saveLruConfig({ enabled: false }, shared, setShared);
+        if (cfg.enabled) saveLfuConfig({ enabled: false }, shared, setShared);
         close();
       })
       .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
@@ -140,10 +150,39 @@ export function renderSortMenu(state, t) {
       .when(s.id === sortId && !cfg.enabled, (el) => el.child(svg('mods/workspace-chrome/check.svg').size(14).flex_none().text_color(t.foreground)))
       .when(s.id === sortId && cfg.enabled, (el) => el.child(div().size(5).rounded_full().bg(t.dim)))))
     .child(div().mx(6).my(6).h(1).bg(t.border))
-    .child(div().px(8).pt(1).pb(5).text_size(11).font_medium().text_color(t.dim).child('LRU Top-N'))
     .child(
       h_flex()
-        .id('ag-lru-menu-toggle')
+        .px(8)
+        .pt(1)
+        .pb(5)
+        .items_center()
+        .justify_between()
+        .child(div().text_size(11).font_medium().text_color(t.dim).child('LFU Top-N'))
+        .child(
+          div()
+            .id('ag-lfu-reset')
+            .px(5)
+            .py(1)
+            .rounded(4)
+            .text_size(10.5)
+            .text_color(state?.resetDone ? t.ansi2 : t.dim)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip('清空所有 Agent 的历史使用频次')
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (state) state.resetCounts(cx);
+              else {
+                clearStoredLfuStats(globalThis.localStorage);
+                saveLfuConfig({ resetSeq: (cfg.resetSeq ?? 0) + 1 }, shared, setShared);
+              }
+            })
+            .child(state?.resetDone ? '已重置' : '重置计数'),
+        ),
+    )
+    .child(
+      h_flex()
+        .id('ag-lfu-menu-toggle')
         .h(32)
         .px(8)
         .gap(8)
@@ -153,11 +192,11 @@ export function renderSortMenu(state, t) {
         .hover((el) => el.bg(t.hover))
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          if (state) state.toggleLru(cx);
-          else saveLruConfig({ enabled: !cfg.enabled }, shared, setShared);
+          if (state) state.toggleLfu(cx);
+          else saveLfuConfig({ enabled: !cfg.enabled }, shared, setShared);
         })
         .child(svg('mods/workspace-chrome/clock.svg').size(14).flex_none().text_color(cfg.enabled ? t.accent : t.muted))
-        .child(div().flex_1().text_color(t.foreground).child('仅展示最近使用'))
+        .child(div().flex_1().text_color(t.foreground).child('仅展示最常使用'))
         .child(
           h_flex()
             .w(32)
@@ -186,7 +225,7 @@ export function renderSortMenu(state, t) {
             .items_center()
             .child(
               h_flex()
-                .id('ag-lru-dec')
+                .id('ag-lfu-dec')
                 .size(24)
                 .rounded(5)
                 .items_center()
@@ -195,16 +234,16 @@ export function renderSortMenu(state, t) {
                 .border_1()
                 .border_color(t.border)
                 .text_size(13)
-                .text_color(cfg.topN > MIN_LRU_TOP_N ? t.foreground : t.dim)
-                .when(cfg.topN > MIN_LRU_TOP_N, (el) => el
+                .text_color(cfg.topN > MIN_LFU_TOP_N ? t.foreground : t.dim)
+                .when(cfg.topN > MIN_LFU_TOP_N, (el) => el
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover).border_color(t.accent))
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
-                    const latest = readLruConfig(shared, setShared, globalThis.localStorage, !checking());
-                    const nextN = clampLruTopN(latest.topN - 1, DEFAULT_LRU_TOP_N);
+                    const latest = readLfuConfig(shared, setShared, globalThis.localStorage, !checking());
+                    const nextN = clampLfuTopN(latest.topN - 1, DEFAULT_LFU_TOP_N);
                     if (state) state.setTopN(nextN, cx);
-                    else saveLruConfig({ topN: nextN }, shared, setShared);
+                    else saveLfuConfig({ topN: nextN }, shared, setShared);
                   }))
                 .child('−'),
             )
@@ -228,7 +267,7 @@ export function renderSortMenu(state, t) {
             )
             .child(
               h_flex()
-                .id('ag-lru-inc')
+                .id('ag-lfu-inc')
                 .size(24)
                 .rounded(5)
                 .items_center()
@@ -237,16 +276,16 @@ export function renderSortMenu(state, t) {
                 .border_1()
                 .border_color(t.border)
                 .text_size(13)
-                .text_color(cfg.topN < MAX_LRU_TOP_N ? t.foreground : t.dim)
-                .when(cfg.topN < MAX_LRU_TOP_N, (el) => el
+                .text_color(cfg.topN < MAX_LFU_TOP_N ? t.foreground : t.dim)
+                .when(cfg.topN < MAX_LFU_TOP_N, (el) => el
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover).border_color(t.accent))
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
-                    const latest = readLruConfig(shared, setShared, globalThis.localStorage, !checking());
-                    const nextN = clampLruTopN(latest.topN + 1, DEFAULT_LRU_TOP_N);
+                    const latest = readLfuConfig(shared, setShared, globalThis.localStorage, !checking());
+                    const nextN = clampLfuTopN(latest.topN + 1, DEFAULT_LFU_TOP_N);
                     if (state) state.setTopN(nextN, cx);
-                    else saveLruConfig({ topN: nextN }, shared, setShared);
+                    else saveLfuConfig({ topN: nextN }, shared, setShared);
                   }))
                 .child('+'),
             ),
@@ -259,10 +298,10 @@ export function renderSortMenu(state, t) {
         .pb(4)
         .gap(4)
         .items_center()
-        .children(LRU_TOP_N_PRESETS.map((n) => {
+        .children(LFU_TOP_N_PRESETS.map((n) => {
           const active = cfg.topN === n;
           return h_flex()
-            .id(`ag-lru-preset-${n}`)
+            .id(`ag-lfu-preset-${n}`)
             .flex_1()
             .h(24)
             .rounded(5)
@@ -275,7 +314,7 @@ export function renderSortMenu(state, t) {
             .on_click((_e, cx) => {
               cx.stop_propagation();
               if (state) state.setTopN(n, cx);
-              else saveLruConfig({ topN: n }, shared, setShared);
+              else saveLfuConfig({ topN: n }, shared, setShared);
             })
             .child(String(n));
         })),
@@ -287,6 +326,6 @@ export function renderSortMenu(state, t) {
         .pb(2)
         .text_size(10.5)
         .text_color(t.dim)
-        .child(`按最近聚焦/活跃排序，仅展示前 N 个（1–${MAX_LRU_TOP_N}）`),
+        .child(`按使用频次排序（同频按最近使用），前 N 个（1–${MAX_LFU_TOP_N}）`),
     );
 }

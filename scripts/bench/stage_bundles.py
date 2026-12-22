@@ -142,7 +142,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
     if src is not None:
         d = stage_root / "session-agents"
         d.mkdir(parents=True, exist_ok=True)
-        for name in ("names.js", "lru.js", "sort-menu.js"):
+        for name in ("names.js", "lfu.js", "sort-menu.js"):
             shutil.copy2(mods_src / "session-agents" / name, d / name)
         shutil.copy2(mods_src / "compact-spaces" / "machine-aliases.js", d / "machine-aliases.js")
         shutil.copy2(mods_src / "compact-spaces" / "machine-reconnect.js", d / "machine-reconnect.js")
@@ -223,7 +223,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
     if all(x is not None for x in (sheet_main, sheet_spaces, sheet_menus, sheet_agents)):
         d = stage_root / "sheet-side-aliases"
         _copy_files(mods_src / "compact-spaces", d, ("machine-aliases.js", "machine-alias-dialog.js", "machine-reconnect.js", "group-order.js", "reconnect.svg"))
-        _copy_files(mods_src / "session-agents", d, ("lru.js", "sort-menu.js"))
+        _copy_files(mods_src / "session-agents", d, ("lfu.js", "sort-menu.js"))
         sidebar_js = home / "mods" / "sheet-side-aliases" / "sidebar.js"
         if not sidebar_js.is_file():
             sidebar_js = home / "mods" / "sheet-side" / "sidebar.js"
