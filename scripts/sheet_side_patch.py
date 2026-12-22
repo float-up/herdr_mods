@@ -12,6 +12,8 @@ def patch_sheet_side_main(source):
         'import { machineDisplayName, machineTooltipName } from "./machine-aliases.js";\n'
         'import { initMachineAliasDialog, readMachineAliases, renderMachineAliasDialog, releaseMachineAliasDialog } from "./machine-alias-dialog.js";\n'
         'import { MACHINE_RECONNECT_SHARED_KEY, getMachineReconnectState, listReconnectableMachines } from "./machine-reconnect.js";\n'
+        'import { readLruConfig, saveLruConfig } from "./lru.js";\n'
+        'import { SORT_MENU_HEIGHT, SORT_MENU_WIDTH, initSortMenuState, releaseSortMenuState, renderSortMenu } from "./sort-menu.js";\n'
         + source
     )
     source = _replace_once(
@@ -23,13 +25,14 @@ def patch_sheet_side_main(source):
     source = _replace_once(
         source,
         'import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";\n',
-        'import { agents, checking, keys, layout, machines, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";\n',
+        'import { agents, checking, keys, layout, machines, openOverlay, props, run, setShared, shared, spaces, theme, updates, window } from "herdr";\n',
         'main herdr imports',
     )
     source = _replace_once(
         source,
         '    if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }\n',
         '    if (options?.renameMachineDialog) { this.aliasDialog = initMachineAliasDialog(options, cx); return; }\n'
+        '    if (options?.sortMenu) { this.sortMenuState = initSortMenuState(options, cx); return; }\n'
         '    if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }\n'
         '    readMachineAliases();\n',
         'main init',
@@ -108,9 +111,72 @@ def patch_sheet_side_main(source):
     )
     source = _replace_once(
         source,
-        '''      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
+        '''  agentsTitle(t) {
+    const list = agents();
+    const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length : 0;
+    return h_flex().gap(6).items_center().child("Agents")
+      .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))
+      .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
+  }''',
+        '''  agentsTitle(t) {
+    const list = agents();
+    const lruSummary = this.agents?.lastLruSummary;
+    const lruActive = Boolean(lruSummary?.enabled);
+    const needs = (!lruActive && groupedBySpace()) ? list.filter(a => a.status === "blocked").length : 0;
+    const countText = lruActive && lruSummary.hidden > 0
+      ? `${lruSummary.visible}/${lruSummary.total}`
+      : String(list.length);
+    return h_flex().gap(6).items_center().child("Agents")
+      .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(countText)))
+      .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
+  }''',
+        'main agentsTitle lru count',
+    )
+    source = _replace_once(
+        source,
+        '''  agentList(t, narrow) {
+    const grouped = groupedBySpace();
+    const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
+      `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
+      () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
+    return v_flex().size_full().min_h(0).text_size(13)
+      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6).child(sort)))
+      .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+        .tooltip("Older versions and agents inside tmux may not report it.")
+        .child("Agents show up here once they report their status.")))
+      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow)))''',
-        '''      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
+        '''  agentList(t, narrow) {
+    const agentRows = this.agents.rows(t, narrow);
+    const grouped = groupedBySpace();
+    const lruCfg = readLruConfig(shared, setShared, localStorage, !checking());
+    const lruActive = lruCfg.enabled;
+    const openSortMenu = () => openOverlay({ mod: "sheet-side-aliases", kind: "popup", width: SORT_MENU_WIDTH, height: SORT_MENU_HEIGHT, props: { sortMenu: true } });
+    const lruToggle = h_flex().id("sheet-agent-lru").h(20).px(6).rounded(5).flex_none().items_center().justify_center()
+      .text_size(10.5).font_medium().cursor_pointer()
+      .when(lruActive, el => el.bg(t.accent + "22").border_1().border_color(t.accent + "66").text_color(t.accent).hover(s => s.bg(t.accent + "33")))
+      .when(!lruActive, el => el.text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)))
+      .tooltip(lruActive
+        ? `LRU Top ${lruCfg.topN} 已开启 · 左键关闭 · 右键调整数量`
+        : `开启 LRU Top ${lruCfg.topN} 展示 · 右键调整数量`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openSortMenu(); })
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        saveLruConfig({ enabled: !lruActive }, shared, setShared);
+        cx.notify();
+      })
+      .child(lruActive ? `LRU ${lruCfg.topN}` : "LRU");
+    const sort = this.button(t, "sheet-agent-sort", lruActive ? "clock" : (grouped ? "layers" : "clock"),
+      lruActive ? `Agents 显示设置：LRU Top ${lruCfg.topN}` : `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
+      openSortMenu);
+    return v_flex().size_full().min_h(0).text_size(13)
+      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6)
+        .child(h_flex().gap(4).items_center().flex_none().child(lruToggle).child(sort))))
+      .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+        .tooltip("Older versions and agents inside tmux may not report it.")
+        .child("Agents show up here once they report their status.")))
+      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover")
         .on_window_mouse_up("left", (_e, cx) => {
           if (this.agents.dragGroup === null) return;
@@ -125,8 +191,8 @@ def patch_sheet_side_main(source):
         .on_mouse_up("left", (_e, cx) => {
           if (this.agents.dragGroup !== null) this.agents.finishGroupDrag?.(this.agents.dragGroupOver, cx);
         })
-        .children(this.agents.rows(t, narrow)))''',
-        'main agentList drag release',
+        .children(agentRows))''',
+        'main agentList lru and drag release',
     )
     source = _replace_once(
         source,
@@ -162,6 +228,7 @@ def patch_sheet_side_main(source):
         source,
         '  render() {\n    const t = theme();\n    if (this.menu) return this.menu.render(t);\n',
         '  render(cx) {\n    const t = theme();\n    if (this.aliasDialog) return renderMachineAliasDialog(this.aliasDialog, t);\n'
+        '    if (this.sortMenuState) return renderSortMenu(this.sortMenuState, t);\n'
         '    if (this.menu) return this.menu.render(t);\n'
         '    this.spaces?.syncSharedReconnect?.(cx);\n'
         '    this.spaces?.armTimers?.(cx);\n'
@@ -184,6 +251,10 @@ def patch_sheet_side_main(source):
     if (this.aliasDialog) {
       releaseMachineAliasDialog(this.aliasDialog);
       this.aliasDialog = null;
+    }
+    if (this.sortMenuState) {
+      releaseSortMenuState(this.sortMenuState);
+      this.sortMenuState = null;
     }
     try { this.menu?.handle?.release?.(); } catch {}
     try { this.menu?.scroll?.release?.(); } catch {}
@@ -966,6 +1037,7 @@ def patch_sheet_side_agents(source):
         'import { machineDisplayName } from "./machine-aliases.js";\n'
         'import { readMachineAliases } from "./machine-alias-dialog.js";\n'
         'import { AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, applyOrder, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
+        'import { createLruTracker, getAgentLruTime, readLruConfig, saveLruConfig, selectLruTopN, touchLruAgent, updateLruTracker } from "./lru.js";\n'
         + source
     )
     source = _replace_once(
@@ -981,7 +1053,8 @@ def patch_sheet_side_agents(source):
         '      const savedFolded = persist ? JSON.parse(localStorage.getItem("agents.folded") ?? "[]") : [];\n'
         '      this.folded = new Set(Array.isArray(savedFolded) ? savedFolded.filter((x) => typeof x === "string").slice(0, 200) : []);\n'
         '    } catch { this.folded = new Set(); }\n'
-        '    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n    this._ageTimer = null;\n    this._lastAgentOrderKey = null;\n',
+        '    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n    this._ageTimer = null;\n    this._lastAgentOrderKey = null;\n'
+        '    this.lru = createLruTracker(localStorage, persist);\n    this.lastLruSummary = null;\n',
         'agents drag init',
     )
     source = _replace_once(
@@ -1010,8 +1083,21 @@ def patch_sheet_side_agents(source):
     source = _replace_once(
         source,
         '  row(t, a, { label, detail }, members, now, byPriority, folded, forced) {',
-        '  row(t, a, { label, detail }, members, now, byPriority, folded, forced, groupSpace = null, aliases = null) {',
+        '  row(t, a, { label, detail }, members, now, byPriority, folded, forced, groupSpace = null, aliases = null, lruActive = false) {',
         'agents row signature',
+    )
+    source = _replace_once(
+        source,
+        '    const duration = age(now - this.changed[a.address].at);\n',
+        '    const lruTs = lruActive ? getAgentLruTime(this.lru, a, this.changed) : this.changed[a.address].at;\n'
+        '    const duration = age(now - (lruTs || this.changed[a.address].at));\n',
+        'agents row duration lru',
+    )
+    source = _replace_once(
+        source,
+        '    const full = byPriority || a.pinned;\n',
+        '    const full = lruActive || byPriority || a.pinned;\n',
+        'agents row full title in lru',
     )
     source = _replace_once(
         source,
@@ -1035,8 +1121,14 @@ def patch_sheet_side_agents(source):
         '      .on_click(() => run("pane.focus", { pane: a.pane }))\n',
         '      .on_mouse_move((_e, cx) => { if (groupSpace && this.dragGroup !== null && this.dragGroupOver !== groupSpace) { this.dragGroupOver = groupSpace; this.dragGroupMoved = true; cx.notify(); } })\n'
         '      .on_mouse_up("left", (_e, cx) => { if (groupSpace && this.dragGroup !== null) { cx.stop_propagation(); this.finishGroupDrag?.(groupSpace, cx); } })\n'
-        '      .on_click(() => run("pane.focus", { pane: a.pane }))\n',
+        '      .on_click(() => { touchLruAgent(this.lru, a.address, Date.now()); run("pane.focus", { pane: a.pane }); })\n',
         'agents row drag target',
+    )
+    source = _replace_once(
+        source,
+        '      .child(mark(t, a.status, byPriority && !a.pinned));\n',
+        '      .child(mark(t, a.status, !lruActive && byPriority && !a.pinned));\n',
+        'agents row status badge lru',
     )
     source = _replace_once(
         source,
@@ -1064,7 +1156,42 @@ def patch_sheet_side_agents(source):
     setAgentOrder(ordered.map(({ agent }) => agent.address));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(''',
-        '''    const ordered = [...pinned, ...rest];
+        '''    const focusedState = focused();
+    const focusedAgentAddr = list.find(a => a.focused)?.address
+      ?? (focusedState?.terminal && listed.has(focusedState.terminal) ? focusedState.terminal : null)
+      ?? focusedState?.agent
+      ?? null;
+    this.lru ??= createLruTracker(localStorage, this.persist);
+    updateLruTracker(this.lru, list, {
+      now,
+      focusedAddr: focusedAgentAddr,
+      changedMap: this.changed,
+      helpersMap: helpers,
+    });
+    const lruCfg = readLruConfig(shared, setShared, localStorage, this.persist);
+    const lruActive = lruCfg.enabled;
+    const totalCount = pinned.length + rest.length;
+    let lruSelection = { visible: rest, hidden: [], hiddenBlocked: 0, hiddenWorking: 0 };
+    if (lruActive) {
+      lruSelection = selectLruTopN([...pinned, ...rest], {
+        topN: lruCfg.topN,
+        getAgent: item => item.agent,
+        getTime: item => getAgentLruTime(this.lru, item.agent, this.changed),
+        getFallbackTime: item => this.changed[item.agent.address]?.at ?? 0,
+        getSeq: item => item.agent.seq ?? 0,
+        getState: item => item.state,
+      });
+    }
+    const activePinned = lruActive ? [] : pinned;
+    const activeRest = lruActive ? lruSelection.visible : rest;
+    const ordered = [...activePinned, ...activeRest];
+    this.lastLruSummary = {
+      enabled: lruActive,
+      topN: lruCfg.topN,
+      visible: ordered.length,
+      total: totalCount,
+      hidden: lruSelection.hidden.length,
+    };
     const emitOrder = (addrs) => {
       const key = addrs.join("\\0");
       if (key !== this._lastAgentOrderKey) {
@@ -1123,13 +1250,17 @@ def patch_sheet_side_agents(source):
           ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
       }) : [])];
     });''',
-        '''    const savedSpaceOrder = !byPriority
+        '''    const savedSpaceOrder = !lruActive && !byPriority
       ? readSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, shared, setShared)
       : [];
-    const pinnedGroup = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned, state: null, space: null }] : [];
+    const pinnedGroup = activePinned.length ? [{ id: "pinned", label: "Pinned", members: activePinned, state: null, space: null }] : [];
     let bodyGroups = [];
-    if (byPriority) {
-      for (const item of rest) {
+    if (lruActive) {
+      if (activeRest.length) {
+        bodyGroups = [{ id: "lru-recent", label: `Recent · Top ${lruCfg.topN}`, members: activeRest, state: null, space: null, hideHeader: true }];
+      }
+    } else if (byPriority) {
+      for (const item of activeRest) {
         const { state } = item;
         const section = state ?? "idle";
         const id = `status-${section}`;
@@ -1138,7 +1269,7 @@ def patch_sheet_side_agents(source):
       }
     } else {
       const bySpace = new Map();
-      for (const item of rest) {
+      for (const item of activeRest) {
         const key = item.agent.space ?? "";
         let group = bySpace.get(key);
         if (!group) {
@@ -1151,8 +1282,8 @@ def patch_sheet_side_agents(source):
       bodyGroups = applyOrder(bodyGroups, savedSpaceOrder, g => g.space);
     }
     const groups = [...pinnedGroup, ...bodyGroups];
-    const spaceGroupKeys = !byPriority ? bodyGroups.map(g => g.space) : [];
-    const dragFromGroupIdx = !byPriority && this.dragGroup !== null ? spaceGroupKeys.indexOf(this.dragGroup) : -1;
+    const spaceGroupKeys = !lruActive && !byPriority ? bodyGroups.map(g => g.space) : [];
+    const dragFromGroupIdx = !lruActive && !byPriority && this.dragGroup !== null ? spaceGroupKeys.indexOf(this.dragGroup) : -1;
     const finishGroupDrag = (targetSpace, cx) => {
       const from = this.dragGroup;
       const over = this.dragGroupOver;
@@ -1160,7 +1291,7 @@ def patch_sheet_side_agents(source):
       this.dragGroup = null;
       this.dragGroupOver = null;
       this.dragGroupMoved = false;
-      if (!byPriority && from !== null && targetSpace && over === targetSpace && from !== targetSpace) {
+      if (!lruActive && !byPriority && from !== null && targetSpace && over === targetSpace && from !== targetSpace) {
         const next = reorderKeys(spaceGroupKeys, savedSpaceOrder, from, targetSpace);
         if (next) saveSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, next, setShared);
         cx.notify();
@@ -1174,13 +1305,13 @@ def patch_sheet_side_agents(source):
     const aliases = readMachineAliases();
     const choices = helperChoices();
     const defaultFolded = layoutOptions().helpers === "folded";
-    return groups.flatMap(({ id, label, members, state, space }) => {
+    const groupRows = groups.flatMap(({ id, label, members, state, space, hideHeader }) => {
       const idle = state === "idle";
-      const open = idle ? this.idleOpen : !this.folded.has(id);
+      const open = hideHeader ? true : (idle ? this.idleOpen : !this.folded.has(id));
       const top = members.reduce((top, { agent }) => urgency(agent.status) > urgency(top) ? agent.status : top, null);
-      const draggable = !byPriority && Boolean(space);
+      const draggable = !lruActive && !byPriority && Boolean(space);
       const groupIdx = draggable ? spaceGroupKeys.indexOf(space) : -1;
-      const header = h_flex().relative().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
+      const header = hideHeader ? null : h_flex().relative().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
         .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
         .when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))))
         .rounded(7).hover(s => s.bg(t.hover)).cursor_pointer()
@@ -1229,15 +1360,33 @@ def patch_sheet_side_agents(source):
         .child(div().flex_1())
         .when(!open && !byPriority && top && top !== "idle", el => el.child(mark(t, top, true)))
         .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
-      return [header, ...(open ? members.flatMap(({ agent: a }) => {
+      const itemRows = open ? members.flatMap(({ agent: a }) => {
         const kids = helpers.get(a.address);
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? defaultFolded) && !forced;
-        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, draggable ? space : null, aliases),
-          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority, draggable ? space : null)))];
-      }) : [])];
-    });''',
+        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, draggable ? space : null, aliases, lruActive),
+          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, !lruActive && byPriority, draggable ? space : null)))];
+      }) : [];
+      return header ? [header, ...itemRows] : itemRows;
+    });
+    if (lruActive && lruSelection.hidden.length > 0) {
+      groupRows.push(
+        h_flex().id("sheet-lru-more").mt(4).px(8).h(26).flex_none().rounded(7).items_center().justify_between().gap(6)
+          .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("关闭 LRU 限制并展示全部 Agent")
+          .on_click((_e, cx) => {
+            saveLruConfig({ enabled: false }, shared, setShared);
+            cx.notify();
+          })
+          .child(h_flex().min_w(0).gap(5).items_center()
+            .child(div().truncate().child(`还有 ${lruSelection.hidden.length} 个较早的 Agent`))
+            .when(lruSelection.hiddenBlocked > 0, el => el.child(div().flex_none().text_color(t.blocked).child(`· ${lruSelection.hiddenBlocked} 待处理`)))
+            .when(lruSelection.hiddenBlocked === 0 && lruSelection.hiddenWorking > 0, el => el.child(div().flex_none().text_color(t.working).child(`· ${lruSelection.hiddenWorking} 运行中`))))
+          .child(div().flex_none().text_color(t.accent).child("展开全部")),
+      );
+    }
+    return groupRows;''',
         'agents space group order and drag',
     )
     return source

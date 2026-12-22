@@ -80,6 +80,12 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("getTree(a.address)", patched)
         self.assertIn('localStorage.getItem("agents.folded")', patched)
         self.assertIn('localStorage.setItem("agents.folded"', patched)
+        self.assertIn("createLruTracker(localStorage, !checking())", patched)
+        self.assertIn("selectLruTopN(list", patched)
+        self.assertIn('id("ag-lru-toggle")', patched)
+        self.assertIn('id("ag-lru-more")', patched)
+        self.assertIn("renderSortMenu(this.sortMenuState, t)", patched)
+        self.assertIn("releaseSortMenuState(this.sortMenuState)", patched)
 
     def test_patch_chrome_refines_sidebar_brand_and_footer(self):
         upstream = HERDR_HOME / "mods/workspace-chrome/main.js"
@@ -225,6 +231,11 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn("applyOrder(bodyGroups, savedSpaceOrder, g => g.space)", patched_agents)
         self.assertIn("finishGroupDrag", patched_agents)
         self.assertIn('localStorage.getItem("agents.folded")', patched_agents)
+        self.assertIn("selectLruTopN([...pinned, ...rest]", patched_agents)
+        self.assertIn('id("sheet-lru-more")', patched_agents)
+        self.assertIn('id("sheet-agent-lru")', patched_main)
+        self.assertIn("renderSortMenu(this.sortMenuState, t)", patched_main)
+        self.assertIn("releaseSortMenuState(this.sortMenuState)", patched_main)
 
 
 if __name__ == "__main__":

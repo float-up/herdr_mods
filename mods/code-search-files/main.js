@@ -63,6 +63,7 @@ import {
   MAX_CACHE_WINDOWS, LARGE_JUMP_DEBOUNCE_MS,
   formatBytes, formatWindowRange, looksLikeTooLargeError, parseJumpOffset,
   isLargeFragmentEditable, isFullEditEligible, createWindowCache, lineRangeForByteOffset,
+  byteOffsetForUtf16Offset, nearestLargeMatchIndex, matchRangeInLargeWindow,
   readLargeFileWindow, searchLargeFile, lookupLargeCache, downloadLargeToCache,
   dropLargeCacheFile, computeLargeFileSha, readLargeFullText, saveLargeFragment, saveLargeFullText,
 } from './large-file.js';
@@ -395,6 +396,7 @@ function createBuffer(req, root) {
     largeSearchSerial: 0,
     largePrefetchInFlight: false,
     largeHighlightOffset: null,
+    largeAutoHighlightRange: null,
     largeReadNotice: null,
     lastUsedAt: Date.now(),
   };
@@ -2452,6 +2454,7 @@ export default class SearchFiles extends View {
     buf.largeSearchTruncated = false;
     buf.largeSearchError = null;
     buf.largeSearchOpen = false;
+    buf.largeAutoHighlightRange = null;
     buf.largeJumpError = null;
     buf.largeReadNotice = null;
     buf.gitCommitLoading = false;
@@ -2539,8 +2542,16 @@ export default class SearchFiles extends View {
     });
   }
 
-  applyLargeWindow(buf, win, cx, { focus = false, highlightOffset = null, forceRecreateEditor = false, preserveStat = false } = {}) {
+  applyLargeWindow(buf, win, cx, {
+    focus = false,
+    highlightOffset = null,
+    highlightSearch = null,
+    preserveSelection = false,
+    forceRecreateEditor = false,
+    preserveStat = false,
+  } = {}) {
     if (!buf || !win) return;
+    const prevWin = buf.largeWindow;
     buf.largeWindow = win;
     if (win.stat && !preserveStat) buf.largeStat = win.stat;
     buf.largeHighlightOffset = highlightOffset;
@@ -2558,16 +2569,20 @@ export default class SearchFiles extends View {
       buf.text = '';
       buf.savedText = '';
       buf.lineOffsets = [0];
+      buf.largeAutoHighlightRange = null;
       return;
     }
 
     const text = win.text ?? '';
-    buf.text = text;
-    buf.savedText = text;
-    buf.dirty = false;
-    buf.lineOffsets = buildLineOffsets(text);
     const editable = buf.largeEditMode === 'fragment';
     const wantRecreate = forceRecreateEditor || !buf.editor || Boolean(buf._largeEditorReadonly) === editable;
+    const sameWindow = prevWin === win && !wantRecreate;
+    if (!sameWindow) {
+      buf.text = text;
+      buf.savedText = text;
+      buf.dirty = false;
+      buf.lineOffsets = buildLineOffsets(text);
+    }
     if (wantRecreate) {
       buf.editor?.release();
       buf.editor = EditorState.new({
@@ -2584,15 +2599,29 @@ export default class SearchFiles extends View {
       buf.editor.on('change', (_ev, cx) => this.handleBufferEditorChange(buf, cx));
       buf.editor.on('focus', (_ev, cx) => this.startCursorTimer(cx));
       buf.editor.on('blur', () => this.stopCursorTimer());
-    } else {
+    } else if (!sameWindow) {
       buf.suppressEditorChange = true;
       try { buf.editor.set_value(text); } finally { buf.suppressEditorChange = false; }
     }
 
-    if (highlightOffset !== null && highlightOffset >= win.byteStart && highlightOffset <= win.byteEnd) {
-      try { buf.editor.set_selected_range(lineRangeForByteOffset(win, highlightOffset)); } catch { /* ignore */ }
+    if (preserveSelection && sameWindow) {
+      if (highlightOffset !== null && buf.editor) {
+        try {
+          const cur = buf.editor.selected_range();
+          buf.largeAutoHighlightRange = cur && cur.end > cur.start
+            ? { start: cur.start, end: cur.end, window: win }
+            : null;
+        } catch { buf.largeAutoHighlightRange = null; }
+      }
+    } else if (highlightOffset !== null && highlightOffset >= win.byteStart && highlightOffset <= win.byteEnd) {
+      const range = matchRangeInLargeWindow(win, highlightOffset, highlightSearch, findMatches);
+      try { buf.editor.set_selected_range(range); } catch { /* ignore */ }
+      buf.largeAutoHighlightRange = range.end > range.start
+        ? { start: range.start, end: range.end, window: win }
+        : null;
     } else {
       try { buf.editor.set_selected_range({ start: 0, end: 0 }); } catch { /* ignore */ }
+      buf.largeAutoHighlightRange = null;
     }
 
     if (focus && this.activeBufferId === buf.id && !this.findOpen) {
@@ -2619,13 +2648,27 @@ export default class SearchFiles extends View {
     const offset = Math.max(0, Math.floor(Number(nav?.offset) || 0));
     const length = nav?.length || LARGE_WINDOW_BYTES;
     const highlightOffset = nav?.highlightOffset ?? null;
+    const highlightSearch = nav?.highlightSearch ?? null;
+    const preserveSelection = Boolean(nav?.preserveSelection);
     const immediate = Boolean(nav?.immediate);
     buf.largeJumpError = null;
 
-    // Fast path: reuse in-memory LRU cache whenever the requested offset is already covered.
-    if (mode === 'center' && buf.largeWindowCache) {
+    // Fast path: prefer the currently displayed window when it already covers `target`,
+    // then fall back to the in-memory LRU cache to avoid shrinking/flashing windows.
+    if (mode === 'center') {
       const target = highlightOffset ?? offset;
-      const cached = buf.largeWindowCache.findContaining(target, 512);
+      let cached = null;
+      const curWin = buf.largeWindow;
+      if (curWin && !curWin.binary) {
+        const lo = curWin.byteStart + (curWin.bof ? 0 : 512);
+        const hi = curWin.byteEnd - (curWin.eof ? 0 : 512);
+        if ((target >= lo && target < Math.max(lo + 1, hi)) || (curWin.eof && target >= lo && target <= curWin.byteEnd)) {
+          cached = curWin;
+        }
+      }
+      if (!cached && buf.largeWindowCache) {
+        cached = buf.largeWindowCache.findContaining(target, 512);
+      }
       if (cached) {
         buf.largeJumpSerial++;
         buf.largeJumpDebounceTimer?.cancel();
@@ -2634,6 +2677,8 @@ export default class SearchFiles extends View {
         this.applyLargeWindow(buf, cached, cx, {
           focus: !this.findOpen,
           highlightOffset,
+          highlightSearch,
+          preserveSelection,
           forceRecreateEditor: Boolean(buf._largeEditorReadonly === false),
           preserveStat: Boolean(buf.on && buf.largeStat),
         });
@@ -2691,6 +2736,8 @@ export default class SearchFiles extends View {
           this.applyLargeWindow(buf, win, cx, {
             focus: !this.findOpen,
             highlightOffset,
+            highlightSearch,
+            preserveSelection: false,
             forceRecreateEditor: Boolean(buf._largeEditorReadonly === false),
             preserveStat: usedLocal,
           });
@@ -2796,6 +2843,68 @@ export default class SearchFiles extends View {
     cx?.notify?.();
   }
 
+  isLargeSearchResultCurrent(buf) {
+    if (!buf?.largeMode || !this.findQuery) return false;
+    return (
+      buf.largeSearchQuery === this.findQuery
+      && Boolean(buf.largeSearchCase) === Boolean(this.findCase)
+      && Boolean(buf.largeSearchWord) === Boolean(this.findWord)
+      && Boolean(buf.largeSearchRegex) === Boolean(this.findRegex)
+    );
+  }
+
+  clearLargeSearchState(buf, { keepQuery = false } = {}) {
+    if (!buf) return;
+    if (buf.largeSearchLoading) {
+      buf.largeSearchSerial++;
+      buf.largeSearchLoading = false;
+    }
+    if (!keepQuery) buf.largeSearchQuery = '';
+    buf.largeSearchMatches = [];
+    buf.largeSearchIndex = -1;
+    buf.largeSearchTruncated = false;
+    buf.largeSearchError = null;
+    buf.largeSearchOpen = false;
+    buf.largeAutoHighlightRange = null;
+  }
+
+  currentLargeCursorAnchor(buf) {
+    const win = buf?.largeWindow;
+    if (!win || win.binary) return { lineByteOffset: 0, range: null, window: null };
+    const text = typeof buf.text === 'string' ? buf.text : (win.text ?? '');
+    let range = null;
+    if (buf.editor) {
+      try { range = buf.editor.selected_range(); } catch { range = null; }
+    }
+    const start = Math.max(0, Math.min(text.length, Number(range?.start) || 0));
+    const lineStart = start === 0 ? 0 : (text.lastIndexOf('\n', start - 1) + 1);
+    return {
+      lineByteOffset: byteOffsetForUtf16Offset(win, lineStart),
+      range,
+      window: win,
+    };
+  }
+
+  selectedLargeSeed(buf) {
+    if (!buf?.largeMode || buf.largeWindow?.binary || this.blameMode || !buf.editor) return null;
+    const text = typeof buf.text === 'string' ? buf.text : (buf.largeWindow?.text ?? '');
+    if (!text) return null;
+    let range;
+    try { range = buf.editor.selected_range(); } catch { return null; }
+    if (!range || range.end <= range.start) return null;
+    const auto = buf.largeAutoHighlightRange;
+    if (
+      auto
+      && auto.window === buf.largeWindow
+      && auto.start === range.start
+      && auto.end === range.end
+      && this.isLargeSearchResultCurrent(buf)
+    ) {
+      return null;
+    }
+    return extractSeedQuery(text, range);
+  }
+
   handleLargeFindSubmit(delta, cx) {
     const buf = this.activeBuffer();
     if (!buf?.largeMode || !this.findInput) return;
@@ -2804,19 +2913,12 @@ export default class SearchFiles extends View {
     this.findQuery = query;
     this.findHistory?.remember(query);
     if (!query) {
-      buf.largeSearchMatches = [];
-      buf.largeSearchIndex = -1;
-      buf.largeSearchTruncated = false;
-      buf.largeSearchError = null;
-      buf.largeSearchOpen = false;
+      this.clearLargeSearchState(buf);
       cx.notify();
       return;
     }
     if (
-      buf.largeSearchQuery === query
-      && buf.largeSearchCase === this.findCase
-      && buf.largeSearchWord === this.findWord
-      && buf.largeSearchRegex === this.findRegex
+      this.isLargeSearchResultCurrent(buf)
       && buf.largeSearchMatches.length > 0
       && !buf.largeSearchLoading
     ) {
@@ -2829,6 +2931,10 @@ export default class SearchFiles extends View {
   runLargeSearch(buf, cx) {
     if (!buf?.largeMode || !this.findQuery) return;
     if (buf.largeWindow?.binary) {
+      buf.largeSearchQuery = this.findQuery;
+      buf.largeSearchCase = this.findCase;
+      buf.largeSearchWord = this.findWord;
+      buf.largeSearchRegex = this.findRegex;
       buf.largeSearchError = '二进制文件不支持文本搜索';
       cx.notify();
       return;
@@ -2839,6 +2945,8 @@ export default class SearchFiles extends View {
     const caseSensitive = this.findCase;
     const wholeWord = this.findWord;
     const regex = this.findRegex;
+    const anchor = this.currentLargeCursorAnchor(buf);
+    const highlightSearch = { query, caseSensitive, wholeWord, regex };
     buf.largeSearchQuery = query;
     buf.largeSearchCase = caseSensitive;
     buf.largeSearchWord = wholeWord;
@@ -2849,6 +2957,7 @@ export default class SearchFiles extends View {
     buf.largeSearchIndex = -1;
     buf.largeSearchTruncated = false;
     buf.largeSearchOpen = true;
+    buf.largeAutoHighlightRange = null;
     cx.notify();
 
     cx.spawn(async cx => {
@@ -2865,6 +2974,7 @@ export default class SearchFiles extends View {
             caseSensitive,
             wholeWord,
             regex,
+            anchorOffset: anchor.lineByteOffset,
             exec,
           });
         } catch (localErr) {
@@ -2880,6 +2990,7 @@ export default class SearchFiles extends View {
             caseSensitive,
             wholeWord,
             regex,
+            anchorOffset: anchor.lineByteOffset,
             exec,
           });
         }
@@ -2896,15 +3007,35 @@ export default class SearchFiles extends View {
           }
         }
         if (buf.largeSearchMatches.length > 0) {
-          buf.largeSearchIndex = 0;
-          const first = buf.largeSearchMatches[0];
-          this.navigateLargeWindow(buf, {
-            mode: 'center',
-            offset: first.byteOffset,
-            length: JUMP_WINDOW_BYTES,
-            highlightOffset: first.byteOffset,
-            immediate: true,
-          }, cx);
+          const startIdx = nearestLargeMatchIndex(buf.largeSearchMatches, anchor.lineByteOffset);
+          buf.largeSearchIndex = startIdx;
+          try { this.largeSearchScroll?.scroll_to_item(startIdx); } catch { /* ignore */ }
+          const first = buf.largeSearchMatches[startIdx];
+          const stayOnCurrentSelection = Boolean(
+            anchor.window
+            && buf.largeWindow === anchor.window
+            && first.byteOffset === anchor.lineByteOffset
+            && anchor.range
+            && anchor.range.end > anchor.range.start
+          );
+          if (stayOnCurrentSelection) {
+            buf.largeHighlightOffset = first.byteOffset;
+            buf.largeAutoHighlightRange = {
+              start: anchor.range.start,
+              end: anchor.range.end,
+              window: buf.largeWindow,
+            };
+            this.prefetchNextLargeSearchWindow(buf, cx);
+          } else {
+            this.navigateLargeWindow(buf, {
+              mode: 'center',
+              offset: first.byteOffset,
+              length: JUMP_WINDOW_BYTES,
+              highlightOffset: first.byteOffset,
+              highlightSearch,
+              immediate: true,
+            }, cx);
+          }
         }
       } catch (err) {
         if (serial === buf.serial && searchSerial === buf.largeSearchSerial) {
@@ -2920,13 +3051,14 @@ export default class SearchFiles extends View {
   stepLargeSearch(delta, cx) {
     const buf = this.activeBuffer();
     if (!buf?.largeMode) return;
-    const total = buf.largeSearchMatches.length;
+    const isCurrent = this.isLargeSearchResultCurrent(buf);
+    const total = isCurrent ? buf.largeSearchMatches.length : 0;
     if (!total) {
       if (!this.findOpen) {
         this.openFind(cx);
         return;
       }
-      if (this.findQuery) this.runLargeSearch(buf, cx);
+      if (this.findQuery && !buf.largeSearchLoading) this.runLargeSearch(buf, cx);
       return;
     }
     const nextIdx = stepMatchIndex(total, buf.largeSearchIndex, delta);
@@ -2943,6 +3075,12 @@ export default class SearchFiles extends View {
       offset: hit.byteOffset,
       length: JUMP_WINDOW_BYTES,
       highlightOffset: hit.byteOffset,
+      highlightSearch: {
+        query: buf.largeSearchQuery,
+        caseSensitive: buf.largeSearchCase,
+        wholeWord: buf.largeSearchWord,
+        regex: buf.largeSearchRegex,
+      },
       immediate: false,
     }, cx);
     cx.notify();
@@ -4196,10 +4334,33 @@ export default class SearchFiles extends View {
     const wasOpen = this.findOpen;
     if (!wasOpen) this.findHistory?.reset();
     if (active?.largeMode && active.largeEditMode === 'readonly') {
+      const seed = this.selectedLargeSeed(active);
+      if (seed) {
+        if (wasOpen && this.findQuery && this.findQuery !== seed) this.findHistory?.remember(this.findQuery);
+        this.findQuery = seed;
+        this.findInput.set_value(seed);
+      }
       this.findOpen = true;
       this.findInput.focus();
       if (this.findQuery.length > 0) {
         try { this.findInput.set_selected_range({ start: 0, end: this.findQuery.length }); } catch { /* ignore */ }
+      }
+      if (seed && !active.largeWindow?.binary) {
+        if (this.isLargeSearchResultCurrent(active) && !active.largeSearchError && !active.largeSearchLoading) {
+          if (active.largeSearchMatches.length > 0) {
+            const anchor = this.currentLargeCursorAnchor(active);
+            const idx = nearestLargeMatchIndex(active.largeSearchMatches, anchor.lineByteOffset);
+            active.largeSearchIndex = idx;
+            active.largeSearchOpen = true;
+            try { this.largeSearchScroll?.scroll_to_item(idx); } catch { /* ignore */ }
+            if (anchor.range && anchor.range.end > anchor.range.start && anchor.window === active.largeWindow) {
+              active.largeAutoHighlightRange = { start: anchor.range.start, end: anchor.range.end, window: active.largeWindow };
+            }
+          }
+        } else {
+          this.runLargeSearch(active, cx);
+          return;
+        }
       }
       cx.notify();
       return;
@@ -4235,7 +4396,13 @@ export default class SearchFiles extends View {
     if (!this.findOpen) return;
     this.findOpen = false;
     const active = this.activeBuffer();
-    if (active?.largeMode) active.largeSearchOpen = false;
+    if (active?.largeMode) {
+      active.largeSearchOpen = false;
+      if (active.largeSearchLoading) {
+        active.largeSearchSerial++;
+        active.largeSearchLoading = false;
+      }
+    }
     releaseFindSpotlight(this, cx);
     if (this.blameMode) this.blameHandle.focus();
     else if (this.code) this.code.focus();
@@ -4274,12 +4441,8 @@ export default class SearchFiles extends View {
 
     const active = this.activeBuffer();
     if (active?.largeMode && active.largeEditMode === 'readonly') {
-      if (!nextQuery) {
-        active.largeSearchMatches = [];
-        active.largeSearchIndex = -1;
-        active.largeSearchTruncated = false;
-        active.largeSearchError = null;
-        active.largeSearchOpen = false;
+      if (!nextQuery || !this.isLargeSearchResultCurrent(active)) {
+        this.clearLargeSearchState(active);
       }
       cx.notify();
       return;
@@ -4329,7 +4492,7 @@ export default class SearchFiles extends View {
     const active = this.activeBuffer();
     if (active?.largeMode && active.largeEditMode === 'readonly') {
       if (this.findInput) this.findInput.focus();
-      if (this.findQuery && active.largeSearchQuery) {
+      if (this.findQuery && active.largeSearchQuery === this.findQuery) {
         this.runLargeSearch(active, cx);
       } else {
         cx.notify();
@@ -4661,19 +4824,24 @@ export default class SearchFiles extends View {
     const activeBuf = this.activeBuffer();
     const isLargeReadonly = Boolean(activeBuf?.largeMode && activeBuf.largeEditMode === 'readonly');
     if (isLargeReadonly) {
-      const hits = activeBuf.largeSearchMatches || [];
-      const countText = activeBuf.largeSearchLoading
+      const resultCurrent = this.isLargeSearchResultCurrent(activeBuf);
+      const searchLoading = Boolean(activeBuf.largeSearchLoading && resultCurrent);
+      const searchError = resultCurrent ? activeBuf.largeSearchError : null;
+      const hits = resultCurrent ? (activeBuf.largeSearchMatches || []) : [];
+      const countText = searchLoading
         ? '索引中…'
-        : activeBuf.largeSearchError
+        : searchError
           ? '搜索错误'
-          : (activeBuf.largeSearchQuery && !activeBuf.largeSearchMatches.length
+          : (resultCurrent && !hits.length
             ? '无结果'
             : (hits.length
               ? `${Math.max(1, activeBuf.largeSearchIndex + 1)} / ${activeBuf.largeSearchTruncated ? `${hits.length}+` : hits.length}`
               : ''));
-      const noHit = Boolean(activeBuf.largeSearchQuery && !activeBuf.largeSearchLoading && !activeBuf.largeSearchError && hits.length === 0);
+      const noHit = Boolean(resultCurrent && !searchLoading && !searchError && hits.length === 0);
       const hasMatches = hits.length > 0;
-      const barW = Math.min(540, Math.max(280, editorW - 28));
+      const selectedSeed = this.selectedLargeSeed(activeBuf);
+      const showSearchSelected = Boolean(selectedSeed && selectedSeed !== this.findQuery);
+      const barW = Math.min(560, Math.max(280, editorW - 28));
       const listH = Math.min(220, hits.length * 26);
       const optBtn = (id, label, active, tip, key) => div().id(id).h(22).px(5).flex_none()
         .flex().items_center().justify_center().rounded(5).text_size(11).font_semibold().cursor_pointer()
@@ -4690,12 +4858,20 @@ export default class SearchFiles extends View {
         .child(h_flex().id('files-find-bar').w_full().h(36).px(8).gap(5).items_center()
           .rounded(8).bg(t.surface).border_1().border_color(t.border).shadow_lg().text_size(12)
           .child(div().flex_1().min_w(72).h(24).rounded(5).overflow_hidden()
-            .key_context('SearchKeywordHistory').tooltip('输入后按 Enter 搜索全文件（不会边打字边发请求）')
+            .key_context('SearchKeywordHistory').tooltip('输入后按 Enter 搜索全文件（选中正文按 ⌘F 自动填入并搜索）')
             .on_action('search-history.previous', (_ev, cx) => this.recallFindHistory(-1, cx))
             .on_action('search-history.next', (_ev, cx) => this.recallFindHistory(1, cx))
             .bg(t.background).border_1()
-            .border_color(activeBuf.largeSearchError ? alpha(p.redFill, 'aa') : noHit ? alpha(p.amberFill, '88') : t.border)
+            .border_color(searchError ? alpha(p.redFill, 'aa') : noHit ? alpha(p.amberFill, '88') : t.border)
             .child(Input.new(this.findInput).w_full().h_full().text_size(12)))
+          .when(showSearchSelected, el => el.child(div().id('files-find-search-selected').h(22).px(6).flex_none()
+            .flex().items_center().justify_center().rounded(5).text_size(10.5).font_semibold().cursor_pointer()
+            .border_1().border_color(alpha(p.blueFill, '99'))
+            .bg(alpha(p.blueFill, p.dark ? '30' : '1e'))
+            .text_color(p.blue).hover(s => s.bg(t.hover))
+            .tooltip(`搜索选中文字「${selectedSeed}」(⌘F)`)
+            .on_click((_e, cx) => this.openFind(cx))
+            .child('搜选中')))
           .child(div().id('files-large-find-run').h(22).px(7).flex_none()
             .flex().items_center().justify_center().rounded(5).text_size(11).font_semibold().cursor_pointer()
             .border_1().border_color(alpha(p.blueFill, '88'))
@@ -4709,8 +4885,8 @@ export default class SearchFiles extends View {
           .child(optBtn('files-find-regex', '.*', this.findRegex, '正则表达式 (Alt+R)', 'findRegex'))
           .when(Boolean(countText), el => el.child(div().id('files-find-count').flex_none().px(3)
             .text_size(10.5).font_semibold()
-            .text_color(activeBuf.largeSearchError ? p.red : noHit ? p.amber : t.muted)
-            .when(Boolean(activeBuf.largeSearchError), e => e.tooltip(activeBuf.largeSearchError))
+            .text_color(searchError ? p.red : noHit ? p.amber : t.muted)
+            .when(Boolean(searchError), e => e.tooltip(searchError))
             .child(countText)))
           .when(hasMatches, el => el.child(div().id('files-large-find-list-toggle').h(22).px(5).flex_none()
             .flex().items_center().justify_center().rounded(5).text_size(10.5).font_semibold().cursor_pointer()
@@ -4740,7 +4916,7 @@ export default class SearchFiles extends View {
             .tooltip('关闭查找 (Esc)')
             .on_click((_e, cx) => { activeBuf.largeSearchOpen = false; this.closeFind(cx); })
             .child('✕')))
-        .when(activeBuf.largeSearchOpen && hasMatches, el => el.child(
+        .when(resultCurrent && activeBuf.largeSearchOpen && hasMatches, el => el.child(
           v_flex().id('files-large-find-results').relative().w_full().h(listH + 2)
             .rounded(8).bg(t.surface).border_1().border_color(t.border).shadow_lg().overflow_hidden()
             .child(v_virtual_list('files-large-hits', hits.length, 26,

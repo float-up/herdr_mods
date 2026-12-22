@@ -861,7 +861,7 @@ export function installModuleHooks() {
     export const appHome = () => { const r = rt(); r._countFfi('appHome'); return r.appHomeDir; };
     export const checking = () => { const r = rt(); r._countFfi('checking'); return r.isChecking; };
     export const placement = () => { const r = rt(); r._countFfi('placement'); return { edge: 'right', align: 'end', vertical: true, hovered: false, dragging: false }; };
-    export const setAgentOrder = (addrs) => { const r = rt(); r._countFfi('setAgentOrder'); return null; };
+    export const setAgentOrder = (addrs) => { const r = rt(); r._countFfi('setAgentOrder'); r.state.agentOrder = Array.isArray(addrs) ? [...addrs] : []; return null; };
     export const setWindowTitle = () => { const r = rt(); r._countFfi('setWindowTitle'); return null; };
     export const setBadge = () => { const r = rt(); r._countFfi('setBadge'); return null; };
     export const playSound = () => null;

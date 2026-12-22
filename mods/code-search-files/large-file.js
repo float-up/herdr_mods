@@ -11,9 +11,9 @@ export const PREFETCH_MATCH_WINDOWS = 6; // Bundle up to 6 distinct windows with
 export const PREFETCH_TOTAL_MAX_BYTES = 1024 * 1024; // Hard cap for bundled search windows
 export const MAX_LARGE_LINE_BYTES = 4000; // Truncate single lines past 4,000 UTF-8 bytes
 export const MAX_LARGE_SEARCH_MATCHES = 1000;
-export const AUTO_CACHE_MAX_BYTES = 16 * 1024 * 1024; // Auto-cache 1–16 MiB files in background
+export const AUTO_CACHE_MAX_BYTES = 48 * 1024 * 1024; // Auto-cache 1–48 MiB files in background
 export const MANUAL_CACHE_MAX_BYTES = 256 * 1024 * 1024; // Cap manual local cache at 256 MiB
-export const CACHE_TOTAL_MAX_BYTES = 512 * 1024 * 1024; // Total LRU cache budget
+export const CACHE_TOTAL_MAX_BYTES = 2048 * 1024 * 1024; // Total LRU cache budget (2 GiB)
 export const FULL_EDIT_MAX_BYTES = 8 * 1024 * 1024; // Degraded full-file edit cap (8 MiB)
 export const FULL_SHA_MAX_BYTES = 256 * 1024 * 1024; // Streaming SHA-256 CAS cap
 export const MAX_CACHE_WINDOWS = 12; // Per-buffer in-memory LRU window cache
@@ -210,6 +210,92 @@ export function lineRangeForByteOffset(win, targetByteOffset) {
   const nl = text.indexOf('\n', pos);
   const lineEnd = nl < 0 ? text.length : nl;
   return { start: lineStart, end: Math.max(lineStart, lineEnd) };
+}
+
+/**
+ * Inverse of `utf16OffsetForByteOffset`: maps a UTF-16 offset in `win.text` back
+ * to a file byte offset in `[win.byteStart, win.byteEnd]`. If the offset falls
+ * inside a truncated long line, returns the start byte offset of that line.
+ */
+export function byteOffsetForUtf16Offset(win, utf16Offset) {
+  if (!win) return 0;
+  const baseStart = Math.max(0, Math.floor(Number(win.byteStart) || 0));
+  if (typeof win.text !== 'string' || !win.text.length) return baseStart;
+  const text = win.text;
+  const target = Math.max(0, Math.min(text.length, Math.floor(Number(utf16Offset) || 0)));
+  if (target === 0) return baseStart;
+  let origBase = 0;
+  let u16Base = 0;
+  const spans = Array.isArray(win.truncatedSpans) ? win.truncatedSpans : null;
+  if (spans && spans.length) {
+    for (const span of spans) {
+      const [origStart, origEnd, dispStart, dispEnd] = span;
+      if (target >= dispEnd) {
+        origBase = origEnd;
+        u16Base = dispEnd;
+      } else if (target >= dispStart) {
+        return baseStart + origStart;
+      } else {
+        break;
+      }
+    }
+  }
+  let bytes = 0;
+  let i = Math.min(text.length, Math.max(0, u16Base));
+  while (i < target) {
+    const cp = text.codePointAt(i);
+    if (cp === undefined) break;
+    const width = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    const step = cp > 0xffff ? 2 : 1;
+    if (i + step > target) break;
+    bytes += width;
+    i += step;
+  }
+  const result = baseStart + origBase + bytes;
+  const byteEnd = Number.isFinite(win.byteEnd) ? Math.max(baseStart, Math.floor(win.byteEnd)) : result;
+  return Math.min(byteEnd, result);
+}
+
+/**
+ * Pick the first large-file search match at/after `targetByteOffset`,
+ * wrapping to 0 if all matches precede `targetByteOffset`.
+ */
+export function nearestLargeMatchIndex(matches, targetByteOffset = 0) {
+  if (!Array.isArray(matches) || matches.length === 0) return -1;
+  const target = Math.max(0, Math.floor(Number(targetByteOffset) || 0));
+  let lo = 0;
+  let hi = matches.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((Number(matches[mid]?.byteOffset) || 0) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < matches.length ? lo : 0;
+}
+
+/**
+ * Finds the UTF-16 highlight range for a search match at `targetByteOffset` inside `win`.
+ * When `searchOpts?.query` and `findMatchesFn` are provided, selects the exact matched
+ * token on that line; falls back to a caret at line start if the match lies past a
+ * truncated line cap so the editor never selects/scrolls across a 4,000-byte line.
+ */
+export function matchRangeInLargeWindow(win, targetByteOffset, searchOpts = null, findMatchesFn = null) {
+  const lineRange = lineRangeForByteOffset(win, targetByteOffset);
+  if (!win || typeof win.text !== 'string' || !searchOpts?.query || typeof findMatchesFn !== 'function') {
+    return lineRange;
+  }
+  const lineText = win.text.slice(lineRange.start, lineRange.end);
+  const res = findMatchesFn(lineText, searchOpts.query, {
+    caseSensitive: Boolean(searchOpts.caseSensitive),
+    wholeWord: Boolean(searchOpts.wholeWord),
+    regex: Boolean(searchOpts.regex),
+    maxMatches: 1,
+  });
+  const first = res?.matches?.[0];
+  if (first && first.end > first.start) {
+    return { start: lineRange.start + first.start, end: lineRange.start + first.end };
+  }
+  return { start: lineRange.start, end: lineRange.start };
 }
 
 /**
@@ -496,7 +582,17 @@ export const LARGE_READ_PY = [
   '        windows = []',
   '        covered = []',
   '        total_bytes = 0',
-  '        for hit in matches:',
+  '        anchor_off = max(0, int(req.get("anchorOffset", 0) or 0))',
+  '        ordered_hits = matches',
+  '        if anchor_off > 0 and matches:',
+  '            pivot = 0',
+  '            for idx, hit in enumerate(matches):',
+  '                if hit["byteOffset"] >= anchor_off:',
+  '                    pivot = idx',
+  '                    break',
+  '            if pivot > 0:',
+  '                ordered_hits = matches[pivot:] + matches[:pivot]',
+  '        for hit in ordered_hits:',
   '            if len(windows) >= prefetch_count:',
   '                break',
   '            off = hit["byteOffset"]',
@@ -1084,6 +1180,7 @@ export async function searchLargeFile({
   caseSensitive = false,
   wholeWord = false,
   regex = false,
+  anchorOffset = 0,
   maxMatches = MAX_LARGE_SEARCH_MATCHES,
   prefetchCount = PREFETCH_MATCH_WINDOWS,
   prefetchBytes = PREFETCH_WINDOW_BYTES,
@@ -1100,6 +1197,7 @@ export async function searchLargeFile({
     caseSensitive: Boolean(caseSensitive),
     wholeWord: Boolean(wholeWord),
     regex: Boolean(regex),
+    anchorOffset: Math.max(0, Math.floor(Number(anchorOffset) || 0)),
     maxMatches,
     prefetchCount: localPath ? 0 : prefetchCount,
     prefetchBytes,
