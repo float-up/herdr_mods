@@ -33,6 +33,9 @@ import {
   createWindowCache,
   utf16OffsetForByteOffset,
   lineRangeForByteOffset,
+  byteOffsetForUtf16Offset,
+  nearestLargeMatchIndex,
+  matchRangeInLargeWindow,
   readLargeFileWindow,
   searchLargeFile,
   downloadLargeToCache,
@@ -890,6 +893,268 @@ test('controller regressions: full edit survives render/switch under fs sandbox,
     await flush();
     assert.equal(bigBuf.largeMode, false);
     assert.equal(bigBuf.text, 'shrunk-under-1mib\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('large-file search helpers map UTF-16 back to byte offsets, anchor nearest hits, and highlight exact matches', async () => {
+  const win = { byteStart: 10, byteEnd: 40, text: '你好\nworld\n🚀ok' };
+  assert.equal(byteOffsetForUtf16Offset(win, 0), 10);
+  assert.equal(byteOffsetForUtf16Offset(win, 3), 17); // '你好\n' = 7 bytes
+  assert.equal(byteOffsetForUtf16Offset(win, 3 + 6 + 2), 17 + 6 + 4); // after '🚀'
+
+  // Truncated long line maps back to line start byte offset, and subsequent lines stay accurate.
+  const dir = mkdtempSync(join(tmpdir(), 'herdr-large-anchor-'));
+  const exec = makeExec();
+  try {
+    const p = join(dir, 'anchor.log');
+    const longLine = 'A'.repeat(5200) + 'TAIL_HIT\n';
+    const secondLine = 'prefix NEEDLE_TOKEN suffix\n';
+    writeFileSync(p, longLine + secondLine, 'utf8');
+    const longByteLen = Buffer.byteLength(longLine, 'utf8');
+    const truncWin = await readLargeFileWindow({ path: p, offset: 0, length: 16384, mode: 'head', maxLineBytes: 4000, exec });
+    const needleStart = truncWin.text.indexOf('NEEDLE_TOKEN');
+    const line2Start = truncWin.text.indexOf('prefix ');
+    assert.equal(byteOffsetForUtf16Offset(truncWin, 200), 0); // inside truncated line -> line start
+    assert.equal(byteOffsetForUtf16Offset(truncWin, line2Start), longByteLen);
+    assert.equal(byteOffsetForUtf16Offset(truncWin, needleStart), longByteLen + 'prefix '.length);
+
+    // matchRangeInLargeWindow selects exact matched token, and falls back to line start on truncated omitted match.
+    const exactRange = matchRangeInLargeWindow(
+      truncWin,
+      longByteLen,
+      { query: 'needle_token', caseSensitive: false, wholeWord: false, regex: false },
+      find.findMatches,
+    );
+    assert.equal(truncWin.text.slice(exactRange.start, exactRange.end), 'NEEDLE_TOKEN');
+
+    const truncatedFallback = matchRangeInLargeWindow(
+      truncWin,
+      0,
+      { query: 'TAIL_HIT', caseSensitive: true, wholeWord: false, regex: false },
+      find.findMatches,
+    );
+    assert.deepEqual(truncatedFallback, { start: 0, end: 0 });
+
+    // nearestLargeMatchIndex picks first match >= target and wraps to 0 past the end.
+    const hits = [{ byteOffset: 100 }, { byteOffset: 500 }, { byteOffset: 900 }];
+    assert.equal(nearestLargeMatchIndex(hits, 0), 0);
+    assert.equal(nearestLargeMatchIndex(hits, 500), 1);
+    assert.equal(nearestLargeMatchIndex(hits, 501), 2);
+    assert.equal(nearestLargeMatchIndex(hits, 901), 0);
+    assert.equal(nearestLargeMatchIndex([], 0), -1);
+
+    // searchLargeFile prioritizes prefetching windows around anchorOffset.
+    const multiPath = join(dir, 'multi.log');
+    const blocks = [];
+    for (let i = 0; i < 12; i++) {
+      blocks.push(`BLOCK_${i}_NEEDLE\n` + `filler-${i}-`.repeat(10000) + '\n');
+    }
+    writeFileSync(multiPath, blocks.join(''), 'utf8');
+    const fullStr = blocks.join('');
+    const block8Byte = Buffer.byteLength(fullStr.slice(0, fullStr.indexOf('BLOCK_8_NEEDLE')), 'utf8');
+    const anchored = await searchLargeFile({
+      path: multiPath,
+      query: '_NEEDLE',
+      anchorOffset: block8Byte,
+      prefetchCount: 2,
+      exec,
+    });
+    assert.equal(anchored.matches.length, 12);
+    assert.ok(anchored.windows.some(w => w.text.includes('BLOCK_8_NEEDLE')), 'should prefetch around anchorOffset');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('large-file readonly find seeds selected text on Cmd+F, anchors to cursor, highlights exact match, and clears stale state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'herdr-large-find-'));
+  const target = join(dir, 'big-find.log');
+  const lines = [];
+  for (let i = 1; i <= 200; i++) {
+    if (i === 5) lines.push('line 5 alpha TARGET_WORD beta');
+    else if (i === 120) lines.push('line 120 middle TARGET_WORD end');
+    else if (i === 180) lines.push('line 180 late OTHER_TOKEN tail');
+    else lines.push(`line ${i} padding-0123456789-abcdef`);
+  }
+  writeFileSync(target, lines.join('\n') + '\n', 'utf8');
+
+  const rawExec = makeExec();
+  const execCalls = [];
+  let delayNextSearch = null;
+  let editorText = '';
+  let editorSel = { start: 0, end: 0 };
+  let setValueCalls = 0;
+  let findInputVal = '';
+  let findInputSel = { start: 0, end: 0 };
+  let findInputFocusCalls = 0;
+
+  const makeFakeEditor = initialValue => {
+    editorText = initialValue ?? '';
+    editorSel = { start: 0, end: 0 };
+    return {
+      value: () => editorText,
+      set_value: v => { setValueCalls++; editorText = v; },
+      selected_range: () => ({ ...editorSel }),
+      set_selected_range: r => { editorSel = { start: r.start, end: r.end }; },
+      on: () => true,
+      focus: () => {},
+      blur: () => {},
+      set_soft_wrap: () => {},
+      set_tab_size: () => {},
+      release: () => true,
+    };
+  };
+
+  const mainSource = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?;\n/gm, '')
+    .replace('export default class SearchFiles', 'class SearchFiles');
+  const tasks = [];
+  const sandbox = {
+    View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, ...largeFile, findSpotlightMutedColor,
+    GIT_READ_FLAGS: ['--no-optional-locks'], MAX_FULL_BLAME_LINES: 3000, MAX_FULL_BLAME_BYTES: 512 * 1024,
+    buildLineOffsets, offsetToLine, splitFilePath, parseCommitInfo: () => null,
+    checking: () => false,
+    theme: () => ({ background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted: '#b2bacb' }),
+    settings: () => ({ font_size: 12 }),
+    window: () => ({ visible: true, active: true }),
+    shared: () => null,
+    setShared: () => {},
+    readTextFile: async () => { throw new Error('file exceeds 1 MiB limit'); },
+    exec: async (cmd, args, opts) => {
+      const op = args?.[3];
+      execCalls.push({ cmd, op });
+      if (delayNextSearch && op === 'search') {
+        const waiter = delayNextSearch;
+        delayNextSearch = null;
+        await waiter;
+      }
+      return rawExec(cmd, args, opts);
+    },
+    EditorState: { new: opts => makeFakeEditor(opts?.value) },
+    watchFolder: () => { const p = new Promise(() => {}); p.cancel = () => {}; return p; },
+    run() {},
+    notify() {},
+    focused: () => ({ tab: 't1', pane: 'p-ed' }),
+    panes: () => [{ tab: 't1', pane: 'p-ed', mod: 'code-search-files' }],
+    spaces: () => [{ id: 's1', active: true, tabs: [{ id: 't1', active: true }] }],
+  };
+  const SearchFiles = vm.runInNewContext(mainSource + '\nSearchFiles;', sandbox);
+  const view = new SearchFiles();
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1',
+    buffers: [], activeBufferId: null, blameMode: false, findOpen: false,
+    findQuery: '', findCase: false, findWord: false, findRegex: false,
+    root: dir, on: null, treeOpen: false,
+    findInput: {
+      value: () => findInputVal,
+      set_value: v => { findInputVal = v; },
+      focus: () => { findInputFocusCalls++; },
+      set_selected_range: r => { findInputSel = { ...r }; },
+    },
+    blameHandle: { focus: () => {} },
+    rootHandle: { focus: () => {} },
+    restoreZoomAfterBlame() {}, rememberQuickOpen() {}, syncPaneTitle() {},
+    saveSpaceSession() {}, revealFileInTree() {}, syncActiveFileWatch() {},
+    loadRemoteInfo() {}, loadGitDirAndHead() {}, startCursorTimer() {}, stopCursorTimer() {},
+  });
+  const cx = {
+    notify() {},
+    spawn(fn) {
+      const p = Promise.resolve().then(() => fn(cx));
+      tasks.push(p);
+      return p;
+    },
+    timer: {
+      after(_ms, fn) {
+        let cancelled = false;
+        return { cancel() { cancelled = true; }, run() { if (!cancelled) fn(cx); } };
+      },
+      every() { return { cancel() {} }; },
+    },
+  };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) {
+      await Promise.all(tasks.splice(0));
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+
+  try {
+    view.openBuffer({ path: target, cwd: dir, on: null, focus: true }, cx);
+    await flush();
+    const buf = view.activeBuffer();
+    assert.equal(buf.largeMode, true);
+    assert.equal(buf.largeEditMode, 'readonly');
+
+    // 1. Select text on line 120 and press Cmd+F -> auto-fills findInput, searches, and stays anchored on line 120 (index 1, NOT jumping back to line 5!).
+    const line120Pos = editorText.indexOf('line 120 middle TARGET_WORD');
+    const tokStart = editorText.indexOf('TARGET_WORD', line120Pos);
+    const tokEnd = tokStart + 'TARGET_WORD'.length;
+    editorSel = { start: tokStart, end: tokEnd };
+    const setValueBefore = setValueCalls;
+
+    view.openFind(cx);
+    assert.equal(view.findOpen, true);
+    assert.equal(view.findQuery, 'TARGET_WORD');
+    assert.equal(findInputVal, 'TARGET_WORD');
+    assert.deepEqual(findInputSel, { start: 0, end: 'TARGET_WORD'.length });
+    assert.ok(findInputFocusCalls >= 1);
+    await flush();
+
+    assert.equal(buf.largeSearchMatches.length, 2);
+    assert.equal(buf.largeSearchIndex, 1, 'should anchor to current line 120 match instead of jumping to match 0');
+    assert.equal(setValueCalls, setValueBefore, 'staying on current selection must not re-set editor value');
+    assert.deepEqual(editorSel, { start: tokStart, end: tokEnd });
+
+    // 2. Pressing Cmd+F again while auto-highlighted does not re-trigger rg or show spurious seed.
+    const searchesBeforeRepeat = execCalls.filter(c => c.op === 'search').length;
+    assert.equal(view.selectedLargeSeed(buf), null);
+    view.openFind(cx);
+    await flush();
+    assert.equal(execCalls.filter(c => c.op === 'search').length, searchesBeforeRepeat);
+
+    // 3. Stepping to next match wraps to line 5 and highlights the exact token without calling set_value (same window!).
+    view.stepLargeSearch(1, cx);
+    await flush();
+    assert.equal(buf.largeSearchIndex, 0);
+    assert.equal(setValueCalls, setValueBefore, 'same-window jump must skip editor.set_value');
+    assert.equal(editorText.slice(editorSel.start, editorSel.end), 'TARGET_WORD');
+    assert.ok(editorSel.start < line120Pos);
+
+    // 4. Selecting a different token while find bar is open surfaces selectedLargeSeed and Cmd+F replaces + searches it.
+    const otherStart = editorText.indexOf('OTHER_TOKEN');
+    editorSel = { start: otherStart, end: otherStart + 'OTHER_TOKEN'.length };
+    assert.equal(view.selectedLargeSeed(buf), 'OTHER_TOKEN');
+    view.openFind(cx);
+    await flush();
+    assert.equal(view.findQuery, 'OTHER_TOKEN');
+    assert.equal(findInputVal, 'OTHER_TOKEN');
+    assert.equal(buf.largeSearchMatches.length, 1);
+    assert.equal(buf.largeSearchMatches[0].line, 180);
+
+    // 5. Editing findInput clears stale results immediately; stepLargeSearch does not jump to old query's matches.
+    findInputVal = 'NON_EXISTENT_QUERY';
+    view.handleFindInputChange(cx);
+    assert.equal(view.findQuery, 'NON_EXISTENT_QUERY');
+    assert.equal(buf.largeSearchMatches.length, 0);
+    assert.equal(buf.largeSearchQuery, '');
+    assert.equal(view.isLargeSearchResultCurrent(buf), false);
+
+    // 6. Pressing Esc while a search is in-flight cancels it so late results do not populate or jump.
+    let releaseSearch;
+    delayNextSearch = new Promise(resolve => { releaseSearch = resolve; });
+    findInputVal = 'TARGET_WORD';
+    view.handleFindInputChange(cx);
+    view.handleLargeFindSubmit(1, cx);
+    assert.equal(buf.largeSearchLoading, true);
+    view.closeFind(cx);
+    assert.equal(view.findOpen, false);
+    assert.equal(buf.largeSearchLoading, false);
+    releaseSearch();
+    await flush();
+    assert.equal(buf.largeSearchMatches.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
