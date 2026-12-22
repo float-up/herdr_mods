@@ -22,6 +22,7 @@ import {
   LARGE_WRITE_PY,
   LOCAL_LARGE_BRIDGE_PY,
   AUTO_CACHE_MAX_BYTES,
+  CACHE_TOTAL_MAX_BYTES,
   FULL_EDIT_MAX_BYTES,
   NORMAL_FILE_LIMIT_BYTES,
   formatBytes,
@@ -88,7 +89,10 @@ test('pure helpers parse offsets, detect too-large errors, and enforce edit gate
   assert.equal(isFullEditEligible(FULL_EDIT_MAX_BYTES), true);
   assert.equal(isFullEditEligible(FULL_EDIT_MAX_BYTES + 1), false);
   assert.equal(isFullEditEligible(2 * 1024 * 1024, { isRegular: false }), false);
+  assert.equal(AUTO_CACHE_MAX_BYTES, 48 * 1024 * 1024);
+  assert.equal(CACHE_TOTAL_MAX_BYTES, 2048 * 1024 * 1024);
   assert.ok(AUTO_CACHE_MAX_BYTES >= FULL_EDIT_MAX_BYTES);
+  assert.ok(CACHE_TOTAL_MAX_BYTES > AUTO_CACHE_MAX_BYTES);
 
   assert.equal(isLargeFragmentEditable({ byteStart: 0, byteEnd: 100, binary: false, strictUtf8: true, hasTruncatedLine: false, isRegular: true }), true);
   assert.equal(isLargeFragmentEditable({ byteStart: 0, byteEnd: 100, binary: true, strictUtf8: false, hasTruncatedLine: false, isRegular: true }), false);
