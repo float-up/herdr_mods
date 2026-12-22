@@ -37,7 +37,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'code-search-files', 'mods-updater', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'code-search-files', 'mods-updater', 'session-agents', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -148,6 +148,42 @@ if cli_args.only in ('file-search', 'code-search', 'code-search-files'):
             syntax_bin.unlink()
         syntax_marker.unlink()
     print('Installed ' + ', '.join(names) + '; keys and layouts unchanged. Backup: ' + str(backup))
+    raise SystemExit(0)
+
+if cli_args.only == 'session-agents':
+    backup = home / 'code-search-backups' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    updated = []
+    agents_mod = home / 'mods/session-agents'
+    if agents_mod.exists():
+        if not (agents_mod / '.herdr-code-search-owned').exists():
+            raise SystemExit('session-agents name already taken; refusing to overwrite')
+        backup_mod_dir(agents_mod, backup / 'session-agents')
+        patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
+        for name in ('names.js', 'lru.js', 'sort-menu.js', 'codex.svg'):
+            shutil.copy2(source.parent / 'session-agents' / name, agents_mod / name)
+        for name in ('machine-aliases.js', 'group-order.js'):
+            shutil.copy2(source.parent / 'compact-spaces' / name, agents_mod / name)
+        (agents_mod / 'main.js').write_text(patched_agents)
+        subprocess.run(['herdr-app', 'check', str(agents_mod)], check=True)
+        updated.append('session-agents')
+    sheet_side_mod = home / 'mods/sheet-side-aliases'
+    if sheet_side_mod.exists():
+        if not (sheet_side_mod / '.herdr-code-search-owned').exists():
+            raise SystemExit('sheet-side-aliases name already taken; refusing to overwrite')
+        backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
+        for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'reconnect.svg'):
+            shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
+        for name in ('lru.js', 'sort-menu.js'):
+            shutil.copy2(source.parent / 'session-agents' / name, sheet_side_mod / name)
+        (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
+        (sheet_side_mod / 'spaces.js').write_text(patch_sheet_side_spaces((sheet_side_mod / 'upstream-spaces.js').read_text()))
+        (sheet_side_mod / 'menus.js').write_text(patch_sheet_side_menus((sheet_side_mod / 'upstream-menus.js').read_text()))
+        (sheet_side_mod / 'agents.js').write_text(patch_sheet_side_agents((sheet_side_mod / 'upstream-agents.js').read_text()))
+        subprocess.run(['herdr-app', 'check', str(sheet_side_mod)], check=True)
+        updated.append('sheet-side-aliases')
+    if not updated:
+        raise SystemExit('session-agents/sheet-side-aliases must already be installed; run the full installer first')
+    print('Installed ' + ', '.join(updated) + '; keys and layouts unchanged. Backup: ' + str(backup))
     raise SystemExit(0)
 
 if cli_args.only:
@@ -371,8 +407,8 @@ elif not (agents_mod / '.herdr-code-search-owned').exists():
 else:
     backup_mod_dir(agents_mod, backup / 'session-agents')
 patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
-shutil.copy2(source.parent / 'session-agents/names.js', agents_mod / 'names.js')
-shutil.copy2(source.parent / 'session-agents/codex.svg', agents_mod / 'codex.svg')
+for name in ('names.js', 'lru.js', 'sort-menu.js', 'codex.svg'):
+    shutil.copy2(source.parent / 'session-agents' / name, agents_mod / name)
 shutil.copy2(source.parent / 'compact-spaces/machine-aliases.js', agents_mod / 'machine-aliases.js')
 shutil.copy2(source.parent / 'compact-spaces/group-order.js', agents_mod / 'group-order.js')
 (agents_mod / 'main.js').write_text(patched_agents)
@@ -480,6 +516,8 @@ if (home / 'mods/sheet-side').exists():
         backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
     for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'reconnect.svg'):
         shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
+    for name in ('lru.js', 'sort-menu.js'):
+        shutil.copy2(source.parent / 'session-agents' / name, sheet_side_mod / name)
     (sheet_side_mod / 'main.js').write_text(patch_sheet_side_main((sheet_side_mod / 'upstream-main.js').read_text()))
     (sheet_side_mod / 'spaces.js').write_text(patch_sheet_side_spaces((sheet_side_mod / 'upstream-spaces.js').read_text()))
     (sheet_side_mod / 'menus.js').write_text(patch_sheet_side_menus((sheet_side_mod / 'upstream-menus.js').read_text()))

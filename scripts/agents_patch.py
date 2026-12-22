@@ -6,12 +6,18 @@ def patch_agents(source):
         'import { sessionLabel, agentIconPath } from "./names.js";\n'
         'import { machineDisplayName } from "./machine-aliases.js";\n'
         'import { AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, applyOrder, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
+        'import { createLruTracker, getAgentLruTime, readLruConfig, saveLruConfig, selectLruTopN, touchLruAgent, updateLruTracker } from "./lru.js";\n'
+        'import { SORT_MENU_HEIGHT, SORT_MENU_WIDTH, initSortMenuState, releaseSortMenuState, renderSortMenu } from "./sort-menu.js";\n'
         + source
     )
     edits = [
         (
             'import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";',
             'import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, checking, window, layout } from "herdr";',
+        ),
+        (
+            '    if (props()?.sortMenu) return;\n',
+            '    if (props()?.sortMenu) {\n      this.sortMenuState = initSortMenuState(props(), cx);\n      return;\n    }\n',
         ),
         (
             '    this.folded = new Set();\n',
@@ -24,6 +30,7 @@ def patch_agents(source):
     this.dragGroupMoved = false;
     this._ageTimer = null;
     this._lastAgentOrderKey = null;
+    this.lru = createLruTracker(localStorage, !checking());
 ''',
         ),
         (
@@ -53,7 +60,7 @@ def patch_agents(source):
     if (props()?.sortMenu) return this.sortMenu(t);''',
             '''  render(cx) {
     const t = theme();
-    if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.sortMenu) return renderSortMenu(this.sortMenuState, t);
     this.armAgeTimer(cx);''',
         ),
         (
@@ -147,11 +154,52 @@ def patch_agents(source):
         ),
         (
             'const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));',
-            'const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...getTree(a.address).map((s) => kidRank(s.t)))]));',
+            '''const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...getTree(a.address).map((s) => kidRank(s.t)))]));
+    const focusedState = focused();
+    const focusedAgentAddr = list.find((a) => a.focused)?.address
+      ?? (focusedState?.terminal && this.listed.has(focusedState.terminal) ? focusedState.terminal : null)
+      ?? focusedState?.agent
+      ?? null;
+    this.lru ??= createLruTracker(localStorage, !checking());
+    const helperStatusMap = new Map();
+    for (const a of list) {
+      const subs = getTree(a.address);
+      if (subs.length) {
+        helperStatusMap.set(a.address, subs.map((s) => ({ address: s.t.address, status: kidStatus(s.t, this.listed) })));
+      }
+    }
+    updateLruTracker(this.lru, list, {
+      now,
+      focusedAddr: focusedAgentAddr,
+      changedMap: this.changed,
+      helpersMap: helperStatusMap,
+    });
+    const lruCfg = readLruConfig(shared, setShared, localStorage, !checking());
+    const lruActive = lruCfg.enabled;
+    const lruTimeOf = (a) => getAgentLruTime(this.lru, a, this.changed);''',
         ),
         (
-            '    setAgentOrder(list.map((a) => a.address));\n',
-            '',
+            '''    const pinned = list.filter((a) => a.pinned);
+    const rest = list.filter((a) => !a.pinned);
+    list = [...pinned, ...rest];
+    setAgentOrder(list.map((a) => a.address));\n''',
+            '''    const totalAgentCount = list.length;
+    let pinned = [];
+    let rest = [];
+    let lruSelection = { visible: list, hidden: [], hiddenBlocked: 0, hiddenWorking: 0 };
+    if (lruActive) {
+      lruSelection = selectLruTopN(list, {
+        topN: lruCfg.topN,
+        getTime: lruTimeOf,
+        getFallbackTime: (a) => this.since(a),
+        getSeq: (a) => a.seq ?? 0,
+      });
+      rest = lruSelection.visible;
+    } else {
+      pinned = list.filter((a) => a.pinned);
+      rest = list.filter((a) => !a.pinned);
+    }
+    list = [...pinned, ...rest];\n''',
         ),
         (
             '  subRow(t, s, shown, compact) {',
@@ -202,11 +250,14 @@ def patch_agents(source):
         .items_center()
         .gap(9)
         .when(a.focused, (el) => el.bg(t.selected))''',
-            '''      return h_flex()
+            '''      const lruMeta = lruActive
+        ? [a.space_name, machine ? machineDisplayName(machine, machineAliases) : null].filter(Boolean).join(" · ")
+        : "";
+      return h_flex()
         .relative()
         .id(`ag-${a.address}`)
         .px(7)
-        .h(28)
+        .h(lruActive && lruMeta ? 38 : 28)
         .flex_none()
         .rounded(6)
         .items_center()
@@ -230,6 +281,10 @@ def patch_agents(source):
         (
             '    const row = (a, i, subs = []) => {',
             '    const row = (a, i, subs = [], groupSpace = null) => {',
+        ),
+        (
+            '      const when = this.since(a);',
+            '      const when = lruActive ? lruTimeOf(a) : this.since(a);',
         ),
         (
             '''        .on_hover((on, cx) => {
@@ -258,7 +313,10 @@ def patch_agents(source):
             this.finishGroupDrag?.(groupSpace, cx);
           }
         })
-        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_click(() => {
+          touchLruAgent(this.lru, a.address, Date.now());
+          run("pane.focus", { pane: a.pane });
+        })
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)''',
         ),
         (
@@ -284,16 +342,23 @@ def patch_agents(source):
             'const name = label(a);',
         ),
         (
-            '.child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))',
-            '.child(div().min_w(0).flex_1().truncate().when(a.focused, el => el.font_medium()).text_color(idle ? t.muted : t.foreground).child(name))',
-        ),
-        (
-            '.when(full && Boolean(more), el =>',
-            '.when(false, el =>',
+            '''        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
+          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\\u00b7 ${more}`))))''',
+            '''        .child(lruActive && lruMeta
+          ? v_flex().flex_1().min_w(0).gap(1).justify_center()
+              .child(div().min_w(0).truncate().when(a.focused, el => el.font_medium()).text_color(idle ? t.muted : t.foreground).child(name))
+              .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(lruMeta))
+          : h_flex().flex_1().min_w(0).gap(5).items_center()
+              .child(div().min_w(0).flex_1().truncate().when(a.focused, el => el.font_medium()).text_color(idle ? t.muted : t.foreground).child(name)))''',
         ),
         (
             '.when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))',
             '.tooltip([name, a.space_name, machine ? machineDisplayName(machine, machineAliases) : null].filter(Boolean).join(" · "))',
+        ),
+        (
+            '.child(this.status(t, a, byPriority && !isPinned));',
+            '.child(this.status(t, a, !lruActive && byPriority && !isPinned));',
         ),
         (
             '.when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))',
@@ -311,12 +376,16 @@ def patch_agents(source):
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
       else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
     }''',
-            '''    const savedSpaceOrder = !byPriority
+            '''    const savedSpaceOrder = !lruActive && !byPriority
       ? readSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, shared, setShared)
       : [];
     const pinnedGroup = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, space: null, members: pinned }] : [];
     let bodyGroups = [];
-    if (byPriority) {
+    if (lruActive) {
+      if (rest.length) {
+        bodyGroups = [{ id: "lru-recent", label: `Recent · Top ${lruCfg.topN}`, status: null, space: null, members: rest, hideHeader: pinned.length === 0 }];
+      }
+    } else if (byPriority) {
       for (const a of rest) {
         const r = rankOf(a) || RANK.idle;
         const id = `sec-${r}`;
@@ -338,8 +407,8 @@ def patch_agents(source):
       bodyGroups = applyOrder(bodyGroups, savedSpaceOrder, (g) => g.space);
     }
     const groups = [...pinnedGroup, ...bodyGroups];
-    const spaceGroupKeys = !byPriority ? bodyGroups.map((g) => g.space) : [];
-    const dragFromGroupIdx = !byPriority && this.dragGroup !== null ? spaceGroupKeys.indexOf(this.dragGroup) : -1;
+    const spaceGroupKeys = !lruActive && !byPriority ? bodyGroups.map((g) => g.space) : [];
+    const dragFromGroupIdx = !lruActive && !byPriority && this.dragGroup !== null ? spaceGroupKeys.indexOf(this.dragGroup) : -1;
     const finishGroupDrag = (targetSpace, cx) => {
       const from = this.dragGroup;
       const over = this.dragGroupOver;
@@ -347,7 +416,7 @@ def patch_agents(source):
       this.dragGroup = null;
       this.dragGroupOver = null;
       this.dragGroupMoved = false;
-      if (!byPriority && from !== null && targetSpace && over === targetSpace && from !== targetSpace) {
+      if (!lruActive && !byPriority && from !== null && targetSpace && over === targetSpace && from !== targetSpace) {
         const next = reorderKeys(spaceGroupKeys, savedSpaceOrder, from, targetSpace);
         if (next) saveSharedOrder(AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, next, setShared);
         cx.notify();
@@ -357,7 +426,7 @@ def patch_agents(source):
       return moved;
     };
     this.finishGroupDrag = finishGroupDrag;
-    if (!byPriority) {
+    if (!lruActive && !byPriority) {
       list = groups.flatMap((g) => g.members);
     }
     const nextOrder = list.map((a) => a.address);
@@ -461,9 +530,47 @@ def patch_agents(source):
         ? v_flex().flex_none().child(div().h(1).w_full().px(8).mt(6).mb(4).child(div().size_full().bg(t.border + "66"))).child(headRow)
         : headRow;
     };
+    const lruFooter = (!collapsed && lruActive && lruSelection.hidden.length > 0)
+      ? [
+          h_flex()
+            .id("ag-lru-more")
+            .mt(4)
+            .px(8)
+            .h(26)
+            .flex_none()
+            .rounded(6)
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .text_size(11)
+            .text_color(t.dim)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("关闭 LRU 限制并展示全部 Agent")
+            .on_click((_e, cx) => {
+              saveLruConfig({ enabled: false }, shared, setShared);
+              cx.notify();
+            })
+            .child(
+              h_flex()
+                .min_w(0)
+                .gap(5)
+                .items_center()
+                .child(div().truncate().child(`还有 ${lruSelection.hidden.length} 个较早的 Agent`))
+                .when(lruSelection.hiddenBlocked > 0, (el) => el.child(div().flex_none().text_color(t.blocked).child(`· ${lruSelection.hiddenBlocked} 待处理`)))
+                .when(lruSelection.hiddenBlocked === 0 && lruSelection.hiddenWorking > 0, (el) => el.child(div().flex_none().text_color(t.working).child(`· ${lruSelection.hiddenWorking} 运行中`))),
+            )
+            .child(div().flex_none().text_color(t.accent).child("展开全部")),
+        ]
+      : [];
     const rows = collapsed
       ? list.flatMap((a, i) => withKids(a, i, null))
-      : groups.flatMap((g, gi) => [header(g, gi), ...(this.folded.has(g.id) ? [] : g.members.flatMap((a, i) => withKids(a, i, !byPriority ? g.space : null)))]);''',
+      : [
+          ...groups.flatMap((g, gi) => (g.hideHeader
+            ? g.members.flatMap((a, i) => withKids(a, i, null))
+            : [header(g, gi), ...(this.folded.has(g.id) ? [] : g.members.flatMap((a, i) => withKids(a, i, !lruActive && !byPriority ? g.space : null)))])),
+          ...lruFooter,
+        ];''',
         ),
         (
             '''      .bg(t.chrome)
@@ -513,21 +620,67 @@ def patch_agents(source):
               .flex_none()
               .items_center()
               .justify_between()
-              .child(div().text_size(11.5).font_semibold().text_color(t.muted).child("AGENTS"))
+              .gap(6)
               .child(
-                div()
-                  .id("ag-sort")
-                  .size(22)
-                  .flex_none()
-                  .flex()
+                h_flex()
+                  .gap(5)
                   .items_center()
-                  .justify_center()
-                  .rounded(5)
-                  .text_color(t.dim)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click(() => openOverlay({ mod: "session-agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-                  .tooltip(`Sort agents: ${sort.label}`)
-                  .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(13)),
+                  .min_w(0)
+                  .child(div().text_size(11.5).font_semibold().text_color(t.muted).child("AGENTS"))
+                  .when(lruActive && totalAgentCount > 0, (el) => el.child(
+                    div()
+                      .text_size(10.5)
+                      .text_color(t.dim)
+                      .child(lruSelection.hidden.length > 0 ? `${list.length}/${totalAgentCount}` : String(totalAgentCount)),
+                  )),
+              )
+              .child(
+                h_flex()
+                  .gap(4)
+                  .items_center()
+                  .flex_none()
+                  .child(
+                    h_flex()
+                      .id("ag-lru-toggle")
+                      .h(20)
+                      .px(6)
+                      .rounded(5)
+                      .items_center()
+                      .justify_center()
+                      .text_size(10.5)
+                      .font_medium()
+                      .cursor_pointer()
+                      .when(lruActive, (el) => el.bg(t.accent + "22").border_1().border_color(t.accent + "66").text_color(t.accent).hover((s) => s.bg(t.accent + "33")))
+                      .when(!lruActive, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                      .tooltip(lruActive
+                        ? `LRU Top ${lruCfg.topN} 已开启 · 左键关闭 · 右键调整数量`
+                        : `开启 LRU Top ${lruCfg.topN} 展示 · 右键调整数量`)
+                      .on_mouse_down("right", (_e, cx) => {
+                        cx.stop_propagation();
+                        openOverlay({ mod: "session-agents", kind: "popup", width: SORT_MENU_WIDTH, height: SORT_MENU_HEIGHT, props: { sortMenu: true } });
+                      })
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        saveLruConfig({ enabled: !lruActive }, shared, setShared);
+                        cx.notify();
+                      })
+                      .child(lruActive ? `LRU ${lruCfg.topN}` : "LRU"),
+                  )
+                  .child(
+                    div()
+                      .id("ag-sort")
+                      .size(22)
+                      .flex_none()
+                      .flex()
+                      .items_center()
+                      .justify_center()
+                      .rounded(5)
+                      .text_color(t.dim)
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .on_click(() => openOverlay({ mod: "session-agents", kind: "popup", width: SORT_MENU_WIDTH, height: SORT_MENU_HEIGHT, props: { sortMenu: true } }))
+                      .tooltip(lruActive ? `Agents 显示设置：LRU Top ${lruCfg.topN}` : `Sort agents: ${sort.label}`)
+                      .child(svg(`mods/workspace-chrome/${lruActive ? "clock" : sort.icon}.svg`).size(13)),
+                  ),
               ),
           ),
       )''',
@@ -554,6 +707,10 @@ def patch_agents(source):
   close() {
     try { this._ageTimer?.cancel?.(); } catch {}
     this._ageTimer = null;
+    if (this.sortMenuState) {
+      releaseSortMenuState(this.sortMenuState);
+      this.sortMenuState = null;
+    }
   }
 }''',
         ),
