@@ -158,23 +158,45 @@ export function createWindowCache(limit = MAX_CACHE_WINDOWS) {
 
 /**
  * Finds the UTF-16 offset in `win.text` corresponding to `targetByteOffset`
- * inside `[win.byteStart, win.byteEnd)` (best-effort when lines were truncated).
+ * inside `[win.byteStart, win.byteEnd)`. Uses `win.truncatedSpans` when long
+ * lines were truncated so subsequent lines stay accurately aligned.
  */
 export function utf16OffsetForByteOffset(win, targetByteOffset) {
   if (!win || typeof win.text !== 'string' || !win.text.length) return 0;
   const rel = Math.max(0, Math.floor((Number(targetByteOffset) || 0) - win.byteStart));
   if (rel === 0) return 0;
   const text = win.text;
+  let origBase = 0;
+  let u16Base = 0;
+  let clampU16End = text.length;
+  const spans = Array.isArray(win.truncatedSpans) ? win.truncatedSpans : null;
+  if (spans && spans.length) {
+    for (const span of spans) {
+      const [origStart, origEnd, dispStart, dispEnd] = span;
+      if (rel >= origEnd) {
+        origBase = origEnd;
+        u16Base = dispEnd;
+      } else if (rel >= origStart) {
+        origBase = origStart;
+        u16Base = dispStart;
+        clampU16End = Math.min(text.length, dispEnd);
+        break;
+      } else {
+        break;
+      }
+    }
+  }
+  const want = Math.max(0, rel - origBase);
   let bytes = 0;
-  let i = 0;
-  while (i < text.length && bytes < rel) {
+  let i = Math.min(text.length, Math.max(0, u16Base));
+  while (i < clampU16End && bytes < want) {
     const cp = text.codePointAt(i);
     const width = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
-    if (bytes + width > rel) break;
+    if (bytes + width > want) break;
     bytes += width;
     i += cp > 0xffff ? 2 : 1;
   }
-  return Math.min(text.length, i);
+  return Math.min(clampU16End, i);
 }
 
 /**
@@ -204,7 +226,7 @@ export function formatWindowRange(win, totalSize) {
 
 // Python 3.6+ read/search kernel (safe for both remote SSH and local execution).
 export const LARGE_READ_PY = [
-  'import hashlib, json, os, re, shutil, stat, subprocess, sys',
+  'import hashlib, json, os, re, shutil, stat, subprocess, sys, time',
   'op = sys.argv[1]',
   'def stat_info(path):',
   '    st = os.stat(path)',
@@ -233,7 +255,7 @@ export const LARGE_READ_PY = [
   '    length = max(1024, min(int(length), 2 * 1024 * 1024))',
   '    max_line_bytes = max(256, min(int(max_line_bytes), 32768))',
   '    if size == 0:',
-  '        return {"stat": info, "byteStart": 0, "byteEnd": 0, "text": "", "strictUtf8": True, "binary": False, "hasTruncatedLine": False, "truncatedLines": 0, "windowSha": hashlib.sha256(b"").hexdigest(), "bof": True, "eof": True, "crlf": False, "trailingNewline": False}',
+  '        return {"stat": info, "byteStart": 0, "byteEnd": 0, "text": "", "strictUtf8": True, "binary": False, "hasTruncatedLine": False, "truncatedLines": 0, "truncatedSpans": [], "windowSha": hashlib.sha256(b"").hexdigest(), "bof": True, "eof": True, "crlf": False, "trailingNewline": False}',
   '    offset = max(0, min(size, int(offset)))',
   '    align_back = 8192',
   '    align_fwd = 4096',
@@ -260,7 +282,9 @@ export const LARGE_READ_PY = [
   '        probe = f.read(min(size, 65536)) if read_start > 0 else b""',
   '        f.seek(read_start)',
   '        buf = f.read(read_end - read_start)',
-  '    head_rel = raw_start - read_start',
+  '    buf_len = len(buf)',
+  '    short_read = (read_start + buf_len) < read_end',
+  '    head_rel = max(0, min(raw_start - read_start, buf_len))',
   '    if raw_start == 0:',
   '        start_rel = 0',
   '    else:',
@@ -269,9 +293,10 @@ export const LARGE_READ_PY = [
   '            start_rel = nl + 1',
   '        else:',
   '            start_rel = utf8_char_start(buf, head_rel)',
-  '    tail_rel = raw_end - read_start',
-  '    if raw_end >= size or (mode == "end" and tail_rel > 0 and buf[tail_rel - 1:tail_rel] == b"\\n"):',
-  '        end_rel = tail_rel if raw_end < size else len(buf)',
+  '    start_rel = max(0, min(start_rel, buf_len))',
+  '    tail_rel = max(start_rel, min(raw_end - read_start, buf_len))',
+  '    if raw_end >= size or tail_rel >= buf_len or (mode == "end" and tail_rel > start_rel and buf[tail_rel - 1:tail_rel] == b"\\n"):',
+  '        end_rel = tail_rel if (raw_end < size and not short_read) else buf_len',
   '    else:',
   '        nl_fwd = buf.find(b"\\n", tail_rel)',
   '        if nl_fwd >= 0 and nl_fwd - tail_rel <= align_fwd:',
@@ -282,17 +307,17 @@ export const LARGE_READ_PY = [
   '                end_rel = nl_back + 1',
   '            else:',
   '                end_rel = tail_rel',
-  '                while end_rel > start_rel and end_rel < len(buf) and (buf[end_rel] & 0xC0) == 0x80:',
+  '                while end_rel > start_rel and end_rel < buf_len and (buf[end_rel] & 0xC0) == 0x80:',
   '                    end_rel -= 1',
-  '    if end_rel < start_rel:',
-  '        end_rel = start_rel',
+  '    end_rel = max(start_rel, min(end_rel, buf_len))',
   '    raw = buf[start_rel:end_rel]',
   '    byte_start = read_start + start_rel',
-  '    byte_end = read_start + end_rel',
+  '    byte_end = byte_start + len(raw)',
   '    binary = (b"\\0" in raw) or (b"\\0" in probe)',
   '    window_sha = hashlib.sha256(raw).hexdigest()',
+  '    is_eof = (byte_end >= size) or (short_read and end_rel >= buf_len)',
   '    if binary:',
-  '        return {"stat": info, "byteStart": byte_start, "byteEnd": byte_end, "text": "", "strictUtf8": False, "binary": True, "hasTruncatedLine": False, "truncatedLines": 0, "windowSha": window_sha, "bof": byte_start == 0, "eof": byte_end >= size, "crlf": False, "trailingNewline": False}',
+  '        return {"stat": info, "byteStart": byte_start, "byteEnd": byte_end, "text": "", "strictUtf8": False, "binary": True, "hasTruncatedLine": False, "truncatedLines": 0, "truncatedSpans": [], "windowSha": window_sha, "bof": byte_start == 0, "eof": is_eof, "crlf": False, "trailingNewline": False}',
   '    strict_utf8 = True',
   '    try:',
   '        decoded = raw.decode("utf-8")',
@@ -301,33 +326,44 @@ export const LARGE_READ_PY = [
   '        decoded = raw.decode("utf-8", errors="replace")',
   '    has_truncated = False',
   '    truncated_lines = 0',
+  '    truncated_spans = []',
   '    if max_line_bytes > 0:',
-  '        out_parts = []',
-  '        for line_b in raw.splitlines(True):',
-  '            if line_b.endswith(b"\\r\\n"):',
-  '                body, ending = line_b[:-2], "\\r\\n"',
-  '            elif line_b.endswith(b"\\n"):',
-  '                body, ending = line_b[:-1], "\\n"',
-  '            else:',
-  '                body, ending = line_b, ""',
-  '            if len(body) > max_line_bytes:',
-  '                has_truncated = True',
-  '                truncated_lines += 1',
-  '                shown = truncate_utf8(body, max_line_bytes).decode("utf-8", errors="replace")',
-  '                out_parts.append(shown + " … [行过长，已截断]" + ending)',
-  '            else:',
-  '                out_parts.append(line_b.decode("utf-8", errors="replace"))',
-  '        if has_truncated:',
-  '            decoded = "".join(out_parts)',
+  '        raw_lines = raw.splitlines(True)',
+  '        if any(len(lb) > max_line_bytes for lb in raw_lines):',
+  '            out_parts = []',
+  '            orig_rel = 0',
+  '            disp_u16 = 0',
+  '            for line_b in raw_lines:',
+  '                if line_b.endswith(b"\\r\\n"):',
+  '                    body, ending = line_b[:-2], "\\r\\n"',
+  '                elif line_b.endswith(b"\\n"):',
+  '                    body, ending = line_b[:-1], "\\n"',
+  '                else:',
+  '                    body, ending = line_b, ""',
+  '                if len(body) > max_line_bytes:',
+  '                    has_truncated = True',
+  '                    truncated_lines += 1',
+  '                    shown = truncate_utf8(body, max_line_bytes).decode("utf-8", errors="replace") + " … [行过长，已截断]" + ending',
+  '                    shown_u16 = len(shown.encode("utf-16-le")) // 2',
+  '                    truncated_spans.append([orig_rel, orig_rel + len(line_b), disp_u16, disp_u16 + shown_u16])',
+  '                    out_parts.append(shown)',
+  '                    disp_u16 += shown_u16',
+  '                else:',
+  '                    part = line_b.decode("utf-8", errors="replace")',
+  '                    out_parts.append(part)',
+  '                    disp_u16 += len(part.encode("utf-16-le")) // 2',
+  '                orig_rel += len(line_b)',
+  '            if has_truncated:',
+  '                decoded = "".join(out_parts)',
   '    crlf = b"\\r\\n" in raw',
   '    trailing_nl = raw.endswith(b"\\n")',
-  '    return {"stat": info, "byteStart": byte_start, "byteEnd": byte_end, "text": decoded, "strictUtf8": strict_utf8, "binary": False, "hasTruncatedLine": has_truncated, "truncatedLines": truncated_lines, "windowSha": window_sha, "bof": byte_start == 0, "eof": byte_end >= size, "crlf": crlf, "trailingNewline": trailing_nl}',
+  '    return {"stat": info, "byteStart": byte_start, "byteEnd": byte_end, "text": decoded, "strictUtf8": strict_utf8, "binary": False, "hasTruncatedLine": has_truncated, "truncatedLines": truncated_lines, "truncatedSpans": truncated_spans, "windowSha": window_sha, "bof": byte_start == 0, "eof": is_eof, "crlf": crlf, "trailingNewline": trailing_nl}',
   'def search_with_rg(rg_bin, req, info):',
   '    path = req["path"]',
   '    query = req["query"]',
   '    max_matches = max(1, min(int(req.get("maxMatches", 1000)), 5000))',
   '    max_line = max(256, min(int(req.get("maxLineBytes", 4000)), 32768))',
-  '    args = [rg_bin, "--no-config", "--color", "never", "--no-heading", "--no-filename", "--line-number", "--byte-offset", "--max-columns", str(min(2000, max_line)), "--max-count", str(max_matches)]',
+  '    args = [rg_bin, "--no-config", "--color", "never", "--no-heading", "--no-filename", "--line-number", "--byte-offset", "--no-mmap", "--threads", "2", "--regex-size-limit", "1M", "--dfa-size-limit", "1M", "--max-columns", str(min(2000, max_line)), "--max-count", str(max_matches + 1)]',
   '    if not req.get("regex"):',
   '        args.append("--fixed-strings")',
   '    if req.get("wholeWord"):',
@@ -337,7 +373,6 @@ export const LARGE_READ_PY = [
   '    res = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)',
   '    if res.returncode == 2:',
   '        err = res.stderr.decode("utf-8", errors="replace").strip() or "rg 搜索失败"',
-  '        # Retry without --no-config for older rg releases',
   '        if "no-config" in err:',
   '            args.remove("--no-config")',
   '            res = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)',
@@ -345,15 +380,22 @@ export const LARGE_READ_PY = [
   '                raise ValueError(res.stderr.decode("utf-8", errors="replace").strip() or "rg 搜索失败")',
   '        else:',
   '            raise ValueError(err)',
+  '    if res.returncode not in (0, 1):',
+  '        err = res.stderr.decode("utf-8", errors="replace").strip()',
+  '        raise ValueError(err or ("rg 异常退出 (%d)" % res.returncode))',
   '    matches = []',
   '    truncated = False',
+  '    binary_hit = False',
   '    for raw_line in res.stdout.splitlines():',
-  '        if len(matches) >= max_matches:',
-  '            truncated = True',
-  '            break',
+  '        if raw_line.startswith(b"binary file matches"):',
+  '            binary_hit = True',
+  '            continue',
   '        m = re.match(rb"^(\\d+):(\\d+):(.*)$", raw_line)',
   '        if not m:',
   '            continue',
+  '        if len(matches) >= max_matches:',
+  '            truncated = True',
+  '            break',
   '        line_no = int(m.group(1))',
   '        byte_off = int(m.group(2))',
   '        snippet_b = m.group(3)',
@@ -361,7 +403,9 @@ export const LARGE_READ_PY = [
   '        if len(snippet_b) > 240:',
   '            snippet_b = truncate_utf8(snippet_b, 240)',
   '        matches.append({"line": line_no, "byteOffset": byte_off, "snippet": snippet_b.decode("utf-8", errors="replace"), "omitted": omitted})',
-  '    if len(matches) >= max_matches:',
+  '    if binary_hit:',
+  '        if not matches:',
+  '            raise ValueError("文件包含空字节（二进制内容），不支持文本搜索")',
   '        truncated = True',
   '    return matches, truncated, "rg"',
   'def search_with_python(req, info):',
@@ -377,19 +421,51 @@ export const LARGE_READ_PY = [
   '    truncated = False',
   '    byte_off = 0',
   '    line_no = 0',
+  '    deadline = time.monotonic() + 20.0',
+  '    max_scan_line = 2 * 1024 * 1024',
   '    with open(path, "rb") as f:',
-  '        for raw_line in f:',
+  '        while True:',
+  '            if time.monotonic() > deadline:',
+  '                truncated = True',
+  '                break',
+  '            line_start = byte_off',
+  '            chunk = f.readline(65536)',
+  '            if not chunk:',
+  '                break',
   '            line_no += 1',
-  '            if pat.search(raw_line):',
+  '            parts = [chunk]',
+  '            line_len = len(chunk)',
+  '            discarded = False',
+  '            while not chunk.endswith(b"\\n"):',
+  '                if time.monotonic() > deadline:',
+  '                    truncated = True',
+  '                    break',
+  '                nxt = f.readline(65536)',
+  '                if not nxt:',
+  '                    break',
+  '                line_len += len(nxt)',
+  '                if line_len <= max_scan_line:',
+  '                    parts.append(nxt)',
+  '                else:',
+  '                    discarded = True',
+  '                chunk = nxt',
+  '            byte_off = line_start + line_len',
+  '            raw_line = b"".join(parts)',
+  '            if b"\\0" in raw_line:',
+  '                if not matches:',
+  '                    raise ValueError("文件包含空字节（二进制内容），不支持文本搜索")',
+  '                truncated = True',
+  '                break',
+  '            body = raw_line.rstrip(b"\\r\\n")',
+  '            if pat.search(body):',
   '                if len(matches) >= max_matches:',
   '                    truncated = True',
   '                    break',
-  '                body = raw_line.rstrip(b"\\r\\n")',
-  '                omitted = len(body) > 2000',
-  '                if len(body) > 240:',
-  '                    body = truncate_utf8(body, 240)',
-  '                matches.append({"line": line_no, "byteOffset": byte_off, "snippet": body.decode("utf-8", errors="replace"), "omitted": omitted})',
-  '            byte_off += len(raw_line)',
+  '                omitted = discarded or len(body) > 2000',
+  '                shown = truncate_utf8(body, 240) if len(body) > 240 else body',
+  '                matches.append({"line": line_no, "byteOffset": line_start, "snippet": shown.decode("utf-8", errors="replace"), "omitted": omitted})',
+  '            if truncated:',
+  '                break',
   '    return matches, truncated, "python"',
   'try:',
   '    if op == "stat":',
@@ -412,6 +488,7 @@ export const LARGE_READ_PY = [
   '            matches, truncated, engine = search_with_rg(rg_bin, req, info)',
   '        else:',
   '            matches, truncated, engine = search_with_python(req, info)',
+  '        fresh_info = stat_info(req["path"])',
   '        prefetch_count = max(0, min(int(req.get("prefetchCount", 6)), 12))',
   '        prefetch_bytes = max(8192, min(int(req.get("prefetchBytes", 65536)), 131072))',
   '        total_cap = max(0, min(int(req.get("prefetchTotalMaxBytes", 1048576)), 2 * 1024 * 1024))',
@@ -425,16 +502,19 @@ export const LARGE_READ_PY = [
   '            off = hit["byteOffset"]',
   '            if any(lo <= off < hi for (lo, hi) in covered):',
   '                continue',
-  '            w = read_window(req["path"], off, prefetch_bytes, "center", max_line, pre_stat=info)',
+  '            w = read_window(req["path"], off, prefetch_bytes, "center", max_line, pre_stat=fresh_info)',
   '            wlen = w["byteEnd"] - w["byteStart"]',
   '            if windows and total_bytes + wlen > total_cap:',
   '                break',
   '            windows.append(w)',
   '            covered.append((w["byteStart"], w["byteEnd"]))',
   '            total_bytes += wlen',
-  '        print(json.dumps({"stat": info, "matches": matches, "truncated": truncated, "windows": windows, "engine": engine}, ensure_ascii=True))',
+  '        print(json.dumps({"stat": fresh_info, "matches": matches, "truncated": truncated, "windows": windows, "engine": engine}, ensure_ascii=True))',
   '    else:',
   '        raise ValueError("未知操作: " + op)',
+  'except FileNotFoundError as err:',
+  '    print(json.dumps({"error": str(err), "code": "ENOENT"}, ensure_ascii=True))',
+  '    sys.exit(2)',
   'except Exception as err:',
   '    print(json.dumps({"error": str(err)}, ensure_ascii=True))',
   '    sys.exit(2)',
@@ -443,7 +523,7 @@ export const LARGE_READ_PY = [
 // Python 3.6+ atomic splice + streaming SHA-256 CAS write kernel.
 // Reads raw payload bytes from stdin (zero base64 expansion or argv limits).
 export const LARGE_WRITE_PY = [
-  'import fcntl, hashlib, json, os, stat, sys, tempfile',
+  'import codecs, fcntl, hashlib, json, os, stat, sys, tempfile',
   'op = sys.argv[1]',
   'def real_target(p):',
   '    return os.path.realpath(p) if os.path.islink(p) else p',
@@ -555,6 +635,8 @@ export const LARGE_WRITE_PY = [
   '        meta = json.loads(sys.argv[2])',
   '        target = real_target(meta["path"])',
   '        parent = os.path.dirname(target) or "."',
+  '        if not os.path.exists(target):',
+  '            conflict("文件已被外部删除")',
   '        info = stat_info(target)',
   '        if not info["isRegular"]: raise ValueError("只能编辑普通文件")',
   '        exp_sha = meta.get("expectedSha") or ""',
@@ -594,11 +676,14 @@ export const LARGE_WRITE_PY = [
   '                conflict("文件已被外部修改")',
   '            if os.path.islink(tmp) or not stat.S_ISREG(os.lstat(tmp).st_mode):',
   '                raise ValueError("临时文件类型异常")',
+  '            dec = codecs.getincrementaldecoder("utf-8")("strict")',
   '            with open(tmp, "rb") as f:',
   '                while True:',
   '                    chk = f.read(1048576)',
   '                    if not chk: break',
   '                    if b"\\0" in chk: raise ValueError("不能写入包含空字节的二进制内容")',
+  '                    dec.decode(chk, False)',
+  '                dec.decode(b"", True)',
   '                os.fsync(f.fileno())',
   '            os.chmod(tmp, info["mode"])',
   '            os.replace(tmp, target)',
@@ -635,12 +720,14 @@ const REMOTE_READ_CHUNK_PY = [
 ].join('\n');
 
 // Local Python 3.6+ bridge for binary streaming via `hc exec -i` and private
-// 0700/0600 LRU read-through cache in /tmp/herdr-large-preview-<uid>/.
+// 0700/0600 LRU read-through cache in /tmp/herdr-large-preview-<uid>/ plus
+// appHome-compatible private staging for Herdr fs/promises read/write.
 export const LOCAL_LARGE_BRIDGE_PY = [
-  'import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, time',
+  'import hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile, time',
   'op = sys.argv[1]',
   'CACHE_TOTAL_MAX = ' + String(CACHE_TOTAL_MAX_BYTES),
   'STREAM_CHUNK = ' + String(REMOTE_STREAM_CHUNK_BYTES),
+  'FULL_EDIT_MAX = ' + String(FULL_EDIT_MAX_BYTES),
   'READ_CHUNK_PY = ' + JSON.stringify(REMOTE_READ_CHUNK_PY),
   'LARGE_WRITE_PY = ' + JSON.stringify(LARGE_WRITE_PY),
   'def find_hc():',
@@ -650,18 +737,39 @@ export const LOCAL_LARGE_BRIDGE_PY = [
   '    for p in (home / ".local/bin/hc", home / ".herdr/bin/hc", pathlib.Path("/opt/homebrew/bin/hc"), pathlib.Path("/usr/local/bin/hc")):',
   '        if p.is_file() and os.access(p, os.X_OK): return str(p)',
   '    raise RuntimeError("本机未找到 hc 命令")',
-  'def cache_dir():',
+  'def ensure_private_dir(base):',
   '    uid = os.getuid() if hasattr(os, "getuid") else 0',
-  '    base = os.path.join("/tmp", "herdr-large-preview-%d" % uid)',
   '    if os.path.islink(base):',
-  '        raise RuntimeError("缓存目录不能是软链接")',
+  '        raise RuntimeError("私有目录不能是软链接")',
   '    os.makedirs(base, mode=0o700, exist_ok=True)',
   '    st = os.lstat(base)',
+  '    if not stat.S_ISDIR(st.st_mode):',
+  '        raise RuntimeError("私有目录路径不是目录")',
   '    if hasattr(os, "getuid") and st.st_uid != uid:',
-  '        raise RuntimeError("缓存目录归属不匹配")',
+  '        raise RuntimeError("私有目录归属不匹配")',
   '    try: os.chmod(base, 0o700)',
   '    except OSError: pass',
   '    return base',
+  'def cache_dir():',
+  '    uid = os.getuid() if hasattr(os, "getuid") else 0',
+  '    return ensure_private_dir(os.path.join("/tmp", "herdr-large-preview-%d" % uid))',
+  'def stage_dir_from(meta):',
+  '    custom = meta.get("stageDir") if isinstance(meta, dict) else None',
+  '    return ensure_private_dir(custom) if custom else cache_dir()',
+  'def prune_stage(d):',
+  '    now = time.time()',
+  '    try: names = os.listdir(d)',
+  '    except OSError: return',
+  '    for name in names:',
+  '        if not (name.endswith(".tmp") and (name.startswith(".save-") or name.startswith(".read-"))):',
+  '            continue',
+  '        p = os.path.join(d, name)',
+  '        if os.path.islink(p): continue',
+  '        try:',
+  '            st = os.stat(p)',
+  '            if now - st.st_mtime > 3600:',
+  '                os.unlink(p)',
+  '        except OSError: continue',
   'def cache_path(machine, remote_path, sig):',
   '    raw = ("%s\\0%s\\0%s" % (machine or "", remote_path, sig)).encode("utf-8")',
   '    return os.path.join(cache_dir(), hashlib.sha256(raw).hexdigest() + ".cache")',
@@ -733,14 +841,21 @@ export const LOCAL_LARGE_BRIDGE_PY = [
   '        print(json.dumps({"written": len(res.stdout), "eof": len(res.stdout) < length}, ensure_ascii=True))',
   '    elif op == "cache_commit":',
   '        meta = json.loads(sys.argv[2])',
+  '        part = meta["part"]',
+  '        actual_size = os.path.getsize(part)',
+  '        exp_size = meta.get("expectedSize")',
+  '        if exp_size is not None and actual_size != int(exp_size):',
+  '            try: os.unlink(part)',
+  '            except OSError: pass',
+  '            raise RuntimeError("缓存文件大小与预期不一致，远端文件可能已变化")',
   '        dest = cache_path(meta["machine"], meta["path"], meta["sig"])',
-  '        os.chmod(meta["part"], 0o600)',
-  '        os.replace(meta["part"], dest)',
+  '        os.chmod(part, 0o600)',
+  '        os.replace(part, dest)',
   '        prune_cache(dest)',
   '        print(json.dumps({"localPath": dest, "size": os.path.getsize(dest)}, ensure_ascii=True))',
   '    elif op == "cache_abort":',
   '        p = sys.argv[2]',
-  '        if p and os.path.exists(p):',
+  '        if p and os.path.dirname(os.path.realpath(p)) == os.path.realpath(cache_dir()) and os.path.exists(p):',
   '            try: os.unlink(p)',
   '            except OSError: pass',
   '        print(json.dumps({"ok": True}, ensure_ascii=True))',
@@ -751,11 +866,59 @@ export const LOCAL_LARGE_BRIDGE_PY = [
   '            except OSError: pass',
   '        print(json.dumps({"ok": True}, ensure_ascii=True))',
   '    elif op == "stage_save":',
-  '        d = cache_dir()',
+  '        meta = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}',
+  '        d = stage_dir_from(meta)',
+  '        prune_stage(d)',
   '        fd, stage = tempfile.mkstemp(prefix=".save-", suffix=".tmp", dir=d)',
   '        os.close(fd)',
   '        os.chmod(stage, 0o600)',
   '        print(json.dumps({"stage": stage}, ensure_ascii=True))',
+  '    elif op == "stage_read":',
+  '        meta = json.loads(sys.argv[2])',
+  '        src = meta["sourcePath"]',
+  '        max_bytes = max(1024, min(int(meta.get("maxBytes", FULL_EDIT_MAX)), FULL_EDIT_MAX))',
+  '        exp_sha = meta.get("expectedSha") or ""',
+  '        fd_in = os.open(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))',
+  '        with os.fdopen(fd_in, "rb") as f:',
+  '            st = os.fstat(f.fileno())',
+  '            if not stat.S_ISREG(st.st_mode):',
+  '                raise ValueError("只能全量编辑普通文件")',
+  '            data = f.read(max_bytes + 1)',
+  '        if len(data) > max_bytes:',
+  '            raise ValueError("文件超过全量编辑上限（%d 字节）" % max_bytes)',
+  '        if b"\\0" in data:',
+  '            raise ValueError("二进制文件不支持全量编辑")',
+  '        try:',
+  '            data.decode("utf-8")',
+  '        except UnicodeDecodeError:',
+  '            raise ValueError("文件包含非 UTF-8 字节，不支持全量编辑")',
+  '        sha = hashlib.sha256(data).hexdigest()',
+  '        if exp_sha and sha != exp_sha:',
+  '            print(json.dumps({"error": "本地缓存与远端文件不一致，请先刷新后再进入全量编辑", "code": "CONFLICT"}, ensure_ascii=True))',
+  '            sys.exit(3)',
+  '        mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))',
+  '        info = {"size": len(data), "mtimeNs": mtime_ns, "inode": st.st_ino, "mode": stat.S_IMODE(st.st_mode), "isLink": os.path.islink(src), "isRegular": True, "sig": "%d:%d:%d" % (len(data), mtime_ns, st.st_ino)}',
+  '        d = stage_dir_from(meta)',
+  '        prune_stage(d)',
+  '        fd, stage = tempfile.mkstemp(prefix=".read-", suffix=".tmp", dir=d)',
+  '        try:',
+  '            with os.fdopen(fd, "wb") as out_f:',
+  '                out_f.write(data)',
+  '            os.chmod(stage, 0o600)',
+  '        except BaseException:',
+  '            if os.path.exists(stage):',
+  '                try: os.unlink(stage)',
+  '                except OSError: pass',
+  '            raise',
+  '        print(json.dumps({"stage": stage, "sha": sha, "size": len(data), "stat": info}, ensure_ascii=True))',
+  '    elif op == "stage_drop":',
+  '        meta = json.loads(sys.argv[2])',
+  '        p = meta.get("path") or ""',
+  '        d = stage_dir_from(meta)',
+  '        if p and os.path.dirname(os.path.realpath(p)) == os.path.realpath(d) and os.path.exists(p):',
+  '            try: os.unlink(p)',
+  '            except OSError: pass',
+  '        print(json.dumps({"ok": True}, ensure_ascii=True))',
   '    elif op == "remote_splice":',
   '        meta = json.loads(sys.argv[2])',
   '        stage = meta["stage"]',
@@ -855,7 +1018,8 @@ export const LOCAL_LARGE_BRIDGE_PY = [
   '                    sys.exit(ccode)',
   '                finally:',
   '                    if tmp_local:',
-  '                        subprocess.run([sys.executable, "-S", "-c", LARGE_WRITE_PY, "stream_abort", tmp_local], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)',
+  '                        try: subprocess.run([sys.executable, "-S", "-c", LARGE_WRITE_PY, "stream_abort", tmp_local], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)',
+  '                        except Exception: pass',
   '        finally:',
   '            if os.path.exists(stage):',
   '                try: os.unlink(stage)',
@@ -877,12 +1041,13 @@ function parseJsonResponse(res, fallbackMsg) {
   }
   if (!res || res.code !== 0) {
     const err = new Error(data?.error || (res?.stderr || res?.stdout || fallbackMsg || `exit ${res?.code}`).trim());
-    if (res?.code === 3 || data?.code === 'CONFLICT') err.code = 'CONFLICT';
+    if (data?.code) err.code = data.code;
+    else if (res?.code === 3) err.code = 'CONFLICT';
     throw err;
   }
   if (!data || data.error) {
     const err = new Error(data?.error || fallbackMsg || '响应解析失败');
-    if (data?.code === 'CONFLICT') err.code = 'CONFLICT';
+    if (data?.code) err.code = data.code;
     throw err;
   }
   return data;
@@ -984,7 +1149,24 @@ export async function downloadLargeToCache({
       await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'cache_abort', part], { timeout: 5000 }).catch(() => null);
       return { cancelled: true };
     }
-    const commitPayload = JSON.stringify({ machine, path, sig, part });
+    if (expectedSize != null && offset !== Number(expectedSize)) {
+      const err = new Error('远端文件大小在缓存下载期间发生变化');
+      err.code = 'CHANGED';
+      throw err;
+    }
+    if (sig) {
+      const latestStat = await readLargeFileStat({ path, on: machine, exec, timeout: 10000 });
+      if (isCancelled?.()) {
+        await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'cache_abort', part], { timeout: 5000 }).catch(() => null);
+        return { cancelled: true };
+      }
+      if (!latestStat?.isRegular || latestStat.sig !== sig || (expectedSize != null && latestStat.size !== Number(expectedSize))) {
+        const err = new Error('远端文件在缓存下载期间已变更，已放弃提交旧缓存');
+        err.code = 'CHANGED';
+        throw err;
+      }
+    }
+    const commitPayload = JSON.stringify({ machine, path, sig, part, expectedSize });
     const committed = parseJsonResponse(
       await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'cache_commit', commitPayload], { timeout: 15000 }),
       '提交本地缓存失败',
@@ -1006,6 +1188,48 @@ export async function computeLargeFileSha({ path, on = null, exec, timeout = 300
   return parseJsonResponse(res, '计算文件校验和失败');
 }
 
+async function cleanupStageFile(stage, stageDir, unlinkFile, exec) {
+  if (!stage) return;
+  if (typeof unlinkFile === 'function') {
+    try {
+      await unlinkFile(stage);
+      return;
+    } catch { /* fall back to bridge drop */ }
+  }
+  await exec('python3', [
+    '-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'stage_drop',
+    JSON.stringify({ path: stage, stageDir: stageDir || null }),
+  ], { timeout: 5000 }).catch(() => null);
+}
+
+export async function readLargeFullText({
+  sourcePath,
+  stageDir = null,
+  expectedSha = '',
+  maxBytes = FULL_EDIT_MAX_BYTES,
+  exec,
+  readFile,
+  unlinkFile = null,
+  timeout = 30000,
+}) {
+  const payload = JSON.stringify({
+    sourcePath,
+    stageDir: stageDir || null,
+    expectedSha: expectedSha || '',
+    maxBytes,
+  });
+  const staged = parseJsonResponse(
+    await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'stage_read', payload], { timeout }),
+    '读取全量编辑文件失败',
+  );
+  try {
+    const text = await readFile(staged.stage, 'utf8');
+    return { text, sha: staged.sha, size: staged.size, stat: staged.stat };
+  } finally {
+    await cleanupStageFile(staged.stage, stageDir, unlinkFile, exec);
+  }
+}
+
 export async function saveLargeFragment({
   path,
   on = null,
@@ -1017,37 +1241,38 @@ export async function saveLargeFragment({
   expectedWindowSha,
   expectedFileSha = '',
   returnFileSha = false,
+  stageDir = null,
   exec,
   writeFile,
+  unlinkFile = null,
 }) {
   const staged = parseJsonResponse(
-    await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'stage_save'], { timeout: 5000 }),
+    await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'stage_save', JSON.stringify({ stageDir: stageDir || null })], { timeout: 5000 }),
     '创建临时保存文件失败',
   );
   const stage = staged.stage;
   try {
     await writeFile(stage, text);
-  } catch (err) {
-    await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'cache_drop', stage], { timeout: 5000 }).catch(() => null);
-    throw err;
+    const payload = JSON.stringify({
+      machine: on || '',
+      stage,
+      splice: {
+        path,
+        byteStart,
+        byteEnd,
+        expectedSize,
+        expectedSig: expectedSig || '',
+        expectedWindowSha: expectedWindowSha || '',
+        expectedFileSha: expectedFileSha || '',
+        returnFileSha: Boolean(returnFileSha),
+      },
+    });
+    const op = on ? 'remote_splice' : 'local_splice';
+    const res = await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, op, payload], { timeout: 140000 });
+    return parseJsonResponse(res, '保存大文件片段失败');
+  } finally {
+    await cleanupStageFile(stage, stageDir, unlinkFile, exec);
   }
-  const payload = JSON.stringify({
-    machine: on || '',
-    stage,
-    splice: {
-      path,
-      byteStart,
-      byteEnd,
-      expectedSize,
-      expectedSig: expectedSig || '',
-      expectedWindowSha: expectedWindowSha || '',
-      expectedFileSha: expectedFileSha || '',
-      returnFileSha: Boolean(returnFileSha),
-    },
-  });
-  const op = on ? 'remote_splice' : 'local_splice';
-  const res = await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, op, payload], { timeout: 140000 });
-  return parseJsonResponse(res, '保存大文件片段失败');
 }
 
 export async function saveLargeFullText({
@@ -1055,27 +1280,28 @@ export async function saveLargeFullText({
   on = null,
   text,
   expectedSha = '',
+  stageDir = null,
   exec,
   writeFile,
+  unlinkFile = null,
 }) {
   const staged = parseJsonResponse(
-    await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'stage_save'], { timeout: 5000 }),
+    await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'stage_save', JSON.stringify({ stageDir: stageDir || null })], { timeout: 5000 }),
     '创建临时保存文件失败',
   );
   const stage = staged.stage;
   try {
     await writeFile(stage, text);
-  } catch (err) {
-    await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, 'cache_drop', stage], { timeout: 5000 }).catch(() => null);
-    throw err;
+    const payload = JSON.stringify({
+      machine: on || '',
+      path,
+      stage,
+      expectedSha: expectedSha || '',
+    });
+    const op = on ? 'remote_replace' : 'local_replace';
+    const res = await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, op, payload], { timeout: 180000 });
+    return parseJsonResponse(res, '保存大文件失败');
+  } finally {
+    await cleanupStageFile(stage, stageDir, unlinkFile, exec);
   }
-  const payload = JSON.stringify({
-    machine: on || '',
-    path,
-    stage,
-    expectedSha: expectedSha || '',
-  });
-  const op = on ? 'remote_replace' : 'local_replace';
-  const res = await exec('python3', ['-S', '-c', LOCAL_LARGE_BRIDGE_PY, op, payload], { timeout: 180000 });
-  return parseJsonResponse(res, '保存大文件失败');
 }

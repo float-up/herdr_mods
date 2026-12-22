@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync, statSync, existsSync } from 'node:fs';
+import {
+  mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync, statSync,
+  existsSync, unlinkSync, readdirSync, mkdirSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as find from '../mods/code-search-files/find.js';
@@ -17,6 +20,7 @@ import * as largeFile from '../mods/code-search-files/large-file.js';
 import {
   LARGE_READ_PY,
   LARGE_WRITE_PY,
+  LOCAL_LARGE_BRIDGE_PY,
   AUTO_CACHE_MAX_BYTES,
   FULL_EDIT_MAX_BYTES,
   NORMAL_FILE_LIMIT_BYTES,
@@ -31,7 +35,9 @@ import {
   lineRangeForByteOffset,
   readLargeFileWindow,
   searchLargeFile,
+  downloadLargeToCache,
   computeLargeFileSha,
+  readLargeFullText,
   saveLargeFragment,
   saveLargeFullText,
 } from '../mods/code-search-files/large-file.js';
@@ -292,9 +298,174 @@ test('saveLargeFragment atomically splices byte range, preserves mode, and rejec
   }
 });
 
-test('LARGE_READ_PY and LARGE_WRITE_PY are valid Python syntax', async () => {
+test('LARGE_READ_PY, LARGE_WRITE_PY, and LOCAL_LARGE_BRIDGE_PY are valid Python syntax with rg safety flags', async () => {
   await execFileAsync('python3', ['-c', `compile(${JSON.stringify(LARGE_READ_PY)}, 'large_read.py', 'exec')`]);
   await execFileAsync('python3', ['-c', `compile(${JSON.stringify(LARGE_WRITE_PY)}, 'large_write.py', 'exec')`]);
+  await execFileAsync('python3', ['-c', `compile(${JSON.stringify(LOCAL_LARGE_BRIDGE_PY)}, 'local_bridge.py', 'exec')`]);
+  assert.ok(LARGE_READ_PY.includes('"--no-mmap"'));
+  assert.ok(LARGE_READ_PY.includes('"--threads", "2"'));
+  assert.ok(LARGE_READ_PY.includes('"--regex-size-limit", "1M"'));
+  assert.ok(LARGE_READ_PY.includes('"--dfa-size-limit", "1M"'));
+});
+
+test('read_window maps line highlights accurately after truncated long lines and clamps shrunk files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'herdr-large-trunc-'));
+  const exec = makeExec();
+  try {
+    const p = join(dir, 'trunc.log');
+    const longLine = 'A'.repeat(5200) + '\n';
+    const hitLine = 'TARGET_LINE_AFTER_LONG\n';
+    const tailLine = 'trailing-line\n';
+    writeFileSync(p, longLine + hitLine + tailLine, 'utf8');
+
+    const win = await readLargeFileWindow({ path: p, offset: 0, length: 16384, mode: 'head', maxLineBytes: 4000, exec });
+    assert.equal(win.hasTruncatedLine, true);
+    assert.ok(Array.isArray(win.truncatedSpans) && win.truncatedSpans.length === 1);
+    const hitByteOffset = Buffer.byteLength(longLine, 'utf8');
+    const range = lineRangeForByteOffset(win, hitByteOffset);
+    assert.equal(win.text.slice(range.start, range.end), 'TARGET_LINE_AFTER_LONG');
+
+    // Search on file with stray NUL past 64 KiB raises binary error instead of silently returning 0 hits
+    const nulPath = join(dir, 'late-nul.log');
+    writeFileSync(nulPath, Buffer.concat([Buffer.from('ok\n'.repeat(30000)), Buffer.from('hit\x00NEEDLE\n')]));
+    await assert.rejects(
+      () => searchLargeFile({ path: nulPath, query: 'NEEDLE', exec }),
+      /空字节|二进制/,
+    );
+
+    // Mid-read truncation (stale pre_stat larger than actual file) never claims phantom bytes
+    const shrinkPath = join(dir, 'shrunk.log');
+    writeFileSync(shrinkPath, 'short\n', 'utf8');
+    const probeScript = [
+      LARGE_READ_PY.split('\ntry:\n')[0],
+      `fake = stat_info(${JSON.stringify(shrinkPath)})`,
+      'fake["size"] = 500000',
+      `out = read_window(${JSON.stringify(shrinkPath)}, 300000, 65536, "start", 4000, pre_stat=fake)`,
+      'print(json.dumps(out))',
+    ].join('\n');
+    const res = await exec('python3', ['-S', '-c', probeScript, 'probe']);
+    assert.equal(res.code, 0, res.stderr);
+    const shrunkWin = JSON.parse(res.stdout.trim());
+    assert.equal(shrunkWin.byteEnd - shrunkWin.byteStart, Buffer.byteLength(shrunkWin.text, 'utf8'));
+    assert.equal(shrunkWin.eof, true);
+
+    // Python fallback search handles CRLF $ anchor and detects NUL bytes
+    const pyScript = [
+      LARGE_READ_PY.split('\ntry:\n')[0],
+      `m, tr, eng = search_with_python({"path": ${JSON.stringify(p)}, "query": "TARGET_LINE_AFTER_LONG$", "regex": True, "maxMatches": 10}, stat_info(${JSON.stringify(p)}))`,
+      'print(json.dumps({"matches": m, "truncated": tr, "engine": eng}))',
+    ].join('\n');
+    const pyRes = await exec('python3', ['-S', '-c', pyScript, 'probe']);
+    assert.equal(pyRes.code, 0, pyRes.stderr);
+    const pyParsed = JSON.parse(pyRes.stdout.trim());
+    assert.equal(pyParsed.engine, 'python');
+    assert.equal(pyParsed.matches.length, 1);
+    assert.equal(pyParsed.matches[0].line, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readLargeFullText and saveLarge* stage under stageDir (Herdr fs sandbox), verify SHA, and clean up temp files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'herdr-large-stage-'));
+  const appHomeDir = join(dir, 'app-home');
+  const stageDir = join(appHomeDir, 'data', 'code-editor', 'stage');
+  mkdirSync(stageDir, { recursive: true });
+  const target = join(dir, 'outside-home.log'); // Outside appHomeDir (simulates /tmp or /var/log)
+  const exec = makeExec();
+
+  // Strict sandbox matching Herdr: fs.readFile and fs.writeFile/unlink ONLY allowed inside appHomeDir.
+  const ensureInside = (p, op) => {
+    if (!p.startsWith(appHomeDir + '/') && !p.startsWith('/private' + appHomeDir + '/')) {
+      throw new TypeError(`\`${p}\` is outside every granted ${op} root`);
+    }
+  };
+  const sandboxReadFile = async (p, enc) => { ensureInside(p, 'read'); return readFileSync(p, enc); };
+  const sandboxWriteFile = async (p, content) => { ensureInside(p, 'write'); writeFileSync(p, content, 'utf8'); };
+  const sandboxUnlink = async p => { ensureInside(p, 'write'); unlinkSync(p); };
+
+  try {
+    const content = 'line-1\n你好世界\n' + 'payload-0123456789\n'.repeat(100);
+    writeFileSync(target, content, 'utf8');
+    const hashInfo = await computeLargeFileSha({ path: target, exec });
+
+    // Staged full read succeeds even though `target` is outside appHomeDir, and validates SHA
+    const loaded = await readLargeFullText({
+      sourcePath: target,
+      stageDir,
+      expectedSha: hashInfo.sha,
+      exec,
+      readFile: sandboxReadFile,
+      unlinkFile: sandboxUnlink,
+    });
+    assert.equal(loaded.text, content);
+    assert.equal(loaded.sha, hashInfo.sha);
+    assert.deepEqual(readdirSync(stageDir), []);
+
+    // Mismatched expectedSha rejects with CONFLICT and cleans up stage file
+    await assert.rejects(
+      () => readLargeFullText({
+        sourcePath: target,
+        stageDir,
+        expectedSha: '0'.repeat(64),
+        exec,
+        readFile: sandboxReadFile,
+        unlinkFile: sandboxUnlink,
+      }),
+      err => err?.code === 'CONFLICT',
+    );
+    assert.deepEqual(readdirSync(stageDir), []);
+
+    // Staged save succeeds under strict write sandbox and cleans up stage file
+    const nextText = 'updated-full-text\n' + 'ok\n'.repeat(50);
+    const saved = await saveLargeFullText({
+      path: target,
+      on: null,
+      text: nextText,
+      expectedSha: hashInfo.sha,
+      stageDir,
+      exec,
+      writeFile: sandboxWriteFile,
+      unlinkFile: sandboxUnlink,
+    });
+    assert.equal(saved.ok, true);
+    assert.equal(readFileSync(target, 'utf8'), nextText);
+    assert.deepEqual(readdirSync(stageDir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadLargeToCache rejects mid-download remote file changes instead of committing torn cache', async () => {
+  const aborted = [];
+  const committed = [];
+  const fakeExec = async (_cmd, args) => {
+    const op = args?.[3];
+    if (op === 'cache_prepare') return { code: 0, stdout: JSON.stringify({ part: '/tmp/herdr-large-preview-test/.dl-1.part' }), stderr: '' };
+    if (op === 'cache_chunk') return { code: 0, stdout: JSON.stringify({ written: 1024, eof: true }), stderr: '' };
+    if (op === 'stat') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ size: 1024, mtimeNs: 9999, inode: 2, mode: 0o644, isLink: false, isRegular: true, sig: '1024:9999:2' }),
+        stderr: '',
+      };
+    }
+    if (op === 'cache_abort') { aborted.push(args[4]); return { code: 0, stdout: '{"ok":true}', stderr: '' }; }
+    if (op === 'cache_commit') { committed.push(args[4]); return { code: 0, stdout: '{"localPath":"/tmp/x","size":1024}', stderr: '' }; }
+    return { code: 1, stdout: '', stderr: `unexpected ${op}` };
+  };
+  await assert.rejects(
+    () => downloadLargeToCache({
+      machine: 'devbox',
+      path: '/srv/app.log',
+      sig: '1024:1111:1',
+      expectedSize: 1024,
+      exec: fakeExec,
+    }),
+    err => err?.code === 'CHANGED',
+  );
+  assert.equal(committed.length, 0);
+  assert.equal(aborted.length, 1);
 });
 
 test('controller falls back to large-file mode, caches search prefetch windows, supports fragment edit & skips value() in full mode', async () => {
@@ -419,6 +590,306 @@ test('controller falls back to large-file mode, caches search prefetch windows, 
     view.handleBufferEditorChange(buf, cx);
     assert.equal(buf.dirty, true);
     assert.equal(editorValueCalls, beforeCalls);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('controller regressions: full edit survives render/switch under fs sandbox, cached remote preserves stat, in-flight edits stay dirty, and mode transitions clean up', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'herdr-large-reg-'));
+  const appHomeDir = join(dir, 'app-home');
+  mkdirSync(join(appHomeDir, 'data', 'code-editor', 'stage'), { recursive: true });
+  const bigFile = join(dir, 'full-edit.log');
+  const smallFile = join(dir, 'small.txt');
+  const bigContent = 'row-alpha-0123456789\n'.repeat(60000); // ~1.26 MiB (> 1 MiB, <= 8 MiB)
+  writeFileSync(bigFile, bigContent, 'utf8');
+  writeFileSync(smallFile, 'small normal file\n', 'utf8');
+
+  const rawExec = makeExec();
+  const execCalls = [];
+  const setThemeCalls = [];
+  let editorCounter = 0;
+  const editors = new Map();
+  const makeFakeEditor = (initialValue, opts) => {
+    const id = ++editorCounter;
+    let val = initialValue ?? '';
+    const ed = {
+      id,
+      opts,
+      value: () => val,
+      set_value: v => { val = v; },
+      selected_range: () => ({ start: 0, end: 0 }),
+      set_selected_range: () => {},
+      on: () => true,
+      focus: () => {},
+      blur: () => {},
+      set_soft_wrap: () => {},
+      set_tab_size: () => {},
+      release: () => { editors.delete(id); return true; },
+    };
+    editors.set(id, ed);
+    return ed;
+  };
+
+  let shrinkBigFile = false;
+  let delayNextSave = null;
+  const mainSource = readFileSync(new URL('../mods/code-search-files/main.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?;\n/gm, '')
+    .replace('export default class SearchFiles', 'class SearchFiles');
+  const tasks = [];
+  const ensureInsideAppHome = (p, op) => {
+    if (!p.startsWith(appHomeDir + '/') && !p.startsWith('/private' + appHomeDir + '/')) {
+      throw new TypeError(`\`${p}\` is outside every granted ${op} root`);
+    }
+  };
+  let curMuted = '#8892a8';
+  const sandbox = {
+    View: class {}, ...find, ...router, ...explorer, ...drafts, ...fileSync, ...largeFile, findSpotlightMutedColor,
+    GIT_READ_FLAGS: ['--no-optional-locks'], MAX_FULL_BLAME_LINES: 3000, MAX_FULL_BLAME_BYTES: 512 * 1024,
+    buildLineOffsets, offsetToLine, splitFilePath, parseCommitInfo: () => null,
+    parseGitDirOutput: () => ({ gitDir: join(dir, '.git'), gitCommonDir: join(dir, '.git') }),
+    readLocalGitHeadSig: async () => 'head-sig-v2',
+    checking: () => false,
+    appHome: () => appHomeDir,
+    set_theme: next => {
+      setThemeCalls.push(next?.tokens?.colors?.muted_foreground);
+      curMuted = next?.tokens?.colors?.muted_foreground ?? curMuted;
+    },
+    theme: () => ({ background: '#1a1d24', foreground: '#edf0f7', surface: '#1f232c', muted: '#b2bacb', ansi4: '#4c8dff', ansi2: '#3fb950', ansi3: '#d29922', ansi1: '#f85149', ansi5: '#a371f7', ansi6: '#39c5cf', border: '#30363d', raised: '#252a34', hover: '#2d333f', chrome: '#171a21', dim: '#6e7681' }),
+    settings: () => ({ font_size: 12 }),
+    window: () => ({ visible: true, active: true }),
+    shared: () => null,
+    setShared: () => {},
+    readTextFile: async p => {
+      if (p === smallFile) return 'small normal file\n';
+      if (p === bigFile && shrinkBigFile) return 'shrunk-under-1mib\n';
+      throw new Error('file exceeds 1 MiB limit');
+    },
+    exec: async (cmd, args, opts) => {
+      const op = args?.[3];
+      execCalls.push({ cmd, op, on: opts?.on ?? null });
+      if (delayNextSave && (op === 'local_splice' || op === 'local_replace')) {
+        const waiter = delayNextSave;
+        delayNextSave = null;
+        await waiter;
+      }
+      if (cmd === 'git') {
+        if (args.includes('rev-parse')) return { code: 0, stdout: `${join(dir, '.git')}\n${join(dir, '.git')}\n`, stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return rawExec(cmd, args, opts);
+    },
+    fs: {
+      readFile: async (p, enc) => { ensureInsideAppHome(p, 'read'); return readFileSync(p, enc); },
+      writeFile: async (p, content) => { ensureInsideAppHome(p, 'write'); writeFileSync(p, content, 'utf8'); },
+      unlink: async p => { ensureInsideAppHome(p, 'write'); unlinkSync(p); },
+    },
+    EditorState: { new: opts => makeFakeEditor(opts?.value, opts) },
+    watchFolder: () => { const p = new Promise(() => {}); p.cancel = () => {}; return p; },
+    run() {},
+    notify() {},
+    focused: () => ({ tab: 't1', pane: 'p-ed' }),
+    panes: () => [{ tab: 't1', pane: 'p-ed', mod: 'code-search-files' }],
+    spaces: () => [{ id: 's1', active: true, tabs: [{ id: 't1', active: true }] }],
+  };
+  const SearchFiles = vm.runInNewContext(mainSource + '\nSearchFiles;', sandbox);
+  const view = new SearchFiles();
+  Object.assign(view, {
+    paneId: 'p-ed', targetTab: 't1', targetSpace: 's1',
+    buffers: [], activeBufferId: null, blameMode: false, findOpen: false,
+    findQuery: '', findCase: false, findWord: false, findRegex: false,
+    root: dir, on: null, treeOpen: false,
+    findInput: { value: () => view.findQuery, set_value: v => { view.findQuery = v; }, focus: () => {}, set_selected_range: () => {} },
+    largeJumpInput: { value: () => '100%' },
+    blameHandle: { focus: () => {} },
+    rootHandle: { focus: () => {} },
+    isTabVisible: () => true,
+    restoreZoomAfterBlame() {}, rememberQuickOpen() {}, syncPaneTitle() {},
+    saveSpaceSession() {}, revealFileInTree() {}, syncActiveFileWatch() {},
+    startCursorTimer() {}, stopCursorTimer() {},
+  });
+  const cx = {
+    theme: () => ({ appearance: 'dark', is_dark: true, colors: { surface: '#1f232c', foreground: '#edf0f7', muted_foreground: curMuted }, spacing: {}, radius: {} }),
+    notify() {},
+    spawn(fn) {
+      const p = Promise.resolve().then(() => fn(cx));
+      tasks.push(p);
+      return p;
+    },
+    timer: {
+      after(_ms, fn) {
+        let cancelled = false;
+        return { cancel() { cancelled = true; }, run() { if (!cancelled) fn(cx); } };
+      },
+      every() { return { cancel() {} }; },
+    },
+  };
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) {
+      await Promise.all(tasks.splice(0));
+      await new Promise(r => setTimeout(r, 15));
+    }
+  };
+
+  try {
+    // 1. Open > 1 MiB file -> largeMode, gitDir must NOT be populated, and 100% jump lands at EOF tail.
+    view.openBuffer({ path: bigFile, cwd: dir, on: null, focus: true }, cx);
+    await flush();
+    const bigBuf = view.activeBuffer();
+    assert.equal(bigBuf.largeMode, true);
+    assert.equal(bigBuf.gitDir, null);
+
+    view.submitLargeJump(cx);
+    await flush();
+    assert.equal(bigBuf.largeWindow.eof, true);
+    assert.ok(bigBuf.largeWindow.byteEnd - bigBuf.largeWindow.byteStart > 1000);
+
+    // 2. Enter full edit under strict appHome fs sandbox -> survives selectBuffer/openBuffer/isBufferDehydrated!
+    bigBuf.softWrap = true;
+    view.confirmLargeFullEdit(bigBuf, cx);
+    await flush();
+    assert.equal(bigBuf.largeEditMode, 'full');
+    assert.equal(bigBuf.text, null);
+    assert.ok(bigBuf.editor);
+    assert.equal(bigBuf.softWrap, false);
+    assert.equal(view.isBufferDehydrated(bigBuf), false);
+
+    // Make unsaved edit in full mode, switch to smallFile and back -> must NOT reload/destroy full edit!
+    bigBuf.editor.set_value(bigContent + 'FULL_MODE_EDIT\n');
+    view.handleBufferEditorChange(bigBuf, cx);
+    assert.equal(bigBuf.dirty, true);
+    view.openBuffer({ path: smallFile, cwd: dir, on: null, focus: true }, cx);
+    await flush();
+    const smallBuf = view.activeBuffer();
+    assert.equal(smallBuf.largeMode, false);
+    view.selectBuffer(bigBuf.id, cx);
+    await flush();
+    assert.equal(bigBuf.largeEditMode, 'full');
+    assert.equal(bigBuf.dirty, true);
+    assert.ok(bigBuf.editor.value().endsWith('FULL_MODE_EDIT\n'));
+
+    // 3. Typing during async full-edit save keeps buf.dirty = true and does NOT execute `after` early!
+    let releaseSave;
+    delayNextSave = new Promise(resolve => { releaseSave = resolve; });
+    view.saveBuffer(bigBuf, cx, { after: { type: 'exit-large-edit', bufferId: bigBuf.id } });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(bigBuf.saving, true);
+    bigBuf.editor.set_value(bigContent + 'FULL_MODE_EDIT\nTYPED_MID_SAVE\n');
+    view.handleBufferEditorChange(bigBuf, cx);
+    releaseSave();
+    await flush();
+    assert.equal(bigBuf.saving, false);
+    assert.equal(bigBuf.dirty, true);
+    assert.equal(bigBuf.largeEditMode, 'full');
+
+    // Clean full-edit save succeeds and leaves stage dir empty.
+    view.saveBuffer(bigBuf, cx);
+    await flush();
+    assert.equal(bigBuf.dirty, false);
+    assert.ok(readFileSync(bigFile, 'utf8').endsWith('TYPED_MID_SAVE\n'));
+    assert.deepEqual(readdirSync(join(appHomeDir, 'data', 'code-editor', 'stage')), []);
+
+    // 4. Exit full edit -> open Find on normal file (acquires spotlight) -> switch to large readonly (releases spotlight)
+    //    -> enter fragment edit (re-acquires spotlight & computes findMatches).
+    view.exitLargeEditMode(bigBuf, cx);
+    await flush();
+    assert.equal(bigBuf.largeEditMode, 'readonly');
+    view.selectBuffer(smallBuf.id, cx);
+    view.findQuery = 'small';
+    view.openFind(cx);
+    const themeCallsAfterOpen = setThemeCalls.length;
+    assert.ok(themeCallsAfterOpen >= 1);
+    view.selectBuffer(bigBuf.id, cx);
+    assert.ok(setThemeCalls.length > themeCallsAfterOpen, 'spotlight should release on switching to large readonly');
+    // Re-opening existing large buffer while blameMode is true exits blameMode.
+    view.selectBuffer(smallBuf.id, cx);
+    view.blameMode = true;
+    view.openBuffer({ path: bigFile, cwd: dir, on: null, focus: true }, cx);
+    assert.equal(view.blameMode, false);
+
+    // 5. stepLargeSearch while findOpen === false must openFind instead of firing rg with stale findQuery.
+    view.closeFind(cx);
+    view.findQuery = 'stale-from-other-tab';
+    bigBuf.largeSearchMatches = [];
+    const execsBeforeStep = execCalls.length;
+    view.stepLargeSearch(1, cx);
+    await flush();
+    assert.equal(view.findOpen, true);
+    assert.equal(execCalls.length, execsBeforeStep);
+
+    // 6. Remote cached buffer: local cache reads & invalid regex search MUST NOT overwrite remote largeStat or clear cache.
+    const cacheCopy = join(dir, 'fake-local.cache');
+    writeFileSync(cacheCopy, 'cached-line-1\ncached-line-2\n'.repeat(200), 'utf8');
+    bigBuf.on = 'devbox';
+    const remoteSig = '9999999:123456789:77777';
+    bigBuf.largeStat = { size: 9999999, mtimeNs: 123456789, inode: 77777, mode: 0o644, isRegular: true, sig: remoteSig };
+    bigBuf.largeCachePath = cacheCopy;
+    bigBuf.largeCacheStatus = 'ready';
+    view.navigateLargeWindow(bigBuf, { mode: 'start', offset: 0, length: 4096, immediate: true }, cx);
+    await flush();
+    assert.equal(bigBuf.largeStat.sig, remoteSig);
+    assert.equal(bigBuf.largeWindow.stat.sig, remoteSig);
+
+    // Entering fragment edit after cached local paging succeeds because buf.largeStat.sig still matches remote!
+    const origExec = sandbox.exec;
+    sandbox.exec = async (cmd, args, opts) => {
+      if (opts?.on === 'devbox' && args?.[3] === 'hash') {
+        return { code: 0, stdout: JSON.stringify({ stat: bigBuf.largeStat, sha: 'a'.repeat(64) }), stderr: '' };
+      }
+      return origExec(cmd, args, opts);
+    };
+    view.enterLargeFragmentEdit(bigBuf, cx);
+    await flush();
+    assert.equal(bigBuf.largeEditMode, 'fragment');
+    assert.equal(bigBuf.largeEditBaseSig, remoteSig);
+    view.exitLargeEditMode(bigBuf, cx);
+    await flush();
+    sandbox.exec = origExec;
+
+    // Invalid regex search on cached file must NOT drop local cache or call remote!
+    const execsBeforeBadRegex = execCalls.length;
+    view.findQuery = '[unclosed';
+    view.findRegex = true;
+    view.runLargeSearch(bigBuf, cx);
+    await flush();
+    assert.equal(bigBuf.largeCacheStatus, 'ready');
+    assert.equal(bigBuf.largeCachePath, cacheCopy);
+    const remoteCallsDuringBadRegex = execCalls.slice(execsBeforeBadRegex).filter(c => c.on === 'devbox');
+    assert.equal(remoteCallsDuringBadRegex.length, 0);
+    view.findRegex = false;
+    bigBuf.on = null;
+    bigBuf.largeCachePath = null;
+    bigBuf.largeCacheStatus = 'none';
+
+    // 7. Pending `large-nav` with relative:'next' recalculates offset after fragment save changes byte length.
+    view.navigateLargeWindow(bigBuf, { mode: 'head', offset: 0, length: 4096, immediate: true }, cx);
+    await flush();
+    view.enterLargeFragmentEdit(bigBuf, cx);
+    await flush();
+    assert.equal(bigBuf.largeEditMode, 'fragment');
+    const oldByteEnd = bigBuf.largeWindow.byteEnd;
+    const grownText = bigBuf.largeWindow.text + 'EXTRA_GROWN_BYTES_1234567890\n'.repeat(20);
+    bigBuf.editor.set_value(grownText);
+    view.handleBufferEditorChange(bigBuf, cx);
+    assert.equal(bigBuf.dirty, true);
+    view.navigateLargeWindow(bigBuf, { mode: 'start', offset: oldByteEnd, length: 4096, immediate: true, relative: 'next' }, cx);
+    assert.equal(view.pendingAction?.type, 'large-nav');
+    view.saveBuffer(bigBuf, cx, { after: view.pendingAction });
+    await flush();
+    assert.equal(bigBuf.largeEditMode, 'readonly');
+    assert.ok(bigBuf.largeWindow.byteStart > oldByteEnd, 'next page should start from resized post-save byteEnd');
+
+    // 8. Dehydrating a loading-cache buffer clears 'loading', and shrinking file <= 1 MiB resets largeMode = false.
+    bigBuf.largeCacheStatus = 'loading';
+    view.selectBuffer(smallBuf.id, cx);
+    assert.equal(view.dehydrateBuffer(bigBuf), true);
+    assert.equal(bigBuf.largeCacheStatus, 'none');
+    assert.equal(view.isBufferDehydrated(bigBuf), true);
+    shrinkBigFile = true;
+    view.selectBuffer(bigBuf.id, cx);
+    await flush();
+    assert.equal(bigBuf.largeMode, false);
+    assert.equal(bigBuf.text, 'shrunk-under-1mib\n');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

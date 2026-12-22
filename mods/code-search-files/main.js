@@ -59,11 +59,12 @@ import {
 } from './drafts.js';
 import {
   LARGE_WINDOW_BYTES, JUMP_WINDOW_BYTES, AUTO_CACHE_MAX_BYTES,
-  MANUAL_CACHE_MAX_BYTES, FULL_SHA_MAX_BYTES, MAX_CACHE_WINDOWS, LARGE_JUMP_DEBOUNCE_MS,
+  MANUAL_CACHE_MAX_BYTES, FULL_EDIT_MAX_BYTES, FULL_SHA_MAX_BYTES,
+  MAX_CACHE_WINDOWS, LARGE_JUMP_DEBOUNCE_MS,
   formatBytes, formatWindowRange, looksLikeTooLargeError, parseJumpOffset,
   isLargeFragmentEditable, isFullEditEligible, createWindowCache, lineRangeForByteOffset,
   readLargeFileWindow, searchLargeFile, lookupLargeCache, downloadLargeToCache,
-  dropLargeCacheFile, computeLargeFileSha, saveLargeFragment, saveLargeFullText,
+  dropLargeCacheFile, computeLargeFileSha, readLargeFullText, saveLargeFragment, saveLargeFullText,
 } from './large-file.js';
 
 const MAX_HYDRATED_CLEAN_BUFFERS = 3;
@@ -367,9 +368,10 @@ function createBuffer(req, root) {
     largeCachePath: null,
     largeCacheStatus: 'none',
     largeCacheProgress: null,
-    largeCacheCancel: false,
+    largeCacheSerial: 0,
     largeCacheError: null,
     largeEditMode: 'readonly',
+    largeEditSeq: 0,
     largeEditPreparing: false,
     largeEditConfirmFull: false,
     largeEditBaseFileSha: '',
@@ -1248,7 +1250,12 @@ export default class SearchFiles extends View {
     buf.largeWindow = null;
     buf.largeJumpDebounceTimer?.cancel();
     buf.largeJumpDebounceTimer = null;
-    buf.largeCacheCancel = true;
+    buf.largeCacheSerial++;
+    if (buf.largeCacheStatus === 'loading') {
+      buf.largeCacheStatus = 'none';
+      buf.largeCacheProgress = null;
+    }
+    buf.largeCacheError = null;
     return true;
   }
 
@@ -1273,7 +1280,7 @@ export default class SearchFiles extends View {
     buf.saveNoticeTimer?.cancel();
     buf.largeJumpDebounceTimer?.cancel();
     buf.largeJumpDebounceTimer = null;
-    buf.largeCacheCancel = true;
+    buf.largeCacheSerial++;
     buf.largeWindowCache?.clear?.();
     try { buf.editor?.release(); } catch { /* ignore */ }
     buf.editor = null;
@@ -1486,13 +1493,13 @@ export default class SearchFiles extends View {
   }
 
   checkLocalGitHead(buf, cx) {
-    if (this._closed || !buf || buf.on || !buf.gitDir || buf.text === null || buf.loading || buf.saving || buf.gitHeadCheckInFlight) return;
+    if (this._closed || !buf || buf.on || buf.largeMode || !buf.gitDir || buf.text === null || buf.loading || buf.saving || buf.gitHeadCheckInFlight) return;
     const serial = buf.serial;
     buf.gitHeadCheckInFlight = true;
     cx?.spawn?.(async cx => {
       try {
         const sig = await readLocalGitHeadSig(buf.gitDir, buf.gitCommonDir, { readTextFile });
-        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.saving) return;
+        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.saving || buf.largeMode) return;
         if (sig) this.handleGitHeadSig(buf, sig, cx);
       } finally {
         if (this.buffers.includes(buf)) {
@@ -1504,7 +1511,7 @@ export default class SearchFiles extends View {
   }
 
   handleGitHeadSig(buf, nextSig, cx, { blameAlreadyTriggered = false } = {}) {
-    if (!buf || !nextSig) return;
+    if (!buf || buf.largeMode || !nextSig) return;
     if (buf.gitHeadSig === null) {
       buf.gitHeadSig = nextSig;
       return;
@@ -1523,7 +1530,7 @@ export default class SearchFiles extends View {
   }
 
   refreshBufferGitInfo(buf, cx, { blameAlreadyTriggered = false, forceBlame = false } = {}) {
-    if (this._closed || !buf?.target || buf.loading || buf.saving) return;
+    if (this._closed || !buf?.target || buf.largeMode || buf.loading || buf.saving) return;
     if (buf.gitRefreshInFlight) {
       buf.gitHeadStale = true;
       return;
@@ -2122,7 +2129,7 @@ export default class SearchFiles extends View {
       this.activeBufferId = existing.id;
       this.pendingAction = null;
       this.evictExcessHydratedBuffers();
-      if (existing.text === null && !existing.loading && !existing.error) {
+      if (this.isBufferDehydrated(existing)) {
         if (req.line != null && Number(req.line) >= 1) existing.cursorLine = Number(req.line);
         if (req.blame && !this.blameMode) {
           this.blameMode = true;
@@ -2136,11 +2143,17 @@ export default class SearchFiles extends View {
       }
       this.rememberQuickOpen(req, existing.path, existing.on);
       if (existing.largeMode) {
+        if (this.blameMode) {
+          this.blameMode = false;
+          this.restoreZoomAfterBlame();
+        }
+        this.syncFindForActiveBuffer(cx);
         if (req.focus !== false) {
           if (this.findOpen) this.findInput?.focus();
           else existing.editor?.focus();
         }
         if (this.treeOpen) this.revealFileInTree(existing, cx);
+        this.syncActiveFileWatch(cx);
         this.saveSpaceSession();
         this.syncPaneTitle();
         cx.notify();
@@ -2161,7 +2174,7 @@ export default class SearchFiles extends View {
         else existing.editor?.focus();
       }
       if (this.findOpen) {
-        this.recomputeFind(cx, { text: existing.text ?? '', jump: false, skipNotify: true });
+        this.syncFindForActiveBuffer(cx);
       }
       if (this.treeOpen) this.revealFileInTree(existing, cx);
       this.syncActiveFileWatch(cx);
@@ -2223,6 +2236,30 @@ export default class SearchFiles extends View {
         buf.dirty = false;
         buf.loading = false;
         buf.error = null;
+        if (buf.largeMode) {
+          buf.largeMode = false;
+          buf.largeEditMode = 'readonly';
+          buf.largeEditPreparing = false;
+          buf.largeEditConfirmFull = false;
+          buf.largeEditBaseFileSha = '';
+          buf.largeEditBaseSig = '';
+          buf.largeEditBaseWindowSha = '';
+          buf.largeEditBaseSize = 0;
+          buf.largeStat = null;
+          buf.largeWindow = null;
+          buf.largeWindowCache?.clear?.();
+          buf.largeCacheSerial++;
+          if (buf.largeCacheStatus === 'loading') {
+            buf.largeCacheStatus = 'none';
+            buf.largeCacheProgress = null;
+          }
+          buf.largeSearchMatches = [];
+          buf.largeSearchIndex = -1;
+          buf.largeSearchOpen = false;
+          buf.largeReadNotice = null;
+          buf.largeJumpError = null;
+          buf._largeEditorReadonly = undefined;
+        }
         buf.externalChange = false;
         buf.externalDiskText = null;
         buf.dismissedExternalText = null;
@@ -2350,10 +2387,52 @@ export default class SearchFiles extends View {
 
   // ---- Large File (> 1 MiB) Preview, Cache, Indexed Search & Editing ----
 
+  isBufferDehydrated(buf) {
+    return Boolean(buf && buf.text === null && !buf.editor && !buf.loading && !buf.error);
+  }
+
+  largeStageDir() {
+    if (typeof appHome !== 'function') return null;
+    try {
+      const home = appHome();
+      return home ? `${home}/data/code-editor/stage` : null;
+    } catch {
+      return null;
+    }
+  }
+
+  isMissingLocalCacheError(err) {
+    if (!err) return false;
+    if (err.code === 'ENOENT') return true;
+    const msg = String(err.message ?? err).toLowerCase();
+    return msg.includes('no such file') || msg.includes('enoent') || msg.includes('cannot find the file');
+  }
+
+  syncFindForActiveBuffer(cx) {
+    if (!this.findOpen) return;
+    const buf = this.activeBuffer();
+    if (!buf) {
+      releaseFindSpotlight(this, cx);
+      return;
+    }
+    if (buf.largeMode && buf.largeEditMode === 'full') {
+      this.closeFind(cx);
+      return;
+    }
+    if (buf.largeMode && buf.largeEditMode === 'readonly') {
+      this.cancelFindSearch();
+      releaseFindSpotlight(this, cx);
+      return;
+    }
+    acquireFindSpotlight(this, cx);
+    this.recomputeFind(cx, { text: buf.text ?? '', jump: false, skipNotify: true });
+  }
+
   enterLargeFileMode(buf, req, serial, cx) {
     if (!buf || this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
     buf.largeMode = true;
     buf.largeEditMode = 'readonly';
+    buf.largeEditSeq = 0;
     buf.largeEditPreparing = false;
     buf.largeEditConfirmFull = false;
     buf.largeEditBaseFileSha = '';
@@ -2362,6 +2441,12 @@ export default class SearchFiles extends View {
     buf.largeEditBaseSize = 0;
     buf.largeWindowCache ??= createWindowCache(MAX_CACHE_WINDOWS);
     buf.largeWindowCache.clear();
+    buf.largeCacheSerial++;
+    if (buf.largeCacheStatus === 'loading') {
+      buf.largeCacheStatus = 'none';
+      buf.largeCacheProgress = null;
+    }
+    buf.largeCacheError = null;
     buf.largeSearchMatches = [];
     buf.largeSearchIndex = -1;
     buf.largeSearchTruncated = false;
@@ -2371,6 +2456,12 @@ export default class SearchFiles extends View {
     buf.largeReadNotice = null;
     buf.gitCommitLoading = false;
     buf.gitCommit = null;
+    buf.inGitRepo = false;
+    buf.gitDir = null;
+    buf.gitCommonDir = null;
+    buf.gitHeadSig = null;
+    buf.gitHeadStale = false;
+    buf.remoteInfo = null;
     buf.blameLoading = false;
     buf.blameData = null;
     buf.blameRows = EMPTY_BLAME_ROWS;
@@ -2383,6 +2474,10 @@ export default class SearchFiles extends View {
     buf.error = null;
     this.blameMode = false;
     this.restoreZoomAfterBlame();
+    if (this.activeBufferId === buf.id) {
+      this.syncActiveFileWatch(cx);
+      this.syncFindForActiveBuffer(cx);
+    }
     cx.notify();
 
     const shouldFocus = req ? req.focus !== false : true;
@@ -2444,10 +2539,10 @@ export default class SearchFiles extends View {
     });
   }
 
-  applyLargeWindow(buf, win, cx, { focus = false, highlightOffset = null, forceRecreateEditor = false } = {}) {
+  applyLargeWindow(buf, win, cx, { focus = false, highlightOffset = null, forceRecreateEditor = false, preserveStat = false } = {}) {
     if (!buf || !win) return;
     buf.largeWindow = win;
-    if (win.stat) buf.largeStat = win.stat;
+    if (win.stat && !preserveStat) buf.largeStat = win.stat;
     buf.largeHighlightOffset = highlightOffset;
     buf.largeReadNotice = win.binary
       ? '检测到二进制内容，暂不支持文本预览与编辑'
@@ -2512,9 +2607,12 @@ export default class SearchFiles extends View {
       cx.notify();
       return;
     }
-    if (buf.largeEditMode !== 'readonly') {
+    const wasEditable = buf.largeEditMode !== 'readonly';
+    buf.largeEditPreparing = false;
+    if (wasEditable) {
       buf.largeEditMode = 'readonly';
       buf.largeEditConfirmFull = false;
+      if (this.activeBufferId === buf.id) this.syncFindForActiveBuffer(cx);
     }
 
     const mode = nav?.mode || 'start';
@@ -2533,7 +2631,12 @@ export default class SearchFiles extends View {
         buf.largeJumpDebounceTimer?.cancel();
         buf.largeJumpDebounceTimer = null;
         buf.largeWindowLoading = false;
-        this.applyLargeWindow(buf, cached, cx, { focus: !this.findOpen, highlightOffset, forceRecreateEditor: Boolean(buf._largeEditorReadonly === false) });
+        this.applyLargeWindow(buf, cached, cx, {
+          focus: !this.findOpen,
+          highlightOffset,
+          forceRecreateEditor: Boolean(buf._largeEditorReadonly === false),
+          preserveStat: Boolean(buf.on && buf.largeStat),
+        });
         if (buf.largeSearchMatches.length) this.prefetchNextLargeSearchWindow(buf, cx);
         cx.notify();
         return;
@@ -2551,7 +2654,8 @@ export default class SearchFiles extends View {
       cx.notify();
       cx.spawn(async cx => {
         try {
-          const useLocal = buf.largeCacheStatus === 'ready' && buf.largeCachePath;
+          const useLocal = Boolean(buf.largeCacheStatus === 'ready' && buf.largeCachePath);
+          let usedLocal = useLocal;
           let win;
           try {
             win = await readLargeFileWindow({
@@ -2564,7 +2668,8 @@ export default class SearchFiles extends View {
               exec,
             });
           } catch (localErr) {
-            if (!useLocal) throw localErr;
+            if (!useLocal || !this.isMissingLocalCacheError(localErr)) throw localErr;
+            usedLocal = false;
             buf.largeCachePath = null;
             buf.largeCacheStatus = 'none';
             win = await readLargeFileWindow({
@@ -2579,8 +2684,16 @@ export default class SearchFiles extends View {
           }
           if (this._closed || serial !== buf.serial || jumpSerial !== buf.largeJumpSerial || !this.buffers.includes(buf)) return;
           buf.largeWindowLoading = false;
+          if (usedLocal && buf.largeStat) {
+            win.stat = buf.largeStat;
+          }
           buf.largeWindowCache?.set(win);
-          this.applyLargeWindow(buf, win, cx, { focus: !this.findOpen, highlightOffset, forceRecreateEditor: Boolean(buf._largeEditorReadonly === false) });
+          this.applyLargeWindow(buf, win, cx, {
+            focus: !this.findOpen,
+            highlightOffset,
+            forceRecreateEditor: Boolean(buf._largeEditorReadonly === false),
+            preserveStat: usedLocal,
+          });
           if (buf.largeSearchMatches.length) this.prefetchNextLargeSearchWindow(buf, cx);
         } catch (err) {
           if (serial === buf.serial && jumpSerial === buf.largeJumpSerial) {
@@ -2615,7 +2728,8 @@ export default class SearchFiles extends View {
       cx.notify();
       return;
     }
-    this.navigateLargeWindow(buf, { mode: 'start', offset, length: LARGE_WINDOW_BYTES, immediate: true }, cx);
+    const mode = totalSize > 0 && offset >= totalSize ? 'tail' : 'start';
+    this.navigateLargeWindow(buf, { mode, offset, length: LARGE_WINDOW_BYTES, immediate: true }, cx);
   }
 
   startLargeCacheDownload(buf, cx) {
@@ -2629,9 +2743,9 @@ export default class SearchFiles extends View {
       return;
     }
     const serial = buf.serial;
+    const cacheSerial = ++buf.largeCacheSerial;
     const sig = buf.largeStat.sig;
     const total = buf.largeStat.size;
-    buf.largeCacheCancel = false;
     buf.largeCacheStatus = 'loading';
     buf.largeCacheProgress = { done: 0, total };
     buf.largeCacheError = null;
@@ -2645,14 +2759,14 @@ export default class SearchFiles extends View {
           sig,
           expectedSize: total,
           exec,
-          isCancelled: () => this._closed || buf.largeCacheCancel || serial !== buf.serial || !this.buffers.includes(buf),
+          isCancelled: () => this._closed || cacheSerial !== buf.largeCacheSerial || serial !== buf.serial || !this.buffers.includes(buf),
           onProgress: prog => {
-            if (serial !== buf.serial || this._closed) return;
+            if (serial !== buf.serial || cacheSerial !== buf.largeCacheSerial || this._closed) return;
             buf.largeCacheProgress = prog;
             cx.notify();
           },
         });
-        if (serial !== buf.serial || this._closed || !this.buffers.includes(buf)) return;
+        if (serial !== buf.serial || cacheSerial !== buf.largeCacheSerial || this._closed || !this.buffers.includes(buf)) return;
         if (res.cancelled) {
           buf.largeCacheStatus = 'none';
           buf.largeCacheProgress = null;
@@ -2663,20 +2777,20 @@ export default class SearchFiles extends View {
           buf.largeCacheError = null;
         }
       } catch (err) {
-        if (serial === buf.serial && this.buffers.includes(buf)) {
+        if (serial === buf.serial && cacheSerial === buf.largeCacheSerial && this.buffers.includes(buf)) {
           buf.largeCacheStatus = 'error';
           buf.largeCacheProgress = null;
           buf.largeCacheError = String(err?.message ?? err);
         }
       } finally {
-        if (serial === buf.serial && this.buffers.includes(buf)) cx.notify();
+        if (serial === buf.serial && cacheSerial === buf.largeCacheSerial && this.buffers.includes(buf)) cx.notify();
       }
     });
   }
 
   cancelLargeCacheDownload(buf, cx) {
     if (!buf || buf.largeCacheStatus !== 'loading') return;
-    buf.largeCacheCancel = true;
+    buf.largeCacheSerial++;
     buf.largeCacheStatus = 'none';
     buf.largeCacheProgress = null;
     cx?.notify?.();
@@ -2739,7 +2853,8 @@ export default class SearchFiles extends View {
 
     cx.spawn(async cx => {
       try {
-        const useLocal = buf.largeCacheStatus === 'ready' && buf.largeCachePath;
+        const useLocal = Boolean(buf.largeCacheStatus === 'ready' && buf.largeCachePath);
+        let usedLocal = useLocal;
         let res;
         try {
           res = await searchLargeFile({
@@ -2753,7 +2868,8 @@ export default class SearchFiles extends View {
             exec,
           });
         } catch (localErr) {
-          if (!useLocal) throw localErr;
+          if (!useLocal || !this.isMissingLocalCacheError(localErr)) throw localErr;
+          usedLocal = false;
           buf.largeCachePath = null;
           buf.largeCacheStatus = 'none';
           res = await searchLargeFile({
@@ -2772,9 +2888,12 @@ export default class SearchFiles extends View {
         buf.largeSearchMatches = Array.isArray(res.matches) ? res.matches : [];
         buf.largeSearchTruncated = Boolean(res.truncated);
         buf.largeSearchEngine = res.engine || null;
-        if (res.stat) buf.largeStat = res.stat;
+        if (!usedLocal && res.stat) buf.largeStat = res.stat;
         if (Array.isArray(res.windows) && buf.largeWindowCache) {
-          for (const w of res.windows) buf.largeWindowCache.set(w);
+          for (const w of res.windows) {
+            if (usedLocal && buf.largeStat) w.stat = buf.largeStat;
+            buf.largeWindowCache.set(w);
+          }
         }
         if (buf.largeSearchMatches.length > 0) {
           buf.largeSearchIndex = 0;
@@ -2803,6 +2922,10 @@ export default class SearchFiles extends View {
     if (!buf?.largeMode) return;
     const total = buf.largeSearchMatches.length;
     if (!total) {
+      if (!this.findOpen) {
+        this.openFind(cx);
+        return;
+      }
       if (this.findQuery) this.runLargeSearch(buf, cx);
       return;
     }
@@ -2870,21 +2993,24 @@ export default class SearchFiles extends View {
       return;
     }
     const serial = buf.serial;
+    const jumpSerial = buf.largeJumpSerial;
     const size = buf.largeStat?.size ?? win.stat?.size ?? 0;
     const finishEnter = (fileSha) => {
-      if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+      if (this._closed || serial !== buf.serial || jumpSerial !== buf.largeJumpSerial || buf.largeWindow !== win || !this.buffers.includes(buf)) return;
       buf.largeEditPreparing = false;
       buf.largeEditConfirmFull = false;
       buf.largeEditMode = 'fragment';
+      buf.largeEditSeq = 0;
       buf.largeEditByteStart = win.byteStart;
       buf.largeEditByteEnd = win.byteEnd;
       buf.largeEditBaseSize = size;
-      buf.largeEditBaseSig = win.stat?.sig ?? buf.largeStat?.sig ?? '';
+      buf.largeEditBaseSig = buf.largeStat?.sig ?? win.stat?.sig ?? '';
       buf.largeEditBaseWindowSha = win.windowSha ?? '';
       buf.largeEditBaseFileSha = fileSha || '';
       buf.saveError = null;
       buf.saveConflict = false;
-      this.applyLargeWindow(buf, win, cx, { focus: true, forceRecreateEditor: true });
+      this.applyLargeWindow(buf, win, cx, { focus: true, forceRecreateEditor: true, preserveStat: true });
+      if (this.activeBufferId === buf.id) this.syncFindForActiveBuffer(cx);
       cx.notify();
     };
 
@@ -2894,7 +3020,7 @@ export default class SearchFiles extends View {
       cx.spawn(async cx => {
         try {
           const hashRes = await computeLargeFileSha({ path: buf.path, on: buf.on, exec });
-          if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+          if (serial !== buf.serial || jumpSerial !== buf.largeJumpSerial || buf.largeWindow !== win || !this.buffers.includes(buf)) return;
           if (hashRes.stat?.sig && buf.largeStat?.sig && hashRes.stat.sig !== buf.largeStat.sig) {
             buf.largeEditPreparing = false;
             notify({ title: '文件已变化', body: '已检测到外部修改，请先刷新当前窗口再进入编辑', level: 'warning' });
@@ -2925,53 +3051,127 @@ export default class SearchFiles extends View {
     if (!buf?.largeMode || buf.largeEditPreparing || buf.saving) return;
     if (!isFullEditEligible(buf.largeStat?.size, buf.largeStat)) return;
     const serial = buf.serial;
+    const jumpSerial = buf.largeJumpSerial;
     buf.largeEditConfirmFull = false;
     buf.largeEditPreparing = true;
     buf.saveError = null;
     cx.notify();
 
     cx.spawn(async cx => {
+      let ownCacheSerial = null;
       try {
-        let localPath = buf.on ? buf.largeCachePath : buf.path;
-        if (buf.on && (!localPath || buf.largeCacheStatus !== 'ready')) {
-          const dl = await downloadLargeToCache({
-            machine: buf.on,
-            path: buf.path,
-            sig: buf.largeStat.sig,
-            expectedSize: buf.largeStat.size,
-            exec,
-            isCancelled: () => this._closed || serial !== buf.serial || !this.buffers.includes(buf),
-            onProgress: prog => {
-              if (serial !== buf.serial || this._closed) return;
-              buf.largeCacheStatus = 'loading';
-              buf.largeCacheProgress = prog;
-              cx.notify();
-            },
-          });
-          if (serial !== buf.serial || this._closed || !this.buffers.includes(buf)) return;
-          if (dl.cancelled) {
-            buf.largeEditPreparing = false;
-            buf.largeCacheStatus = 'none';
-            cx.notify();
-            return;
+        const readFile = (p, enc) => fs.readFile(p, enc);
+        const unlinkFile = typeof fs?.unlink === 'function' ? (p => fs.unlink(p)) : null;
+        const stageDir = this.largeStageDir();
+        let fullText;
+        let baseSha;
+        let baseStat;
+
+        if (buf.on) {
+          const hashRes = await computeLargeFileSha({ path: buf.path, on: buf.on, exec });
+          if (this._closed || serial !== buf.serial || jumpSerial !== buf.largeJumpSerial || !this.buffers.includes(buf)) return;
+          if (!hashRes?.stat?.isRegular) throw new Error('只能全量编辑普通文件');
+          if (hashRes.stat.size > FULL_EDIT_MAX_BYTES) {
+            throw new Error(`文件当前大小为 ${formatBytes(hashRes.stat.size)}，已超过全量编辑上限 ${formatBytes(FULL_EDIT_MAX_BYTES)}`);
           }
-          localPath = dl.localPath;
-          buf.largeCachePath = dl.localPath;
-          buf.largeCacheStatus = 'ready';
-          buf.largeCacheProgress = null;
+          const targetSig = hashRes.stat.sig;
+          const targetSize = hashRes.stat.size;
+          let localPath = (buf.largeCacheStatus === 'ready' && buf.largeCachePath && buf.largeStat?.sig === targetSig)
+            ? buf.largeCachePath
+            : null;
+          if (!localPath) {
+            try {
+              const hit = await lookupLargeCache({ machine: buf.on, path: buf.path, sig: targetSig, exec });
+              if (this._closed || serial !== buf.serial || jumpSerial !== buf.largeJumpSerial || !this.buffers.includes(buf)) return;
+              if (hit?.hit && hit.localPath) {
+                localPath = hit.localPath;
+                buf.largeCachePath = hit.localPath;
+                buf.largeCacheStatus = 'ready';
+                buf.largeCacheProgress = null;
+              }
+            } catch { /* non-fatal lookup */ }
+          }
+          if (!localPath) {
+            const cacheSerial = ++buf.largeCacheSerial;
+            ownCacheSerial = cacheSerial;
+            buf.largeCacheStatus = 'loading';
+            buf.largeCacheProgress = { done: 0, total: targetSize };
+            cx.notify();
+            const dl = await downloadLargeToCache({
+              machine: buf.on,
+              path: buf.path,
+              sig: targetSig,
+              expectedSize: targetSize,
+              exec,
+              isCancelled: () => this._closed || cacheSerial !== buf.largeCacheSerial || serial !== buf.serial || jumpSerial !== buf.largeJumpSerial || !this.buffers.includes(buf),
+              onProgress: prog => {
+                if (serial !== buf.serial || cacheSerial !== buf.largeCacheSerial || this._closed) return;
+                buf.largeCacheStatus = 'loading';
+                buf.largeCacheProgress = prog;
+                cx.notify();
+              },
+            });
+            if (serial !== buf.serial || cacheSerial !== buf.largeCacheSerial || this._closed || !this.buffers.includes(buf)) return;
+            if (dl.cancelled || jumpSerial !== buf.largeJumpSerial) {
+              buf.largeEditPreparing = false;
+              buf.largeCacheStatus = 'none';
+              buf.largeCacheProgress = null;
+              cx.notify();
+              return;
+            }
+            localPath = dl.localPath;
+            buf.largeCachePath = dl.localPath;
+            buf.largeCacheStatus = 'ready';
+            buf.largeCacheProgress = null;
+          }
+          let loaded;
+          try {
+            loaded = await readLargeFullText({
+              sourcePath: localPath,
+              stageDir,
+              expectedSha: hashRes.sha || '',
+              maxBytes: FULL_EDIT_MAX_BYTES,
+              exec,
+              readFile,
+              unlinkFile,
+            });
+          } catch (readErr) {
+            if (readErr?.code === 'CONFLICT' || this.isMissingLocalCacheError(readErr)) {
+              const badCache = buf.largeCachePath;
+              buf.largeCachePath = null;
+              buf.largeCacheStatus = 'none';
+              if (badCache) dropLargeCacheFile({ localPath: badCache, exec });
+            }
+            throw readErr;
+          }
+          fullText = loaded.text;
+          baseSha = hashRes.sha || loaded.sha || '';
+          baseStat = hashRes.stat;
+        } else {
+          const loaded = await readLargeFullText({
+            sourcePath: buf.path,
+            stageDir,
+            expectedSha: '',
+            maxBytes: FULL_EDIT_MAX_BYTES,
+            exec,
+            readFile,
+            unlinkFile,
+          });
+          fullText = loaded.text;
+          baseSha = loaded.sha || '';
+          baseStat = loaded.stat ?? buf.largeStat;
         }
-        const [fullText, hashRes] = await Promise.all([
-          fs.readFile(localPath, 'utf8'),
-          computeLargeFileSha({ path: buf.path, on: buf.on, exec }),
-        ]);
-        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
-        if (fullText.includes('\0')) throw new Error('二进制文件不支持全量编辑');
+
+        if (this._closed || serial !== buf.serial || jumpSerial !== buf.largeJumpSerial || !this.buffers.includes(buf)) return;
         buf.largeEditPreparing = false;
         buf.largeEditMode = 'full';
+        buf.largeEditSeq = 0;
         buf.largeReadNotice = null;
-        buf.largeEditBaseFileSha = hashRes.sha || '';
-        buf.largeEditBaseSig = hashRes.stat?.sig || buf.largeStat?.sig || '';
-        buf.largeEditBaseSize = hashRes.stat?.size ?? buf.largeStat?.size ?? 0;
+        if (baseStat) buf.largeStat = baseStat;
+        buf.largeEditBaseFileSha = baseSha;
+        buf.largeEditBaseSig = baseStat?.sig || buf.largeStat?.sig || '';
+        buf.largeEditBaseSize = baseStat?.size ?? buf.largeStat?.size ?? 0;
+        buf.softWrap = false;
         buf.text = null;
         buf.savedText = null;
         buf.dirty = false;
@@ -2994,6 +3194,11 @@ export default class SearchFiles extends View {
         if (serial === buf.serial && this.buffers.includes(buf)) {
           buf.largeEditPreparing = false;
           buf.largeEditMode = 'readonly';
+          if (ownCacheSerial !== null && ownCacheSerial === buf.largeCacheSerial && buf.largeCacheStatus === 'loading') {
+            buf.largeCacheStatus = 'error';
+            buf.largeCacheProgress = null;
+            buf.largeCacheError = String(err?.message ?? err);
+          }
           notify({ title: '进入全量编辑失败', body: String(err?.message ?? err), level: 'error' });
         }
       } finally {
@@ -3014,6 +3219,7 @@ export default class SearchFiles extends View {
     buf.largeEditConfirmFull = false;
     buf.saveError = null;
     buf.saveConflict = false;
+    if (this.activeBufferId === buf.id) this.syncFindForActiveBuffer(cx);
     this.navigateLargeWindow(buf, { mode: 'start', offset, length: LARGE_WINDOW_BYTES, immediate: true }, cx);
   }
 
@@ -3029,7 +3235,7 @@ export default class SearchFiles extends View {
     this.activeBufferId = buf.id;
     this.pendingAction = null;
     this.evictExcessHydratedBuffers();
-    if (buf.text === null && !buf.loading && !buf.error) {
+    if (this.isBufferDehydrated(buf)) {
       if (this.treeOpen) this.revealFileInTree(buf, cx);
       this.syncPaneTitle();
       this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: true }, cx);
@@ -3037,12 +3243,7 @@ export default class SearchFiles extends View {
       return;
     }
     if (this.findOpen) {
-      if (buf.largeMode) {
-        if (buf.largeEditMode === 'full') this.closeFind(cx);
-        else if (buf.largeEditMode === 'fragment') this.recomputeFind(cx, { text: buf.text ?? '', jump: false, skipNotify: true });
-      } else {
-        this.recomputeFind(cx, { text: buf.text ?? '', jump: false, skipNotify: true });
-      }
+      this.syncFindForActiveBuffer(cx);
     }
     if (this.blameMode && buf.largeMode) {
       this.blameMode = false;
@@ -3069,7 +3270,7 @@ export default class SearchFiles extends View {
     if (this.treeOpen) this.revealFileInTree(buf, cx);
     this.syncActiveFileWatch(cx);
     this.checkBufferExternalChange(buf, cx);
-    if (!buf.on && buf.gitDir) this.checkLocalGitHead(buf, cx);
+    if (!buf.on && !buf.largeMode && buf.gitDir) this.checkLocalGitHead(buf, cx);
     this.saveSpaceSession();
     this.syncPaneTitle();
     cx.notify();
@@ -3126,12 +3327,17 @@ export default class SearchFiles extends View {
           return;
         }
         this.rootHandle.focus();
-      } else if (next.text === null && !next.loading && !next.error) {
+      } else if (this.isBufferDehydrated(next)) {
         this.loadBufferContent(next, { on: next.on, line: next.cursorLine, column: 1, focus: true }, cx);
-      } else if (this.blameMode) {
-        this.blameHandle.focus();
       } else {
-        next.editor?.focus();
+        if (this.blameMode && next.largeMode) {
+          this.blameMode = false;
+          this.restoreZoomAfterBlame();
+        }
+        if (this.findOpen) this.syncFindForActiveBuffer(cx);
+        if (this.blameMode) this.blameHandle.focus();
+        else if (this.findOpen) this.findInput?.focus();
+        else next.editor?.focus();
       }
     }
     if (this.buffers.length > 0) this.saveSpaceSession();
@@ -3162,11 +3368,12 @@ export default class SearchFiles extends View {
   }
 
   loadRemoteInfo(buf, serial, cx) {
+    if (!buf?.target || buf.largeMode) return;
     const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}`;
     cx.spawn(async cx => {
       try {
         const mrBaseUrl = await this.readMrBaseUrl();
-        if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+        if (serial !== buf.serial || !this.buffers.includes(buf) || buf.largeMode) return;
         const treeGitRoot = this.treeContext?.on === buf.on ? this.treeContext?.gitRoot ?? null : null;
         const knownRepoRoot = repoRootFromGitDir(buf.gitDir) ?? treeGitRoot;
         const cached = lookupDirOrRepoCache(REMOTE_CACHE, buf.on, buf.target.dir, knownRepoRoot);
@@ -3174,7 +3381,7 @@ export default class SearchFiles extends View {
         if (rawInfo === undefined) {
           let res = await exec('git', [...GIT_READ_FLAGS, 'remote', 'get-url', 'origin'],
             { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
-          if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+          if (serial !== buf.serial || !this.buffers.includes(buf) || buf.largeMode) return;
           if (!res || res.code !== 0 || !res.stdout.trim()) {
             const list = await exec('git', [...GIT_READ_FLAGS, 'remote'],
               { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
@@ -3184,7 +3391,7 @@ export default class SearchFiles extends View {
                 { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
             }
           }
-          if (serial !== buf.serial || !this.buffers.includes(buf)) return;
+          if (serial !== buf.serial || !this.buffers.includes(buf) || buf.largeMode) return;
           rawInfo = res?.code === 0 ? parseRemoteInfo(res.stdout) : null;
           putBounded(REMOTE_CACHE, cacheKey, rawInfo, 64);
           const resolvedRoot = repoRootFromGitDir(buf.gitDir) ?? treeGitRoot;
@@ -3192,6 +3399,7 @@ export default class SearchFiles extends View {
             putBounded(REMOTE_CACHE, `${buf.on ?? ''}\0${resolvedRoot}`, { ...rawInfo, _isRepoRoot: true, repoRoot: resolvedRoot }, 64);
           }
         }
+        if (buf.largeMode) return;
         const info = applyMrBaseUrl(rawInfo, mrBaseUrl);
         buf.remoteInfo = info;
         if (info) this.scheduleReviewLookup(buf, cx, 20);
@@ -3201,7 +3409,7 @@ export default class SearchFiles extends View {
   }
 
   loadGitDirAndHead(buf, serial, cx) {
-    if (!buf?.target) return;
+    if (!buf?.target || buf.largeMode) return;
     const cacheKey = `${buf.on ?? ''}\0${buf.target.dir}`;
     cx.spawn(async () => {
       try {
@@ -3211,7 +3419,7 @@ export default class SearchFiles extends View {
         if (info === undefined) {
           const res = await exec('git', [...GIT_READ_FLAGS, 'rev-parse', '--git-dir', '--git-common-dir'],
             { cwd: buf.target.dir, on: buf.on, timeout: 4000 }).catch(() => null);
-          if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+          if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.largeMode) return;
           info = res?.code === 0 ? parseGitDirOutput(res.stdout, buf.target.dir) : null;
           const repoRoot = info ? repoRootFromGitDir(info.gitDir) : null;
           if (info && repoRoot) info = { ...info, repoRoot };
@@ -3225,13 +3433,13 @@ export default class SearchFiles extends View {
             }
           }
         }
-        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || !info) return;
+        if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.largeMode || !info) return;
         buf.gitDir = info.gitDir;
         buf.gitCommonDir = info.gitCommonDir;
         buf.inGitRepo = true;
         if (!buf.on && buf.gitHeadSig === null) {
           const sig = await readLocalGitHeadSig(info.gitDir, info.gitCommonDir, { readTextFile });
-          if (this._closed || serial !== buf.serial || !this.buffers.includes(buf)) return;
+          if (this._closed || serial !== buf.serial || !this.buffers.includes(buf) || buf.largeMode) return;
           if (sig && buf.gitHeadSig === null) buf.gitHeadSig = sig;
         }
       } catch { /* Non-fatal */ }
@@ -3411,7 +3619,7 @@ export default class SearchFiles extends View {
       cx = buf;
       buf = this.activeBuffer();
     }
-    if (!buf || buf.dirty) return;
+    if (!buf || buf.dirty || buf.largeMode) return;
     const line = buf.cursorLine;
     if (buf.blameData?.lines?.[line]) {
       this.scheduleReviewLookup(buf, cx, 160);
@@ -3506,6 +3714,7 @@ export default class SearchFiles extends View {
   handleBufferEditorChange(buf, cx) {
     if (!buf?.editor || buf.suppressEditorChange) return;
     if (buf.largeMode && buf.largeEditMode === 'readonly') return;
+    if (buf.largeMode) buf.largeEditSeq = (buf.largeEditSeq || 0) + 1;
     if (buf.largeMode && buf.largeEditMode === 'full') {
       let shouldNotify = false;
       if (!buf.dirty) {
@@ -3697,6 +3906,7 @@ export default class SearchFiles extends View {
     }
     const serial = buf.serial;
     const mode = buf.largeEditMode;
+    const saveEditSeq = buf.largeEditSeq || 0;
     buf.saving = true;
     buf.saveError = null;
     buf.saveConflict = false;
@@ -3708,6 +3918,8 @@ export default class SearchFiles extends View {
     cx.spawn(async cx => {
       try {
         const writeFile = (p, t) => fs.writeFile(p, t);
+        const unlinkFile = typeof fs?.unlink === 'function' ? (p => fs.unlink(p)) : null;
+        const stageDir = this.largeStageDir();
         let result;
         if (mode === 'fragment') {
           const returnFileSha = Boolean(buf.largeEditBaseFileSha);
@@ -3722,8 +3934,10 @@ export default class SearchFiles extends View {
             expectedWindowSha: buf.largeEditBaseWindowSha,
             expectedFileSha: buf.largeEditBaseFileSha,
             returnFileSha,
+            stageDir,
             exec,
             writeFile,
+            unlinkFile,
           });
         } else {
           result = await saveLargeFullText({
@@ -3731,13 +3945,14 @@ export default class SearchFiles extends View {
             on: buf.on,
             text: currentText,
             expectedSha: buf.largeEditBaseFileSha,
+            stageDir,
             exec,
             writeFile,
+            unlinkFile,
           });
         }
         if (serial !== buf.serial || !this.buffers.includes(buf)) return;
         buf.saving = false;
-        buf.dirty = false;
         buf.saveError = null;
         buf.saveConflict = false;
         if (result?.stat) {
@@ -3747,8 +3962,11 @@ export default class SearchFiles extends View {
         }
         if (mode === 'fragment') {
           buf.savedText = currentText;
-          buf.text = currentText;
-          buf.lineOffsets = buildLineOffsets(currentText);
+          let latest = currentText;
+          try { if (buf.editor) latest = buf.editor.value(); } catch { /* ignore */ }
+          buf.dirty = latest !== currentText;
+          buf.text = latest;
+          buf.lineOffsets = buildLineOffsets(latest);
           buf.largeEditByteEnd = result?.byteEnd ?? buf.largeEditByteEnd;
           buf.largeEditBaseWindowSha = result?.windowSha ?? '';
           if (result?.fileSha) buf.largeEditBaseFileSha = result.fileSha;
@@ -3762,6 +3980,7 @@ export default class SearchFiles extends View {
             binary: false,
             hasTruncatedLine: false,
             truncatedLines: 0,
+            truncatedSpans: [],
             windowSha: buf.largeEditBaseWindowSha,
             bof: buf.largeEditByteStart === 0,
             eof: buf.largeEditByteEnd >= (buf.largeStat?.size ?? 0),
@@ -3770,16 +3989,20 @@ export default class SearchFiles extends View {
           buf.largeWindowCache?.clear?.();
           buf.largeWindowCache?.set(updatedWin);
         } else {
+          buf.dirty = (buf.largeEditSeq || 0) !== saveEditSeq;
           if (result?.sha) buf.largeEditBaseFileSha = result.sha;
           buf.largeWindowCache?.clear?.();
         }
-        // Invalidate stale local cache & search index after modifying the remote/local file.
-        if (buf.largeCachePath) {
+        // Cancel any in-flight cache download and drop stale local cache & search index.
+        const hadCache = Boolean(buf.largeCachePath);
+        const wasCacheLoading = buf.largeCacheStatus === 'loading';
+        if (hadCache || wasCacheLoading) {
           const oldCache = buf.largeCachePath;
+          buf.largeCacheSerial++;
           buf.largeCachePath = null;
           buf.largeCacheStatus = 'none';
           buf.largeCacheProgress = null;
-          dropLargeCacheFile({ localPath: oldCache, exec });
+          if (oldCache) dropLargeCacheFile({ localPath: oldCache, exec });
           if (buf.on && buf.largeStat?.size <= AUTO_CACHE_MAX_BYTES) {
             this.startLargeCacheDownload(buf, cx);
           }
@@ -3817,7 +4040,7 @@ export default class SearchFiles extends View {
     });
   }
 
-  revertBuffer(buf, cx) {
+  revertBuffer(buf, cx, { skipReload = false } = {}) {
     if (!buf?.editor || buf.saving) return;
     if (buf.largeMode && buf.largeEditMode === 'full') {
       buf.dirty = false;
@@ -3825,7 +4048,9 @@ export default class SearchFiles extends View {
       buf.saveConflict = false;
       buf.largeEditMode = 'readonly';
       if (this.pendingAction?.bufferId === buf.id) this.pendingAction = null;
-      this.navigateLargeWindow(buf, { mode: 'start', offset: buf.largeWindow?.byteStart ?? 0, length: LARGE_WINDOW_BYTES, immediate: true }, cx);
+      if (!skipReload) {
+        this.navigateLargeWindow(buf, { mode: 'start', offset: buf.largeWindow?.byteStart ?? 0, length: LARGE_WINDOW_BYTES, immediate: true }, cx);
+      }
       return;
     }
     if (buf.savedText === null) return;
@@ -3923,13 +4148,23 @@ export default class SearchFiles extends View {
       const target = this.buffers.find(b => b.id === action.bufferId);
       if (target) {
         target.dirty = false;
-        this.navigateLargeWindow(target, action.nav, cx);
+        const nav = { ...(action.nav || {}) };
+        if (nav.relative === 'next' && target.largeWindow) {
+          nav.offset = Math.max(0, target.largeWindow.byteEnd);
+        } else if (nav.relative === 'prev' && target.largeWindow) {
+          nav.offset = Math.max(0, target.largeWindow.byteStart);
+        }
+        this.navigateLargeWindow(target, nav, cx);
       }
     } else if (action.type === 'exit-large-edit') {
       const target = this.buffers.find(b => b.id === action.bufferId);
       if (target) {
         target.dirty = false;
-        this.exitLargeEditMode(target, cx);
+        if (target.largeEditMode === 'readonly') {
+          this.navigateLargeWindow(target, { mode: 'start', offset: target.largeWindow?.byteStart ?? 0, length: LARGE_WINDOW_BYTES, immediate: true }, cx);
+        } else {
+          this.exitLargeEditMode(target, cx);
+        }
       }
     } else if (action.type === 'blame') {
       this.toggleBlameMode(cx);
@@ -4529,8 +4764,10 @@ export default class SearchFiles extends View {
                 const parts = key.split(':');
                 const idx = Number(parts[parts.length - 1]);
                 const ser = Number(parts[parts.length - 2]);
-                if (ser !== activeBuf.largeSearchSerial) return;
-                this.selectLargeSearchMatch(activeBuf, idx, cx);
+                const bufId = parts.slice(0, -2).join(':');
+                const cur = this.activeBuffer();
+                if (!cur || cur.id !== bufId || ser !== cur.largeSearchSerial) return;
+                this.selectLargeSearchMatch(cur, idx, cx);
               }))
             .child(Scrollbar.vertical('files-large-hits').viewport_from_layout().absolute().inset_0())));
     }
@@ -4606,14 +4843,15 @@ export default class SearchFiles extends View {
         .child('✕'));
   }
 
-  largeFileBar(buf, t, p) {
+  largeFileBar(buf, t, p, editorW = 760) {
     if (!buf?.largeMode) return null;
     const win = buf.largeWindow;
     const stat = buf.largeStat;
     const size = stat?.size ?? 0;
     const isFull = buf.largeEditMode === 'full';
     const isFrag = buf.largeEditMode === 'fragment';
-    const badgeLabel = isFull ? '全量降级' : isFrag ? '编辑片段' : '大文件只读';
+    const compact = editorW < 600;
+    const badgeLabel = isFull ? '全量降级' : isFrag ? '编辑片段' : (compact ? '大文件' : '大文件只读');
     const badgeColor = isFull || isFrag ? p.amber : p.blue;
     const badgeFill = isFull || isFrag ? p.amberFill : p.blueFill;
     const rangeText = isFull
@@ -4621,16 +4859,16 @@ export default class SearchFiles extends View {
       : formatWindowRange(win, size);
     const cacheText = (() => {
       if (!buf.on) return null;
-      if (buf.largeCacheStatus === 'ready') return '⚡ 已缓存';
+      if (buf.largeCacheStatus === 'ready') return compact ? '⚡' : '⚡ 已缓存';
       if (buf.largeCacheStatus === 'loading') {
         const prog = buf.largeCacheProgress;
         const pct = prog?.total > 0 ? Math.min(99, Math.round((prog.done / prog.total) * 100)) : 0;
-        return `缓存 ${pct}%`;
+        return compact ? `${pct}%` : `缓存 ${pct}%`;
       }
-      if (buf.largeCacheStatus === 'error') return '重试缓存';
-      return '本地缓存';
+      if (buf.largeCacheStatus === 'error') return compact ? '重试' : '重试缓存';
+      return compact ? '缓存' : '本地缓存';
     })();
-    const navBtn = (id, label, disabled, tip, onClick) => div().id(id).h(22).px(6).flex_none()
+    const navBtn = (id, label, disabled, tip, onClick) => div().id(id).h(22).px(compact ? 5 : 6).flex_none()
       .flex().items_center().justify_center().rounded(5).text_size(10.5).font_semibold()
       .border_1().border_color(t.border).bg(t.raised)
       .text_color(disabled ? t.dim : t.foreground)
@@ -4638,55 +4876,55 @@ export default class SearchFiles extends View {
       .tooltip(tip).child(label);
 
     return h_flex().id('files-large-bar').h(32).flex_none().px(8).gap(6).items_center()
-      .bg(t.surface).border_b(1).border_color(t.border).text_size(11)
+      .bg(t.surface).border_b(1).border_color(t.border).text_size(11).overflow_hidden()
       .child(div().px(6).py(1).rounded(4).flex_none().font_semibold().text_size(10)
         .border_1().border_color(alpha(badgeFill, '66'))
         .bg(alpha(badgeFill, p.dark ? '26' : '16'))
         .text_color(badgeColor).child(badgeLabel))
-      .child(div().min_w(0).truncate().text_size(10.5).text_color(t.muted)
+      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted)
         .tooltip(buf.largeJumpError || buf.largeReadNotice || rangeText)
         .child(buf.largeEditPreparing ? '准备编辑中…' : (buf.largeWindowLoading ? '读取窗口中…' : rangeText)))
-      .child(div().flex_1())
-      .when(!isFull && Boolean(win), el => el
-        .child(navBtn('large-head', '开头', Boolean(win?.bof), '跳到文件开头',
-          (_e, cx) => this.navigateLargeWindow(buf, { mode: 'head', offset: 0, length: LARGE_WINDOW_BYTES, immediate: true }, cx)))
-        .child(navBtn('large-prev', '← 上页', Boolean(win?.bof), '向上翻一页',
-          (_e, cx) => this.navigateLargeWindow(buf, { mode: 'end', offset: Math.max(0, win.byteStart), length: LARGE_WINDOW_BYTES, immediate: true }, cx)))
-        .child(navBtn('large-next', '下页 →', Boolean(win?.eof), '向下翻一页',
-          (_e, cx) => this.navigateLargeWindow(buf, { mode: 'start', offset: Math.max(0, win.byteEnd), length: LARGE_WINDOW_BYTES, immediate: true }, cx)))
-        .child(navBtn('large-tail', '末尾', Boolean(win?.eof), '跳到文件末尾',
-          (_e, cx) => this.navigateLargeWindow(buf, { mode: 'tail', offset: size, length: LARGE_WINDOW_BYTES, immediate: true }, cx)))
-        .when(Boolean(this.largeJumpInput), e => e
-          .child(div().w(116).h(22).px(4).flex_none().flex().items_center().rounded(5).overflow_hidden()
-            .bg(t.background).border_1().border_color(buf.largeJumpError ? alpha(p.redFill, 'aa') : t.input || t.border)
-            .tooltip('输入 42% / 10M / 500K / 字节偏移后按 Enter 跳转')
-            .child(Input.new(this.largeJumpInput).w_full().h_full().text_size(10.5)))
-          .child(navBtn('large-jump', '跳转', false, '按百分比或字节偏移跳转', (_e, cx) => this.submitLargeJump(cx))))
-        .child(div().id('large-refresh').w(22).h(22).flex_none()
-          .flex().items_center().justify_center().rounded(5).text_size(12).font_semibold()
-          .border_1().border_color(t.border).bg(t.raised).text_color(t.foreground)
-          .cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip('刷新文件最新大小与当前窗口')
-          .on_click((_e, cx) => this.reloadBufferFromDisk(buf, cx))
-          .child('↻')))
-      .when(Boolean(buf.on && cacheText && size <= MANUAL_CACHE_MAX_BYTES), el => el
-        .child(div().id('large-cache-btn').h(22).px(7).flex_none().flex().items_center().gap(4).rounded(5)
-          .border_1().border_color(buf.largeCacheStatus === 'ready' ? alpha(p.greenFill, '66') : t.border)
-          .bg(buf.largeCacheStatus === 'ready' ? alpha(p.greenFill, p.dark ? '22' : '14') : t.raised)
-          .text_size(10).font_semibold()
-          .text_color(buf.largeCacheStatus === 'ready' ? p.green : buf.largeCacheStatus === 'error' ? p.red : t.muted)
-          .when(buf.largeCacheStatus !== 'ready' && buf.largeCacheStatus !== 'loading', b => b
-            .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => this.startLargeCacheDownload(buf, cx)))
-          .tooltip(buf.largeCacheStatus === 'ready'
-            ? '已缓存至本机私有临时目录，翻页与 rg 搜索均为纯本地速度'
-            : (buf.largeCacheError || '拉取到本地临时目录，加速后续搜索和跨偏移跳转'))
-          .child(cacheText)
-          .when(buf.largeCacheStatus === 'loading', b => b.child(div().id('large-cache-cancel')
-            .px(3).rounded(3).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip('取消下载缓存')
-            .on_click((_e, cx) => { cx.stop_propagation(); this.cancelLargeCacheDownload(buf, cx); })
-            .child('×')))));
+      .child(h_flex().id('files-large-controls').min_w(0).flex_none().max_w(Math.max(180, editorW - 96)).gap(compact ? 4 : 6).items_center().overflow_x_scroll()
+        .when(!isFull && Boolean(win), el => el
+          .child(navBtn('large-head', compact ? '⏮' : '开头', Boolean(win?.bof), '跳到文件开头',
+            (_e, cx) => this.navigateLargeWindow(buf, { mode: 'head', offset: 0, length: LARGE_WINDOW_BYTES, immediate: true }, cx)))
+          .child(navBtn('large-prev', compact ? '←' : '← 上页', Boolean(win?.bof), '向上翻一页',
+            (_e, cx) => this.navigateLargeWindow(buf, { mode: 'end', offset: Math.max(0, win.byteStart), length: LARGE_WINDOW_BYTES, immediate: true, relative: 'prev' }, cx)))
+          .child(navBtn('large-next', compact ? '→' : '下页 →', Boolean(win?.eof), '向下翻一页',
+            (_e, cx) => this.navigateLargeWindow(buf, { mode: 'start', offset: Math.max(0, win.byteEnd), length: LARGE_WINDOW_BYTES, immediate: true, relative: 'next' }, cx)))
+          .child(navBtn('large-tail', compact ? '⏭' : '末尾', Boolean(win?.eof), '跳到文件末尾',
+            (_e, cx) => this.navigateLargeWindow(buf, { mode: 'tail', offset: size, length: LARGE_WINDOW_BYTES, immediate: true }, cx)))
+          .when(Boolean(this.largeJumpInput), e => e
+            .child(div().w(compact ? 78 : 112).h(22).px(4).flex_none().flex().items_center().rounded(5).overflow_hidden()
+              .bg(t.background).border_1().border_color(buf.largeJumpError ? alpha(p.redFill, 'aa') : t.input || t.border)
+              .tooltip('输入 42% / 10M / 500K / 字节偏移后按 Enter 跳转')
+              .child(Input.new(this.largeJumpInput).w_full().h_full().text_size(10.5)))
+            .child(navBtn('large-jump', compact ? '跳' : '跳转', false, '按百分比或字节偏移跳转', (_e, cx) => this.submitLargeJump(cx))))
+          .child(div().id('large-refresh').w(22).h(22).flex_none()
+            .flex().items_center().justify_center().rounded(5).text_size(12).font_semibold()
+            .border_1().border_color(t.border).bg(t.raised).text_color(t.foreground)
+            .cursor_pointer().hover(s => s.bg(t.hover))
+            .tooltip('刷新文件最新大小与当前窗口')
+            .on_click((_e, cx) => this.reloadBufferFromDisk(buf, cx))
+            .child('↻')))
+        .when(Boolean(buf.on && cacheText && size <= MANUAL_CACHE_MAX_BYTES), el => el
+          .child(div().id('large-cache-btn').h(22).px(compact ? 5 : 7).flex_none().flex().items_center().gap(4).rounded(5)
+            .border_1().border_color(buf.largeCacheStatus === 'ready' ? alpha(p.greenFill, '66') : t.border)
+            .bg(buf.largeCacheStatus === 'ready' ? alpha(p.greenFill, p.dark ? '22' : '14') : t.raised)
+            .text_size(10).font_semibold()
+            .text_color(buf.largeCacheStatus === 'ready' ? p.green : buf.largeCacheStatus === 'error' ? p.red : t.muted)
+            .when(buf.largeCacheStatus !== 'ready' && buf.largeCacheStatus !== 'loading', b => b
+              .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.startLargeCacheDownload(buf, cx)))
+            .tooltip(buf.largeCacheStatus === 'ready'
+              ? '已缓存至本机私有临时目录，翻页与 rg 搜索均为纯本地速度'
+              : (buf.largeCacheError || '拉取到本地临时目录，加速后续搜索和跨偏移跳转'))
+            .child(cacheText)
+            .when(buf.largeCacheStatus === 'loading', b => b.child(div().id('large-cache-cancel')
+              .px(3).rounded(3).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip('取消下载缓存')
+              .on_click((_e, cx) => { cx.stop_propagation(); this.cancelLargeCacheDownload(buf, cx); })
+              .child('×'))))));
   }
 
   editBanner(buf, t, p) {
@@ -4747,7 +4985,8 @@ export default class SearchFiles extends View {
           .bg(t.raised).border_1().border_color(t.border).text_color(p.red).cursor_pointer()
           .hover(s => s.bg(t.hover))
           .on_click((_e, cx) => {
-            this.revertBuffer(buf, cx);
+            const skipReload = action.type !== 'blame';
+            this.revertBuffer(buf, cx, { skipReload });
             this.runPendingAction(action, cx);
           }).child('放弃修改'))
         .child(div().id('files-pending-cancel').px(6).h(22).flex_none().flex().items_center().rounded(5)
@@ -4898,7 +5137,7 @@ export default class SearchFiles extends View {
     const font = cfg.font_family ?? 'JetBrains Mono';
     const fontSize = Math.min(14, Math.max(11, Number(cfg.font_size) || 12));
     const buf = this.activeBuffer();
-    if (visible && buf && buf.text === null && !buf.loading && !buf.error && this.isTabVisible()) {
+    if (visible && this.isBufferDehydrated(buf) && this.isTabVisible()) {
       this.loadBufferContent(buf, { on: buf.on, line: buf.cursorLine, column: 1, focus: false }, cx);
     }
     const live = this.livePane(allPanes);
@@ -4914,7 +5153,7 @@ export default class SearchFiles extends View {
     const findBar = buf ? this.findBar(t, p, editorW) : null;
     const banner = this.editBanner(buf, t, p);
     const bannerH = banner ? (buf?.largeMode && !buf.saveConflict && !buf.saveError && !this.pendingAction && !buf.largeEditConfirmFull && (buf.largeJumpError || buf.largeReadNotice) ? 30 : 36) : 0;
-    const largeBar = buf?.largeMode ? this.largeFileBar(buf, t, p) : null;
+    const largeBar = buf?.largeMode ? this.largeFileBar(buf, t, p, editorW) : null;
     const largeBarH = largeBar ? 32 : 0;
     const bar = buf && !buf.largeMode ? this.commitBar(buf, t, p) : null;
     const barH = bar ? 32 : 0;
