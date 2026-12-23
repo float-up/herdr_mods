@@ -167,9 +167,21 @@ def patch_sheet_side_main(source):
         cx.notify();
       })
       .child(lfuActive ? `LFU ${lfuCfg.topN}` : "LFU");
-    const sort = this.button(t, "sheet-agent-sort", lfuActive ? "clock" : (grouped ? "layers" : "clock"),
-      lfuActive ? `Agents 显示设置：LFU Top ${lfuCfg.topN}` : `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
-      openSortMenu);
+    const nextSort = grouped ? "priority" : "grouped";
+    const nextSortLabel = grouped ? "Priority" : "Grouped by space";
+    const currentSortLabel = grouped ? "Grouped by space" : "Priority";
+    const sortTooltip = lfuActive
+      ? `LFU Top ${lfuCfg.topN} 已开启 · 左键切换为 ${nextSortLabel} · 右键打开菜单`
+      : `Sort agents: ${currentSortLabel} · 左键切换为 ${nextSortLabel} · 右键打开菜单`;
+    const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
+      sortTooltip,
+      (_e, cx) => {
+        cx.stop_propagation();
+        setShared("agents.sort", nextSort);
+        if (lfuActive) saveLfuConfig({ enabled: false }, shared, setShared);
+        cx.notify();
+      })
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openSortMenu(); });
     return v_flex().size_full().min_h(0).text_size(13)
       .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6)
         .child(h_flex().gap(4).items_center().flex_none().child(lfuToggle).child(sort))))

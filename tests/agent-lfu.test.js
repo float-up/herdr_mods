@@ -289,6 +289,34 @@ test('session-agents staged mod supports LFU Top-N toggle, frequency ranking, co
   rt.renderView(view, cx, 'session-agents-lfu');
   assert.equal(rt.state.agentOrder.length, 4);
 
+  // Rightmost sort button: left-click toggles grouped <-> priority without opening menu; right-click opens menu
+  const overlayOpensBeforeSort = rt.metrics.overlayOpens;
+  const agSortLeft = rt.getHandlers('on_click', 'session-agents-lfu').find((h) => h.id === 'ag-sort');
+  assert.ok(agSortLeft, 'ag-sort button must handle left-click toggle');
+  agSortLeft.fn({}, cx);
+  assert.equal(rt.sharedStore.get('agents.sort'), 'priority');
+  assert.equal(rt.metrics.overlayOpens, overlayOpensBeforeSort, 'left-click on ag-sort must not open overlay menu');
+
+  rt.renderView(view, cx, 'session-agents-lfu');
+  rt.getHandlers('on_click', 'session-agents-lfu').find((h) => h.id === 'ag-sort').fn({}, cx);
+  assert.equal(rt.sharedStore.get('agents.sort'), 'grouped');
+  assert.equal(rt.metrics.overlayOpens, overlayOpensBeforeSort);
+
+  // When LFU is active, left-clicking ag-sort toggles sort mode and exits LFU
+  rt.sharedStore.set(AGENTS_LFU_SHARED_KEY, { enabled: true, topN: 2, resetSeq: 0 });
+  rt.renderView(view, cx, 'session-agents-lfu');
+  rt.getHandlers('on_click', 'session-agents-lfu').find((h) => h.id === 'ag-sort').fn({}, cx);
+  assert.equal(rt.sharedStore.get('agents.sort'), 'priority');
+  assert.equal(rt.sharedStore.get(AGENTS_LFU_SHARED_KEY).enabled, false);
+  assert.equal(rt.metrics.overlayOpens, overlayOpensBeforeSort);
+
+  // Right-click on ag-sort opens the sort menu popup
+  rt.renderView(view, cx, 'session-agents-lfu');
+  const agSortRight = rt.getHandlers('on_mouse_down', 'session-agents-lfu').filter((h) => h.id === 'ag-sort').at(-1);
+  assert.ok(agSortRight, 'ag-sort button must handle right-click menu');
+  agSortRight.fn({}, cx);
+  assert.equal(rt.metrics.overlayOpens, overlayOpensBeforeSort + 1);
+
   view.close();
 
   // Verify sortMenu popup lifecycle, toggle, presets, stepper, reset button, and handle cleanup
@@ -358,6 +386,25 @@ test('sheet-side-aliases staged mod supports LFU Top-N toggle, frequency orderin
   assert.deepEqual(rt.state.agentOrder, ['s1', 's2']);
   assert.equal(rt.getHandlers('on_click', 'sheet-side-lfu').some((h) => h.id === 'sheet-agent-lfu'), true);
   assert.equal(rt.getHandlers('on_click', 'sheet-side-lfu').some((h) => h.id === 'sheet-lfu-more'), true);
+
+  // Rightmost sort button: left-click toggles priority <-> grouped (and exits LFU); right-click opens menu
+  rt.sharedStore.set('agents.sort', 'grouped');
+  rt.renderView(view, cx, 'sheet-side-lfu');
+  const overlayOpensBefore = rt.metrics.overlayOpens;
+  rt.getHandlers('on_click', 'sheet-side-lfu').find((h) => h.id === 'sheet-agent-sort').fn({}, cx);
+  assert.equal(rt.sharedStore.get('agents.sort'), 'priority');
+  assert.equal(rt.sharedStore.get(AGENTS_LFU_SHARED_KEY).enabled, false);
+  assert.equal(rt.metrics.overlayOpens, overlayOpensBefore);
+
+  rt.renderView(view, cx, 'sheet-side-lfu');
+  rt.getHandlers('on_click', 'sheet-side-lfu').find((h) => h.id === 'sheet-agent-sort').fn({}, cx);
+  assert.equal(rt.sharedStore.get('agents.sort'), 'grouped');
+  assert.equal(rt.metrics.overlayOpens, overlayOpensBefore);
+
+  rt.renderView(view, cx, 'sheet-side-lfu');
+  rt.getHandlers('on_mouse_down', 'sheet-side-lfu').filter((h) => h.id === 'sheet-agent-sort').at(-1).fn({}, cx);
+  assert.equal(rt.metrics.overlayOpens, overlayOpensBefore + 1);
+
   view.close();
 
   const leakedBefore = rt.leakedHandles().total;

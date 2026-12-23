@@ -735,11 +735,25 @@ def patch_agents(source):
                       .items_center()
                       .justify_center()
                       .rounded(5)
+                      .cursor_pointer()
                       .text_color(t.dim)
                       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                      .on_click(() => openOverlay({ mod: "session-agents", kind: "popup", width: SORT_MENU_WIDTH, height: SORT_MENU_HEIGHT, props: { sortMenu: true } }))
-                      .tooltip(lfuActive ? `Agents 显示设置：LFU Top ${lfuCfg.topN}` : `Sort agents: ${sort.label}`)
-                      .child(svg(`mods/workspace-chrome/${lfuActive ? "clock" : sort.icon}.svg`).size(13)),
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_mouse_down("right", (_e, cx) => {
+                        cx.stop_propagation();
+                        openOverlay({ mod: "session-agents", kind: "popup", width: SORT_MENU_WIDTH, height: SORT_MENU_HEIGHT, props: { sortMenu: true } });
+                      })
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        const nextSort = sort.id === "grouped" ? "priority" : "grouped";
+                        setShared("agents.sort", nextSort);
+                        if (lfuActive) saveLfuConfig({ enabled: false }, shared, setShared);
+                        cx.notify();
+                      })
+                      .tooltip(lfuActive
+                        ? `LFU Top ${lfuCfg.topN} 已开启 · 左键切换为 ${sort.id === "grouped" ? "Priority" : "Grouped by space"} · 右键打开菜单`
+                        : `Sort agents: ${sort.label} · 左键切换为 ${sort.id === "grouped" ? "Priority" : "Grouped by space"} · 右键打开菜单`)
+                      .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(13)),
                   ),
               ),
           ),
