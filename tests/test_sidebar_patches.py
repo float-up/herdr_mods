@@ -90,6 +90,9 @@ class SidebarPatchTests(unittest.TestCase):
         self.assertIn("selectLfuTopN(list", patched)
         self.assertIn('id("ag-lfu-toggle")', patched)
         self.assertIn('id("ag-lfu-more")', patched)
+        self.assertIn('const nextSort = sort.id === "grouped" ? "priority" : "grouped";', patched)
+        self.assertIn('setShared("agents.sort", nextSort);', patched)
+        self.assertIn('id("ag-sort")', patched)
         self.assertIn("renderSortMenu(this.sortMenuState, t)", patched)
         self.assertIn("releaseSortMenuState(this.sortMenuState)", patched)
 
@@ -242,6 +245,9 @@ return div().id(id).size(26).flex_none().flex().items_center().justify_center().
         self.assertIn("selectLfuTopN([...pinned, ...rest]", patched_agents)
         self.assertIn('id("sheet-lfu-more")', patched_agents)
         self.assertIn('id("sheet-agent-lfu")', patched_main)
+        self.assertIn('const nextSort = grouped ? "priority" : "grouped";', patched_main)
+        self.assertIn('setShared("agents.sort", nextSort);', patched_main)
+        self.assertIn('.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openSortMenu(); });', patched_main)
         self.assertIn("renderSortMenu(this.sortMenuState, t)", patched_main)
         self.assertIn("releaseSortMenuState(this.sortMenuState)", patched_main)
 
