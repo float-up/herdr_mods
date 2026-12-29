@@ -28,9 +28,7 @@ export async function launchSearch(job, run) {
   finally { job.exited = true; }
 }
 
-/** One serialized poll. Null means its owner changed during an await: discard it.
- * Native waits 180 ms every time; Web can subtract elapsed time since last poll.
- */
+/** One serialized poll. Null means its owner changed during an await: discard it. */
 export async function pollSearch(job, { current, sleep, call, now = Date.now, elapsed = false }) {
   if (!current()) return null;
   if (job.polling) throw new Error('搜索正在获取结果');
@@ -50,9 +48,7 @@ export async function pollSearch(job, { current, sleep, call, now = Date.now, el
   } finally { job.polling = false; }
 }
 
-/** Cancellation may arrive before the SSH worker starts. Always bounded.
- * Native has only RPC/lease cleanup; Web additionally closes its exec connection.
- */
+/** Cancellation may arrive before the SSH worker starts. Always bounded. */
 export async function cancelSearch(job, { call, sleep, attempts = 10, delay = 100, release }) {
   try {
     for (let attempt = 0; attempt < attempts && !job.exited; attempt++) {
