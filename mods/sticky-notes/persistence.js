@@ -1,10 +1,9 @@
 import { dirName, nameMatches, noteFileName } from './model.js';
 
-/** Shared persistence workflow; no GPUI, Node, timers or global filesystem access.
+/** Persistence workflow; no GPUI, Node, timers or global filesystem access.
  * The caller serializes saves and supplies storage/index operations. `saved` is
- * the adapter's expected-version token (native text, web SHA-256 before saving).
- * removePrevious is optional: the web keeps old named files; native cleans up
- * unchanged renamed files only AFTER the new index is durable.
+ * the adapter's expected-version token. When removePrevious is supplied,
+ * unchanged renamed files are cleaned up only AFTER the new index is durable.
  */
 export async function saveNote(note, {
   folder, removeBlank, ensureFolder, read, write, persist,

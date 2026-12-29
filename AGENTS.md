@@ -24,7 +24,7 @@ python3 scripts/install.py --only code-search      # 同步 code-search、file-s
 
 `--only file-search` 同时同步 Files 集成，要求两个模块已安装；`--only` 不改键位/布局。`.env` 中的 `HERDR_GIT_MR_BASE_URL` 仅供本机配置，完整安装以 `0600` 同步。
 
-Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.js` 的 `REMOTE_WRITE_PY`。原生本机仍使用 Herdr `writeTextFile`，SSH 沿用 argv 分片协议；Web 经 stdin 入口复用同一临时文件写入/权限/replace 内核，并保留 1 MiB、普通 UTF-8 文件、严格权限错误及替换前再次校验的策略。不要重新在 `web/server/files.py` 实现保存分支。
+Files 原子保存 Python 内核位于 `mods/code-search-files/file-save.js` 的 `REMOTE_WRITE_PY`。本机使用 Herdr `writeTextFile`，SSH 沿用 argv 分片与同目录临时文件/锁/原子 replace 协议。
 
 ## 代码入口
 
@@ -40,13 +40,11 @@ Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.j
 
 `sidebar-chrome` 等克隆模块的入口由 `scripts/*_patch.py` 生成。修改对应补丁，不手工维护安装副本。EditorState 语言映射与配色位于 `mods/code-search-files/syntax.js`。
 
-便签保存流程由 `mods/sticky-notes/persistence.js` 共享：原生 `main.js` 注入 Herdr 文件/索引接口，Web `server/notes.js` 注入 Node/SHA 接口。共享层不得导入 GPUI/Node 或访问全局文件系统。原生默认保存顺序与回退语义保持不变；Web 的旧文件保留、错误分类和索引格式由适配器决定。完整安装及 `--only sticky-notes` 均须打包该文件；无需运行时跨 mod 导入。重构验证使用临时 bundle，未经本次明确安装需求不覆盖运行中的原生模块。
+便签保存流程位于 `mods/sticky-notes/persistence.js`：`main.js` 注入 Herdr 文件/索引接口。持久层不得导入 GPUI/Node 或访问全局文件系统，保持默认保存顺序与回退语义不变。完整安装及 `--only sticky-notes` 均须打包该文件；无需运行时跨 mod 导入。重构验证使用临时 bundle，未经本次明确安装需求不覆盖运行中的原生模块。
 
-搜索生命周期由 `mods/code-search/task.js` 共享：argv/RPC 解析、worker 退出与错误、单飞轮询、启动超时、取消重试。原生注入当前回调的 `cx.sleep`/Herdr exec；Web 注入 Node sleep/core 连接回收，禁止把原生 cx 保存在任务中。UI 防抖调度、历史/最近文件、候选选择仍归各端。完整及 `--only file-search` 的文件搜索 bundle 必须包含 `task.js`；code-search 完整安装时先发布依赖再发布入口；file-search 先在临时 bundle 中检查全部依赖。
+搜索生命周期位于 `mods/code-search/task.js`：封装 argv/RPC 解析、worker 退出与错误、单飞轮询、启动超时与取消重试，注入当前回调的 `cx.sleep`/Herdr exec，禁止把原生 `cx` 保存在任务中。UI 防抖调度、历史/最近文件、候选选择仍归各 UI 模块。完整及 `--only file-search` 的文件搜索 bundle 必须包含 `task.js`；code-search 完整安装时先发布依赖再发布入口；file-search 先在临时 bundle 中检查全部依赖。
 
 ## 原生 GPUI 约束
-
-`web/` 是独立的 Node.js + Chromium 网页客户端，不适用本节 GPUI 运行时限制。它通过 `hc connect` generation 1 framed 协议复用 core，沉浸模式要求全屏且 Keyboard Lock 成功；受限模式可非全屏并保留浏览器快捷键。退出全屏/关闭网页仅断开 viewer；显式结束终端必须确认。连接档案只加密配置，不迁移私钥；登录后解密并直连所选 core，不默认依赖本机 MacBook。App 的焦点/弹窗不同步。浏览器测试必须使用独立 `HC_SESSION`、socket 和 XDG 目录，不向用户已有终端写测试输入，不停止用户 core。Web 依赖和构建独立于 mod 安装器；新增浏览器能力要更新 `web/README.md` 的支持范围。
 
 - 没有 DOM、CSS、浏览器或 Node 运行时；使用 `cx.timer` / `cx.sleep`，不用 `setTimeout`。属性优先从 `herdr.props()` 读取，`init` 参数可能为空。
 - 不跨回调保存 `cx`；输入/编辑器状态在 init 或有效回调创建，不在 render 分配。`checking()` 下不启动实际任务。
@@ -60,7 +58,7 @@ Files 原子保存 Python 内核统一位于 `mods/code-search-files/file-save.j
 - 打开搜索时固定机器、目录、space/tab；点击结果在原目标的 Files 打开并关闭弹窗。代码搜索保留 90% 弹窗、默认收起筛选、可折叠文件分组，避免重复路径和底部预览布局。
 - 输入防抖 800ms；空输入/纯空格不枚举、不启动 worker。清空取消任务：代码搜索清空结果，**⌘P 恢复最近打开列表**。
 - 当前 `exec()` 缓冲完整输出：远端 Python worker 管理 rg 和队列，UI 串行 RPC 拉取（间隔 ≥180ms，每批 ≤160 行）；完成即停。取消须 kill/wait rg，处理取消早于启动；失联租约 8s、扫描 25s、exec 40s 兜底。
-- 内容搜索最多 2,000 匹配行或 2 MiB 结果，单文件 ≤2 MiB；Files 常规编辑读取上限是 1 MiB。Files 遇到 >1 MiB 文件自动切入 `mods/code-search-files/large-file.js` 的分块只读预览（256 KiB 窗口、行/UTF-8 对齐、4,000 字节长行截断保护）、`rg --byte-offset` 索引搜索（顺带批量预取前 6 窗口 + 12 块内存 LRU + 防抖）、`/tmp/herdr-large-preview-<uid>/`（`0700`/`0600`、2 GiB LRU，1–48 MiB 自动后台缓存）本地缓存加速，以及通过 `hc exec -i` 二进制流的原子字节区间 splice 片段编辑与 ≤8 MiB 降级全量编辑（`fs/promises` 读写暂存经 `appHome()/data/code-editor/stage/` 以遵守 Herdr 能力沙箱，不改动 `file-save.js` `REMOTE_WRITE_PY` 的 `stdin` 入口 1 MiB 策略）。rg 使用 2 线程、禁 mmap、regex/DFA 各 1 MiB、无 PCRE2，超 2,000 字节长行保留位置并省略内容。修改边界需同步测试。
+- 内容搜索最多 2,000 匹配行或 2 MiB 结果，单文件 ≤2 MiB；Files 常规编辑读取上限是 1 MiB。Files 遇到 >1 MiB 文件自动切入 `mods/code-search-files/large-file.js` 的分块只读预览（256 KiB 窗口、行/UTF-8 对齐、4,000 字节长行截断保护）、`rg --byte-offset` 索引搜索（顺带批量预取前 6 窗口 + 12 块内存 LRU + 防抖）、`/tmp/herdr-large-preview-<uid>/`（`0700`/`0600`、2 GiB LRU，1–48 MiB 自动后台缓存）本地缓存加速，以及通过 `hc exec -i` 二进制流的原子字节区间 splice 片段编辑与 ≤8 MiB 降级全量编辑（`fs/promises` 读写暂存经 `appHome()/data/code-editor/stage/` 以遵守 Herdr 能力沙箱）。rg 使用 2 线程、禁 mmap、regex/DFA 各 1 MiB、无 PCRE2，超 2,000 字节长行保留位置并省略内容。修改边界需同步测试。
 - 文件名搜索为 casefold 连续片段/顺序子序列，空格词全部匹配，文件名优先；查询 ≤256 字符。`rg --files --null` 不应用内容搜索的文件大小限制；有界堆保留 top 200，仍须扫描后续路径。RPC 是 ≤512 KiB 的 `replace: true` 快照，不追加分页；超时保留候选并提示不完整。
 - 用户值走 argv/JSON，查询放 rg `--` 后；glob 按分号/换行分隔，不拆花括号内逗号，`.git` 始终排除。正确处理 NUL 文件名分隔与 LF 内容终止、中文/冒号/引号/换行路径。兼容 rg 0.10.0（无 `--max-columns-preview`），新增参数前核验目标版本。
 - socket 使用短路径 `/tmp/herdr-code-search-<uid>/<token>.sock`，目录 0700 并校验归属。空闲无搜索 worker；Files 自身 watch/poll 不属于搜索任务。`worker.py` 的 preview 仅保留内部操作/测试，当前搜索 UI 不调用。

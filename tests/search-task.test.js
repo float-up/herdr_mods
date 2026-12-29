@@ -54,7 +54,7 @@ test('pending startup has a bounded wait, but exited workers can still deliver a
   assert.deepEqual(await pollSearch({ started: 0, exited: true }, { ...deps, call: async () => ({ done: true, rows: [] }) }), { done: true, rows: [] });
 });
 
-test('cancellation retries startup race, honours native close bounds and always releases web transport', async () => {
+test('cancellation retries startup race, honours close bounds and always invokes release', async () => {
   let count = 0, released = 0; const delays = [];
   await cancelSearch({}, { call: async () => ({ pending: ++count < 3 }), sleep: async ms => delays.push(ms), release: () => released++ });
   assert.equal(count, 3); assert.deepEqual(delays, [100, 100]); assert.equal(released, 1);
