@@ -5,6 +5,8 @@ import { sessionLabel, agentIconPath } from '../mods/session-agents/names.js';
 test('live agent session title wins over host or old tab name', () => {
   assert.equal(sessionLabel({ address:'remote/t5', title:'user@host', program:{name:'Codex'} },
     {title:'[ . ] 实现文件搜索 | project'}, 'host'), '实现文件搜索 | project');
+  assert.equal(sessionLabel({ address:'remote/t6', app:'codex', title:'⠸ 重构构建流水线 | demo_repo', program:{key:'codex', name:'Codex'} },
+    {title:'⠸ 重构构建流水线 | demo_repo'}, 'host'), '重构构建流水线 | demo_repo');
 });
 test('session-bound agy title survives idle/blocked and never uses prompt summaries', () => {
   const cache = new Map();

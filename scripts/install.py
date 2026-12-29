@@ -159,7 +159,7 @@ if cli_args.only == 'session-agents':
             raise SystemExit('session-agents name already taken; refusing to overwrite')
         backup_mod_dir(agents_mod, backup / 'session-agents')
         patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
-        for name in ('names.js', 'lfu.js', 'sort-menu.js', 'codex.svg'):
+        for name in ('names.js', 'codex-main-title.js', 'lfu.js', 'sort-menu.js', 'codex.svg'):
             shutil.copy2(source.parent / 'session-agents' / name, agents_mod / name)
         if (agents_mod / 'lru.js').exists():
             (agents_mod / 'lru.js').unlink()
@@ -175,7 +175,7 @@ if cli_args.only == 'session-agents':
         backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
         for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'reconnect.svg'):
             shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
-        for name in ('lfu.js', 'sort-menu.js'):
+        for name in ('codex-main-title.js', 'lfu.js', 'sort-menu.js'):
             shutil.copy2(source.parent / 'session-agents' / name, sheet_side_mod / name)
         if (sheet_side_mod / 'lru.js').exists():
             (sheet_side_mod / 'lru.js').unlink()
@@ -411,7 +411,7 @@ elif not (agents_mod / '.herdr-code-search-owned').exists():
 else:
     backup_mod_dir(agents_mod, backup / 'session-agents')
 patched_agents = patch_agents((agents_mod / 'upstream.js').read_text())
-for name in ('names.js', 'lfu.js', 'sort-menu.js', 'codex.svg'):
+for name in ('names.js', 'codex-main-title.js', 'lfu.js', 'sort-menu.js', 'codex.svg'):
     shutil.copy2(source.parent / 'session-agents' / name, agents_mod / name)
 if (agents_mod / 'lru.js').exists():
     (agents_mod / 'lru.js').unlink()
@@ -524,7 +524,7 @@ if (home / 'mods/sheet-side').exists():
         backup_mod_dir(sheet_side_mod, backup / 'sheet-side-aliases')
     for name in ('machine-aliases.js', 'machine-alias-dialog.js', 'machine-reconnect.js', 'group-order.js', 'reconnect.svg'):
         shutil.copy2(source.parent / 'compact-spaces' / name, sheet_side_mod / name)
-    for name in ('lfu.js', 'sort-menu.js'):
+    for name in ('codex-main-title.js', 'lfu.js', 'sort-menu.js'):
         shutil.copy2(source.parent / 'session-agents' / name, sheet_side_mod / name)
     if (sheet_side_mod / 'lru.js').exists():
         (sheet_side_mod / 'lru.js').unlink()

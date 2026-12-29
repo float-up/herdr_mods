@@ -146,8 +146,8 @@ def patch_sheet_side_main(source):
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow)))''',
-        '''  agentList(t, narrow) {
-    const agentRows = this.agents.rows(t, narrow);
+        '''  agentList(t, narrow, cx) {
+    const agentRows = this.agents.rows(t, narrow, cx);
     const grouped = groupedBySpace();
     const lfuCfg = readLfuConfig(shared, setShared, localStorage, !checking());
     const lfuActive = lfuCfg.enabled;
@@ -246,6 +246,12 @@ def patch_sheet_side_main(source):
         '    this.spaces?.armTimers?.(cx);\n'
         '    this.agents?.armTimers?.(cx);\n',
         'main render',
+    )
+    source = _replace_once(
+        source,
+        '      case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();\n',
+        '      case "agents": return this.agents ? this.agentList(t, narrow, cx) : div().size_full();\n',
+        'main render pass cx to agentList',
     )
     source = _replace_once(
         source,
@@ -1050,12 +1056,13 @@ def patch_sheet_side_agents(source):
         'import { readMachineAliases } from "./machine-alias-dialog.js";\n'
         'import { AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, applyOrder, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
         'import { createLfuTracker, getAgentLfuEntry, readLfuConfig, saveLfuConfig, selectLfuTopN, touchLfuAgent, updateLfuTracker } from "./lfu.js";\n'
+        'import { createCodexMainTitleResolver } from "./codex-main-title.js";\n'
         + source
     )
     source = _replace_once(
         source,
         'import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";',
-        'import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";',
+        'import { agents, terminals, panes, focused, spaces, hc, exec, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";',
         'agents setShared import',
     )
     source = _replace_once(
@@ -1066,7 +1073,7 @@ def patch_sheet_side_agents(source):
         '      this.folded = new Set(Array.isArray(savedFolded) ? savedFolded.filter((x) => typeof x === "string").slice(0, 200) : []);\n'
         '    } catch { this.folded = new Set(); }\n'
         '    this.dragGroup = null;\n    this.dragGroupOver = null;\n    this.dragGroupMoved = false;\n    this._ageTimer = null;\n    this._lastAgentOrderKey = null;\n'
-        '    this.lfu = createLfuTracker(localStorage, persist);\n    this.lastLfuSummary = null;\n',
+        '    this.lfu = createLfuTracker(localStorage, persist);\n    this.lastLfuSummary = null;\n    this.codexTitles = createCodexMainTitleResolver({ execFn: exec });\n',
         'agents drag init',
     )
     source = _replace_once(
@@ -1089,6 +1096,8 @@ def patch_sheet_side_agents(source):
   close() {
     try { this._ageTimer?.cancel?.(); } catch {}
     this._ageTimer = null;
+    this.codexTitles?.dispose?.();
+    this.codexTitles = null;
   }''',
         'agents timer and close',
     )
@@ -1224,6 +1233,31 @@ def patch_sheet_side_agents(source):
         '      .child(mark(t, a.status, true))));\n',
         '      .child(mark(t, a.status, true))));\n    }\n',
         'agents dedup order rail close',
+    )
+    source = _replace_once(
+        source,
+        '  rows(t, rail) {\n',
+        '  rows(t, rail, cx = null) {\n',
+        'agents rows cx arg',
+    )
+    source = _replace_once(
+        source,
+        '    const titles = labelsFor(ordered.map(({ agent }) => agent));\n',
+        '''    const rawByAddr = new Map(all.map(item => [item.address, item]));
+    this.codexTitles ??= createCodexMainTitleResolver({ execFn: exec });
+    const titles = labelsFor(ordered.map(({ agent }) => agent));
+    for (const { agent } of ordered) {
+      const entry = titles.get(agent.address);
+      if (!entry?.label) continue;
+      const resolvedLabel = this.codexTitles.resolveTitle(agent, rawByAddr.get(agent.address), entry.label);
+      if (resolvedLabel && resolvedLabel !== entry.label) {
+        entry.label = resolvedLabel;
+        if (entry.detail !== null) entry.detail = resolvedLabel;
+      }
+    }
+    this.codexTitles.flush(cx, { allowExec: this.persist && window()?.visible !== false, liveAddresses: new Set(rawByAddr.keys()) });
+''',
+        'agents codex main title resolve',
     )
     source = _replace_once(
         source,
