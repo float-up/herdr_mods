@@ -5,8 +5,8 @@ const STATUS_WORDS = new Set([
   'canceled', 'permission', 'question', 'auth', 'needs you', 'needs input',
 ]);
 
-export function sessionLabel(agent, terminal, fallback = '', cache = null) {
-  const clean = value => String(value ?? '').replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?\s*)+/, '').trim();
+export function sessionLabel(agent, terminal, fallback = '', cache = null, codexResolver = null) {
+  const clean = value => String(value ?? '').replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?\s*|[\u2800-\u28FF]+\s*)+/, '').trim();
   const generic = new Set([agent.address, agent.program?.key, agent.program?.name,
     agent.app, terminal?.foreground?.name].filter(Boolean).map(x => x.toLowerCase()));
   const valid = (value, isReport = false) => {
@@ -27,8 +27,12 @@ export function sessionLabel(agent, terminal, fallback = '', cache = null) {
   const key = agent.address;
   const syncedTitle = synced ? clean(labels['herdr.session-title']) : '';
   // An agy report.msg is a prompt/status summary, not the conversation title.
-  const title = syncedTitle || valid(terminal?.title) || valid(agent.title)
+  let title = syncedTitle || valid(terminal?.title) || valid(agent.title)
     || (!isAgy && !report?.kind ? valid(report?.msg, true) : '');
+  if (title && !syncedTitle && codexResolver) {
+    const resolved = valid(codexResolver.resolveTitle(agent, terminal, title));
+    if (resolved) title = resolved;
+  }
   if (title) {
     if (cache && key) cache.set(key, { stamp, title });
     return title;

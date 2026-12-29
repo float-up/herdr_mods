@@ -4,6 +4,7 @@
 def patch_agents(source):
     source = (
         'import { sessionLabel, agentIconPath } from "./names.js";\n'
+        'import { createCodexMainTitleResolver } from "./codex-main-title.js";\n'
         'import { agentBadgeStyle, resolveAgentColor, resolveSpaceColor, spaceRowStyle, withAlpha } from "./theme-palette.js";\n'
         'import { machineDisplayName } from "./machine-aliases.js";\n'
         'import { AGENT_SPACE_ORDER_SHARED_KEY, AGENT_SPACE_ORDER_STORAGE_KEY, applyOrder, readSharedOrder, reorderKeys, saveSharedOrder } from "./group-order.js";\n'
@@ -14,7 +15,7 @@ def patch_agents(source):
     edits = [
         (
             'import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";',
-            'import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, checking, window, layout } from "herdr";',
+            'import { agents, terminals, panes, focused, spaces, run, exec, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, checking, window, layout } from "herdr";',
         ),
         (
             '    if (props()?.sortMenu) return;\n',
@@ -32,6 +33,7 @@ def patch_agents(source):
     this._ageTimer = null;
     this._lastAgentOrderKey = null;
     this.lfu = createLfuTracker(localStorage, !checking());
+    this.codexTitles = createCodexMainTitleResolver({ execFn: exec });
 ''',
         ),
         (
@@ -384,7 +386,10 @@ def patch_agents(source):
             '''    const raw = new Map(all.map(item => [item.address, item]));
     this.sessionTitles ??= new Map();
     for (const addr of this.sessionTitles.keys()) if (!raw.has(addr)) this.sessionTitles.delete(addr);
-    const label = (a) => sessionLabel(a, raw.get(a.address), labels.get(a.address), this.sessionTitles);
+    this.codexTitles ??= createCodexMainTitleResolver({ execFn: exec });
+    const resolvedLabels = new Map(list.map(a => [a.address, sessionLabel(a, raw.get(a.address), labels.get(a.address), this.sessionTitles, this.codexTitles)]));
+    this.codexTitles.flush(cx, { allowExec: !checking() && window()?.visible !== false, liveAddresses: new Set(raw.keys()) });
+    const label = (a) => resolvedLabels.get(a.address) ?? sessionLabel(a, raw.get(a.address), labels.get(a.address), this.sessionTitles, this.codexTitles);
     const machineAliases = shared("machine.aliases");
     const spaceColors = shared("space.colors") ?? {};''',
         ),
@@ -781,6 +786,8 @@ def patch_agents(source):
   close() {
     try { this._ageTimer?.cancel?.(); } catch {}
     this._ageTimer = null;
+    this.codexTitles?.dispose?.();
+    this.codexTitles = null;
     if (this.sortMenuState) {
       releaseSortMenuState(this.sortMenuState);
       this.sortMenuState = null;
