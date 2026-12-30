@@ -37,7 +37,7 @@ parser.add_argument(
     action="store_true",
     help="Skip syncing `hopen` to connected SSH remote machines.",
 )
-parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'code-search-files', 'mods-updater', 'session-agents', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
+parser.add_argument('--only', choices=['sticky-notes', 'scratch-close', 'file-search', 'code-search', 'code-search-files', 'mods-updater', 'cloud-sync', 'session-agents', 'theme', 'freehand'], help='Install the selected module (or theme/agent integration) without touching unrelated modules or keys.')
 cli_args = parser.parse_args()
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -204,6 +204,24 @@ if cli_args.only:
         shutil.copy2(notes_source / name, notes_destination / name)
     (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
     subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
+    if cli_args.only == 'cloud-sync':
+        status_mod = home / 'mods/remote-status'
+        if status_mod.exists():
+            if not (status_mod / '.herdr-code-search-owned').exists():
+                raise SystemExit('remote-status name already taken; refusing to overwrite')
+            backup_mod_dir(status_mod, backup / 'remote-status')
+            shipped_status = home / 'mods/workspace-status/main.js'
+            if shipped_status.is_file():
+                refreshed_status = shipped_status.read_text().replace('mods/workspace-status/', 'mods/remote-status/')
+                patch_status(refreshed_status)
+                (status_mod / 'upstream.js').write_text(refreshed_status)
+            patched_status = patch_status((status_mod / 'upstream.js').read_text())
+            for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg', 'update.svg', 'cloud-sync.svg'):
+                shutil.copy2(repo_root / 'mods/remote-status' / name, status_mod / name)
+            for name in ('machine-aliases.js', 'machine-reconnect.js', 'reconnect.svg'):
+                shutil.copy2(repo_root / 'mods/compact-spaces' / name, status_mod / name)
+            (status_mod / 'main.js').write_text(patched_status)
+            subprocess.run(['herdr-app', 'check', str(status_mod)], check=True)
     if cli_args.only == 'mods-updater':
         write_install_meta(repo_root, home)
     print(f'Installed {cli_args.only} only; other modules, keys and layouts unchanged.')
@@ -327,6 +345,19 @@ for name in ('model.js', 'persistence.js', 'mod.json', 'main.js'):
     shutil.copy2(notes_source / name, notes_destination / name)
 (notes_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
 subprocess.run(['herdr-app', 'check', str(notes_destination)], check=True)
+
+cloud_sync_source = source.parent / 'cloud-sync'
+cloud_sync_destination = home / 'mods/cloud-sync'
+subprocess.run(['herdr-app', 'check', str(cloud_sync_source)], check=True)
+if cloud_sync_destination.exists():
+    if not (cloud_sync_destination / '.herdr-code-search-owned').exists():
+        raise SystemExit('cloud-sync name already taken; refusing to overwrite')
+    backup_mod_dir(cloud_sync_destination, backup / 'cloud-sync')
+cloud_sync_destination.mkdir(parents=True, exist_ok=True)
+for name in ('model.js', 'mod.json', 'main.js'):
+    shutil.copy2(cloud_sync_source / name, cloud_sync_destination / name)
+(cloud_sync_destination / '.herdr-code-search-owned').write_text('herdr-code-search\n')
+subprocess.run(['herdr-app', 'check', str(cloud_sync_destination)], check=True)
 
 scratch_source = source.parent / 'scratch-terminal'
 scratch_destination = home / 'mods/scratch-terminal'
@@ -504,7 +535,7 @@ else:
         patch_status(refreshed_status)
         (status_mod / 'upstream.js').write_text(refreshed_status)
 patched_status = patch_status((status_mod / 'upstream.js').read_text())
-for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg', 'update.svg'):
+for name in ('metrics.js', 'monitor.js', 'shortcuts-data.js', 'shortcuts.js', 'keyboard.svg', 'update.svg', 'cloud-sync.svg'):
     shutil.copy2(source.parent / 'remote-status' / name, status_mod / name)
 for name in ('machine-aliases.js', 'machine-reconnect.js', 'reconnect.svg'):
     shutil.copy2(source.parent / 'compact-spaces' / name, status_mod / name)

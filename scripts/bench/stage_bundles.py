@@ -210,7 +210,7 @@ def stage_all_mods(stage_root: Path, home: Path | None = None) -> dict[str, dict
         _copy_files(
             mods_src / "remote-status",
             d,
-            ("metrics.js", "monitor.js", "shortcuts-data.js", "shortcuts.js"),
+            ("metrics.js", "monitor.js", "shortcuts-data.js", "shortcuts.js", "keyboard.svg", "update.svg", "cloud-sync.svg"),
         )
         shutil.copy2(mods_src / "compact-spaces" / "machine-aliases.js", d / "machine-aliases.js")
         shutil.copy2(mods_src / "compact-spaces" / "machine-reconnect.js", d / "machine-reconnect.js")
