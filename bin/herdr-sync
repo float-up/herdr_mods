@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+# herdr-code-search-owned
+"""Herdr cloud sync CLI (stdlib only).
+
+Syncs hc machines (with tombstone propagation), whitelisted UI preferences,
+and cross-device handoff positions against a Herdr sync server (/api/herdr/*).
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.0.0"
+MAX_ORDER_KEYS = 200
+HTTP_TIMEOUT_SEC = 15
+HC_TIMEOUT_SEC = 20
+
+# Strict whitelist: Herdr shared.json key <-> API uiPrefs key
+SHARED_TO_API_KEY = (
+    ("machines.order", "machinesOrder", "list"),
+    ("machine.aliases", "machineAliases", "map"),
+    ("space.colors", "spaceColors", "map"),
+    ("agents.spaceOrder", "agentsSpaceOrder", "list"),
+)
+API_KEY_MAP = {api_key: (shared_key, kind) for shared_key, api_key, kind in SHARED_TO_API_KEY}
+
+
+class SyncError(RuntimeError):
+    """Expected CLI error reported cleanly to the user or JSON caller."""
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def get_config_path():
+    raw = os.environ.get("HERDR_SYNC_CONFIG", "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    return Path.home() / ".config" / "herdr-sync" / "config.json"
+
+
+def get_app_home():
+    raw = os.environ.get("HERDR_APP_HOME", "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    return Path.home() / ".config" / "herdr-app"
+
+
+def discover_hc_bin():
+    override = os.environ.get("HC_BIN", "").strip()
+    if override:
+        return override
+    found = shutil.which("hc")
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / "hc"
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return "hc"
+
+
+def hc_env():
+    env = os.environ.copy()
+    hc_session = os.environ.get("HC_SESSION")
+    if hc_session is not None and hc_session != "":
+        env["HC_SESSION"] = hc_session
+    return env
+
+
+def atomic_write_json(path, payload, mode=0o600):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+        try:
+            os.chmod(target, mode)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_config(path=None):
+    cfg_path = Path(path) if path else get_config_path()
+    if not cfg_path.exists():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SyncError(f"无法读取配置文件 {cfg_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SyncError(f"配置文件格式无效: {cfg_path}")
+    return data
+
+
+def save_config(cfg, path=None):
+    cfg_path = Path(path) if path else get_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cfg_path.parent, 0o700)
+    except OSError:
+        pass
+    atomic_write_json(cfg_path, cfg, mode=0o600)
+
+
+def normalize_url(raw_url):
+    url = str(raw_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise SyncError(f"无效的服务端 URL: {raw_url!r}（需要 http:// 或 https://）")
+    return url
+
+
+def is_loopback_url(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def http_json(method, base_url, route, token, body=None, timeout=HTTP_TIMEOUT_SEC):
+    full_url = f"{base_url.rstrip('/')}{route}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": f"herdr-sync/{VERSION}",
+    }
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(full_url, data=data, headers=headers, method=method)
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if is_loopback_url(full_url)
+        else urllib.request.build_opener()
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        detail = err_body
+        if err_body.startswith("{"):
+            try:
+                parsed = json.loads(err_body)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("error") or parsed.get("message") or err_body)
+            except json.JSONDecodeError:
+                pass
+        raise SyncError(f"HTTP {exc.code} ({route}): {detail or exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise SyncError(f"连接服务端失败 ({full_url}): {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise SyncError(f"请求服务端超时 ({route})") from exc
+
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SyncError(f"服务端返回非 JSON 内容 ({route}): {raw[:200]}") from exc
+    if not isinstance(parsed, dict):
+        raise SyncError(f"服务端返回格式无效 ({route})")
+    return parsed
+
+
+def normalize_order_list(raw):
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+        if len(out) >= MAX_ORDER_KEYS:
+            break
+    return out
+
+
+def normalize_string_map(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key in sorted(raw.keys(), key=lambda k: str(k)):
+        if not isinstance(key, str) or not key:
+            continue
+        val = raw.get(key)
+        if not isinstance(val, str):
+            continue
+        trimmed = val.strip()
+        if trimmed:
+            out[key] = trimmed
+    return out
+
+
+def normalize_ui_prefs(raw, source="api"):
+    """Extract ONLY the 4 whitelisted UI preference fields."""
+    src = raw if isinstance(raw, dict) else {}
+    out = {}
+    for shared_key, api_key, kind in SHARED_TO_API_KEY:
+        if source == "shared":
+            val = src.get(shared_key)
+        elif source == "auto":
+            val = src.get(shared_key) if shared_key in src else src.get(api_key)
+        else:
+            val = src.get(api_key)
+        out[api_key] = normalize_order_list(val) if kind == "list" else normalize_string_map(val)
+    return out
+
+
+def canonical_ui_prefs(prefs):
+    normalized = normalize_ui_prefs(prefs, source="api")
+    return json.dumps(normalized, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def hash_ui_prefs(prefs):
+    return hashlib.sha256(canonical_ui_prefs(prefs).encode("utf-8")).hexdigest()
+
+
+def is_empty_ui_prefs(prefs):
+    return (
+        not prefs.get("machinesOrder")
+        and not prefs.get("machineAliases")
+        and not prefs.get("spaceColors")
+        and not prefs.get("agentsSpaceOrder")
+    )
+
+
+def ui_prefs_to_shared_patch(prefs):
+    normalized = normalize_ui_prefs(prefs, source="api")
+    return {
+        shared_key: normalized[api_key]
+        for shared_key, api_key, _kind in SHARED_TO_API_KEY
+    }
+
+
+def load_json_arg(raw_arg, label):
+    text = str(raw_arg or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise SyncError(f"{label} 不是合法 JSON: {exc}") from exc
+    else:
+        path = Path(os.path.expanduser(text))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SyncError(f"无法读取 {label} 文件 {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SyncError(f"{label} 必须是 JSON 对象")
+    return data
+
+
+def read_shared_file(app_home):
+    shared_path = Path(app_home) / "shared.json"
+    if not shared_path.exists():
+        return {}, False, None
+    try:
+        raw = shared_path.read_text(encoding="utf-8")
+        data = json.loads(raw) if raw.strip() else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, True, f"无法解析 {shared_path}: {exc}"
+    if not isinstance(data, dict):
+        return None, True, f"{shared_path} 根节点不是 JSON 对象"
+    return data, True, None
+
+
+def infer_machine_kind(name, target, via_flag):
+    if via_flag is True:
+        return "via", str(target or "")
+    if str(name or "").startswith("cloudide-") or str(target or "").startswith("cloudide-"):
+        return "cloudide", ""
+    return "ssh", ""
+
+
+def validate_machine_name(name):
+    if not isinstance(name, str) or not name or name.strip() != name:
+        return False
+    if name.startswith("-") or "\x00" in name or "\n" in name or "\r" in name:
+        return False
+    return True
+
+
+def run_hc(hc_bin, args, timeout=HC_TIMEOUT_SEC):
+    try:
+        proc = subprocess.run(
+            [hc_bin, *args],
+            env=hc_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except FileNotFoundError:
+        return 127, "", f"找不到 hc 可执行文件: {hc_bin}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"hc 命令超时 ({timeout}s): {' '.join(args[:4])}"
+    except OSError as exc:
+        return 1, "", f"执行 hc 失败: {exc}"
+
+
+def list_local_machines(hc_bin):
+    code, stdout, stderr = run_hc(hc_bin, ["machine", "ls", "--json"])
+    if code != 0:
+        msg = (stderr or stdout).strip() or f"exit {code}"
+        raise SyncError(f"读取本机 hc 机器列表失败: {msg}")
+    raw = stdout.strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SyncError(f"hc machine ls --json 返回无效 JSON: {exc}") from exc
+    entries = parsed.get("machines", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    if not isinstance(entries, list):
+        raise SyncError("hc machine ls --json 的 machines 字段无效")
+
+    machines = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("temporary") is True:
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not validate_machine_name(name):
+            continue
+        target = str(entry.get("target") or name).strip()
+        via_flag = entry.get("via") is True
+        kind, via_command = infer_machine_kind(name, target, via_flag)
+        session = str(entry.get("session") or "").strip()
+        machines[name] = {
+            "name": name,
+            "target": target,
+            "kind": kind,
+            "viaCommand": via_command,
+            "session": session,
+        }
+    return machines
+
+
+def normalize_machine_record(raw):
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "").strip()
+    if not validate_machine_name(name):
+        return None
+    target = str(raw.get("target") or name).strip()
+    kind = str(raw.get("kind") or "").strip()
+    via_command = str(raw.get("viaCommand") or "").strip()
+    if kind not in ("via", "cloudide", "ssh"):
+        kind, inferred_via = infer_machine_kind(name, target, bool(via_command))
+        if not via_command:
+            via_command = inferred_via
+    session = str(raw.get("session") or "").strip()
+    alias = str(raw.get("alias") or "").strip()
+    pinned = bool(raw.get("pinned", False))
+    try:
+        updated_at = int(raw.get("updatedAtMs") or 0)
+    except (TypeError, ValueError):
+        updated_at = 0
+    try:
+        deleted_at = int(raw.get("deletedAtMs") or 0)
+    except (TypeError, ValueError):
+        deleted_at = 0
+    rec_id = str(raw.get("id") or "").strip()
+    if not rec_id:
+        rec_id = f"m_{secrets.token_hex(8)}"
+    return {
+        "id": rec_id,
+        "name": name,
+        "alias": alias,
+        "kind": kind,
+        "target": target,
+        "viaCommand": via_command,
+        "session": session,
+        "pinned": pinned,
+        "updatedAtMs": max(0, updated_at),
+        "deletedAtMs": max(0, deleted_at),
+    }
+
+
+def load_known_machines(cfg):
+    raw = cfg.get("knownMachines")
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key, val in raw.items():
+        rec = normalize_machine_record({**val, "name": val.get("name") or key}) if isinstance(val, dict) else None
+        if rec:
+            out[rec["name"]] = rec
+    return out
+
+
+def build_machines_payload(local_machines, known_machines, local_aliases, aliases_changed, ts_ms):
+    """Build outbound machine records including tombstones for locally deleted machines."""
+    payload = []
+    sent_by_name = {}
+
+    for name in sorted(local_machines.keys()):
+        loc = local_machines[name]
+        prev = known_machines.get(name)
+        alias = prev.get("alias", "") if prev else ""
+        if aliases_changed:
+            alias = local_aliases.get(name, "")
+        elif name in local_aliases and not alias:
+            alias = local_aliases[name]
+        pinned = bool(prev.get("pinned", False)) if prev else False
+        rec_id = prev["id"] if prev else f"m_{secrets.token_hex(8)}"
+
+        changed = (
+            prev is None
+            or int(prev.get("deletedAtMs") or 0) > 0
+            or prev.get("target", "") != loc["target"]
+            or prev.get("kind", "") != loc["kind"]
+            or prev.get("viaCommand", "") != loc["viaCommand"]
+            or prev.get("session", "") != loc["session"]
+            or prev.get("alias", "") != alias
+        )
+        prev_updated = int(prev.get("updatedAtMs") or 0) if prev else 0
+        updated_at = max(ts_ms, prev_updated + 1) if changed else (prev_updated or ts_ms)
+
+        rec = {
+            "id": rec_id,
+            "name": name,
+            "alias": alias,
+            "kind": loc["kind"],
+            "target": loc["target"],
+            "viaCommand": loc["viaCommand"],
+            "session": loc["session"],
+            "pinned": pinned,
+            "updatedAtMs": updated_at,
+            "deletedAtMs": 0,
+        }
+        payload.append(rec)
+        sent_by_name[name] = rec
+
+    for name in sorted(known_machines.keys()):
+        if name in local_machines:
+            continue
+        prev = known_machines[name]
+        prev_deleted = int(prev.get("deletedAtMs") or 0)
+        prev_updated = int(prev.get("updatedAtMs") or 0)
+        if prev_deleted > 0:
+            rec = {
+                **prev,
+                "updatedAtMs": prev_updated or prev_deleted,
+                "deletedAtMs": prev_deleted,
+            }
+        else:
+            tomb_ts = max(ts_ms, prev_updated + 1)
+            rec = {
+                **prev,
+                "updatedAtMs": tomb_ts,
+                "deletedAtMs": tomb_ts,
+            }
+        payload.append(rec)
+        sent_by_name[name] = rec
+
+    return payload, sent_by_name
+
+
+def add_error_hint(kind, err_msg):
+    if kind == "cloudide":
+        return "请检查本机 cloudide-cli SSH 配置 (~/.ssh/ssh.d) 或确认工作空间仍在线"
+    if kind == "via":
+        return "请检查 --via 命令在本机是否可用且无需交互"
+    if "not found" in err_msg.lower() or "找不到 hc" in err_msg:
+        return "请确认 hc 已安装并在 PATH 中（或设置 HC_BIN）"
+    return "请检查 SSH 配置、密钥或目标主机网络连通性"
+
+
+def build_hc_add_args(rec):
+    name = rec["name"]
+    kind = rec["kind"]
+    via_command = rec.get("viaCommand") or ""
+    target = rec.get("target") or name
+    session = rec.get("session") or ""
+    if kind == "via" and via_command:
+        args = ["machine", "add", "--via", via_command, "--name", name]
+    else:
+        args = ["machine", "add", target, "--name", name]
+    if session:
+        args.extend(["--session", session])
+    args.append("--json")
+    return args
+
+
+def normalize_handoff(raw, cfg, ts_ms):
+    if not isinstance(raw, dict):
+        return None
+    space_id = str(raw.get("spaceId") or "").strip()
+    tab_id = str(raw.get("tabId") or "").strip()
+    if not space_id and not tab_id:
+        return None
+    try:
+        updated_at = int(raw.get("updatedAtMs") or 0)
+    except (TypeError, ValueError):
+        updated_at = 0
+    return {
+        "deviceId": str(raw.get("deviceId") or cfg.get("deviceId") or "").strip(),
+        "deviceName": str(raw.get("deviceName") or cfg.get("deviceName") or socket.gethostname()).strip(),
+        "machine": str(raw.get("machine") or "").strip(),
+        "spaceId": space_id,
+        "tabId": tab_id,
+        "paneId": str(raw.get("paneId") or "").strip(),
+        "updatedAtMs": updated_at if updated_at > 0 else ts_ms,
+    }
+
+
+def mask_token(token):
+    t = str(token or "")
+    if len(t) <= 8:
+        return "***"
+    return f"{t[:5]}...{t[-4:]}"
+
+
+def emit_output(as_json, payload, human_lines=None):
+    if as_json:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    elif human_lines:
+        sys.stdout.write("\n".join(human_lines) + "\n")
+
+
+def cmd_login(args):
+    url = normalize_url(args.url)
+    token = str(args.token or "").strip()
+    if not token:
+        raise SyncError("token 不能为空")
+    cfg_path = get_config_path()
+    existing = load_config(cfg_path) or {}
+
+    me = http_json("GET", url, "/api/herdr/me", token)
+    union_id = str(me.get("unionId") or "")
+    device_id = (
+        str(args.device_id or "").strip()
+        or str(existing.get("deviceId") or "").strip()
+        or str(me.get("deviceId") or "").strip()
+        or f"dev_{secrets.token_hex(8)}"
+    )
+    device_name = (
+        str(args.device_name or "").strip()
+        or str(existing.get("deviceName") or "").strip()
+        or str(me.get("deviceName") or "").strip()
+        or socket.gethostname()
+    )
+
+    same_account = (
+        existing.get("url") == url
+        and (not union_id or existing.get("unionId") == union_id)
+    )
+    cfg = {
+        "url": url,
+        "token": token,
+        "deviceId": device_id,
+        "deviceName": device_name,
+        "unionId": union_id,
+        "userName": str(me.get("name") or ""),
+        "email": str(me.get("email") or ""),
+        "lastRevision": int(existing.get("lastRevision") or 0) if same_account else 0,
+        "lastSyncedAtMs": int(existing.get("lastSyncedAtMs") or 0) if same_account else 0,
+        "knownMachines": existing.get("knownMachines", {}) if same_account and isinstance(existing.get("knownMachines"), dict) else {},
+        "lastUiPrefsHash": str(existing.get("lastUiPrefsHash") or "") if same_account else "",
+        "lastUiPrefsUpdatedAtMs": int(existing.get("lastUiPrefsUpdatedAtMs") or 0) if same_account else 0,
+    }
+    save_config(cfg, cfg_path)
+
+    result = {
+        "ok": True,
+        "url": url,
+        "configPath": str(cfg_path),
+        "deviceId": device_id,
+        "deviceName": device_name,
+        "unionId": union_id,
+        "name": cfg["userName"],
+        "email": cfg["email"],
+        "authKind": str(me.get("authKind") or ""),
+    }
+    emit_output(
+        args.json,
+        result,
+        [
+            f"已登录 Herdr 云端同步: {cfg['userName'] or union_id} ({cfg['email'] or url})",
+            f"设备: {device_name} ({device_id})",
+            f"配置: {cfg_path} (0600)",
+        ],
+    )
+    return 0
+
+
+def cmd_status(args):
+    cfg_path = get_config_path()
+    cfg = load_config(cfg_path)
+    app_home = get_app_home()
+    sock_active = (app_home / "herdr-app.sock").exists()
+    if not cfg or not cfg.get("url") or not cfg.get("token"):
+        payload = {
+            "ok": False,
+            "configured": False,
+            "configPath": str(cfg_path),
+            "appSocketActive": sock_active,
+            "error": "尚未登录，请先执行: herdr-sync login --url <url> --token <token>",
+        }
+        emit_output(args.json, payload, [payload["error"]])
+        return 1
+
+    known = load_known_machines(cfg)
+    active_count = sum(1 for m in known.values() if m["deletedAtMs"] == 0)
+    payload = {
+        "ok": True,
+        "configured": True,
+        "configPath": str(cfg_path),
+        "url": cfg["url"],
+        "tokenMasked": mask_token(cfg["token"]),
+        "deviceId": cfg.get("deviceId", ""),
+        "deviceName": cfg.get("deviceName", ""),
+        "unionId": cfg.get("unionId", ""),
+        "userName": cfg.get("userName", ""),
+        "email": cfg.get("email", ""),
+        "lastRevision": int(cfg.get("lastRevision") or 0),
+        "lastSyncedAtMs": int(cfg.get("lastSyncedAtMs") or 0),
+        "knownMachineCount": active_count,
+        "tombstoneCount": len(known) - active_count,
+        "appSocketActive": sock_active,
+    }
+    emit_output(
+        args.json,
+        payload,
+        [
+            f"服务端: {payload['url']}",
+            f"账号: {payload['userName'] or payload['unionId']} ({payload['email'] or '-'})",
+            f"设备: {payload['deviceName']} ({payload['deviceId']})",
+            f"版本: rev {payload['lastRevision']} · 机器 {active_count} 台",
+            f"Herdr App socket: {'运行中' if sock_active else '未运行'}",
+        ],
+    )
+    return 0
+
+
+def cmd_sync(args):
+    if args.pull_only and args.push_only:
+        raise SyncError("--pull-only 与 --push-only 不能同时使用")
+
+    cfg_path = get_config_path()
+    cfg = load_config(cfg_path)
+    if not cfg or not cfg.get("url") or not cfg.get("token"):
+        raise SyncError("尚未登录，请先执行: herdr-sync login --url <url> --token <token>")
+
+    base_url = normalize_url(cfg["url"])
+    token = str(cfg["token"])
+    app_home = get_app_home()
+    sock_path = app_home / "herdr-app.sock"
+    sock_active = sock_path.exists()
+    hc_bin = discover_hc_bin()
+    ts_ms = now_ms()
+
+    warnings = []
+    errors = []
+    added = []
+    removed = []
+    planned_add = []
+    planned_rm = []
+    shared_updated = False
+
+    known_machines = load_known_machines(cfg)
+    has_shared_in = bool(args.shared_in)
+
+    # 1. Read local UI prefs (strict whitelist only)
+    shared_file_data = None
+    shared_file_exists = False
+    shared_file_error = None
+    if has_shared_in:
+        raw_shared = load_json_arg(args.shared_in, "--shared-in")
+        local_ui_prefs = normalize_ui_prefs(raw_shared, source="auto")
+    else:
+        shared_file_data, shared_file_exists, shared_file_error = read_shared_file(app_home)
+        if shared_file_error:
+            warnings.append(shared_file_error)
+            local_ui_prefs = normalize_ui_prefs({}, source="api")
+        else:
+            local_ui_prefs = normalize_ui_prefs(shared_file_data, source="shared")
+
+    local_ui_hash = hash_ui_prefs(local_ui_prefs)
+    last_ui_hash = str(cfg.get("lastUiPrefsHash") or "")
+    last_ui_updated = int(cfg.get("lastUiPrefsUpdatedAtMs") or 0)
+    local_ui_empty = is_empty_ui_prefs(local_ui_prefs)
+    ui_prefs_changed = bool(
+        not shared_file_error
+        and local_ui_hash != last_ui_hash
+        and not (local_ui_empty and not last_ui_hash)
+    )
+
+    # 2. Read local hc machines (unless --no-hc)
+    local_machines = {}
+    local_hc_available = not args.no_hc
+    if local_hc_available:
+        local_machines = list_local_machines(hc_bin)
+
+    # 3. Optional handoff
+    handoff_payload = None
+    if args.handoff_json:
+        handoff_payload = normalize_handoff(load_json_arg(args.handoff_json, "--handoff-json"), cfg, ts_ms)
+
+    # 4. Build outbound sync payload
+    outbound_machines = []
+    sent_by_name = {}
+    if not args.pull_only and local_hc_available:
+        outbound_machines, sent_by_name = build_machines_payload(
+            local_machines,
+            known_machines,
+            local_ui_prefs.get("machineAliases", {}),
+            ui_prefs_changed,
+            ts_ms,
+        )
+
+    outbound_ui_prefs = None
+    if not args.pull_only and not shared_file_error:
+        if ui_prefs_changed:
+            outbound_ui_prefs = {
+                **local_ui_prefs,
+                "updatedAtMs": max(ts_ms, last_ui_updated + 1),
+            }
+        elif last_ui_updated > 0:
+            outbound_ui_prefs = {
+                **local_ui_prefs,
+                "updatedAtMs": last_ui_updated,
+            }
+
+    # 5. Talk to backend (dry-run uses read-only GET /api/herdr/profile)
+    if args.dry_run:
+        profile = http_json("GET", base_url, "/api/herdr/profile", token)
+        changed = False
+    else:
+        req_body = {
+            "deviceId": str(cfg.get("deviceId") or ""),
+            "deviceName": str(cfg.get("deviceName") or socket.gethostname()),
+            "pullOnly": bool(args.pull_only),
+            "machines": outbound_machines,
+        }
+        if outbound_ui_prefs is not None:
+            req_body["uiPrefs"] = outbound_ui_prefs
+        if handoff_payload is not None:
+            req_body["handoff"] = handoff_payload
+        resp = http_json("POST", base_url, "/api/herdr/sync", token, body=req_body)
+        profile = resp.get("profile") if isinstance(resp.get("profile"), dict) else resp
+        changed = bool(resp.get("changed", False))
+
+    cloud_revision = int(profile.get("revision") or 0)
+    raw_cloud_machines = profile.get("machines") if isinstance(profile.get("machines"), list) else []
+    cloud_machines = {}
+    for entry in raw_cloud_machines:
+        rec = normalize_machine_record(entry)
+        if rec:
+            cloud_machines[rec["name"]] = rec
+
+    raw_cloud_ui_prefs = profile.get("uiPrefs") if isinstance(profile.get("uiPrefs"), dict) else {}
+    cloud_ui_prefs_norm = normalize_ui_prefs(raw_cloud_ui_prefs, source="api")
+    try:
+        cloud_ui_updated = max(0, int(raw_cloud_ui_prefs.get("updatedAtMs") or 0))
+    except (TypeError, ValueError):
+        cloud_ui_updated = 0
+    cloud_ui_hash = hash_ui_prefs(cloud_ui_prefs_norm)
+    cloud_ui_prefs_out = {
+        **cloud_ui_prefs_norm,
+        "updatedAtMs": cloud_ui_updated,
+    }
+    cloud_handoffs = profile.get("handoffs") if isinstance(profile.get("handoffs"), list) else []
+
+    # 6. Apply cloud machines to local hc
+    next_known = dict(known_machines)
+    if args.push_only:
+        # Never register cloud-only active machines as known locally without adding them to hc,
+        # otherwise the next bidirectional sync would falsely emit a local tombstone.
+        for name, sent in sent_by_name.items():
+            cloud_rec = cloud_machines.get(name)
+            if sent["deletedAtMs"] > 0:
+                if cloud_rec and cloud_rec["deletedAtMs"] > 0:
+                    next_known[name] = cloud_rec
+                else:
+                    next_known[name] = sent
+            elif name in local_machines:
+                if cloud_rec and cloud_rec["deletedAtMs"] == 0:
+                    next_known[name] = cloud_rec
+                elif cloud_rec and cloud_rec["deletedAtMs"] > 0:
+                    # Cloud holds a newer tombstone while push-only didn't remove locally;
+                    # drop from known so next full sync applies the tombstone cleanly.
+                    next_known[name] = sent
+                else:
+                    next_known[name] = sent
+    elif local_hc_available:
+        for name in sorted(cloud_machines.keys()):
+            rec = cloud_machines[name]
+            is_local = name in local_machines
+            if rec["deletedAtMs"] == 0:
+                if is_local:
+                    next_known[name] = rec
+                    continue
+                if args.dry_run:
+                    planned_add.append(name)
+                    continue
+                add_args = build_hc_add_args(rec)
+                code, stdout, stderr = run_hc(hc_bin, add_args)
+                if code == 0:
+                    added.append(name)
+                    next_known[name] = rec
+                else:
+                    err_msg = (stderr or stdout).strip() or f"exit {code}"
+                    errors.append({
+                        "action": "add",
+                        "name": name,
+                        "kind": rec["kind"],
+                        "error": err_msg,
+                        "hint": add_error_hint(rec["kind"], err_msg),
+                    })
+            else:
+                if not is_local:
+                    next_known[name] = rec
+                    continue
+                if args.dry_run:
+                    planned_rm.append(name)
+                    continue
+                code, stdout, stderr = run_hc(hc_bin, ["machine", "rm", name])
+                if code == 0:
+                    removed.append(name)
+                    next_known[name] = rec
+                else:
+                    err_msg = (stderr or stdout).strip() or f"exit {code}"
+                    errors.append({
+                        "action": "rm",
+                        "name": name,
+                        "kind": rec["kind"],
+                        "error": err_msg,
+                        "hint": add_error_hint(rec["kind"], err_msg),
+                    })
+    else:
+        # --no-hc: still record tombstones we don't know about; don't fabricate local active state.
+        for name, rec in cloud_machines.items():
+            if rec["deletedAtMs"] > 0:
+                next_known[name] = rec
+
+    # 7. Apply cloud UI prefs to shared.json offline (never when --shared-in is set!)
+    shared_adopted = False
+    if has_shared_in:
+        shared_adopted = True
+    elif args.push_only:
+        if outbound_ui_prefs is not None and cloud_ui_hash == local_ui_hash:
+            shared_adopted = True
+    elif args.dry_run:
+        pass
+    elif shared_file_error:
+        warnings.append("因 shared.json 无法解析，已跳过界面偏好写入")
+    elif sock_active and not args.force_shared_file:
+        if cloud_ui_hash != local_ui_hash and (cloud_ui_updated > 0 or not is_empty_ui_prefs(cloud_ui_prefs_norm)):
+            warnings.append(
+                f"检测到 {sock_path} 运行中，已跳过直接写入 shared.json（避免与 Herdr App 竞态；请使用云端同步弹窗或 --force-shared-file）"
+            )
+        elif cloud_ui_hash == local_ui_hash:
+            shared_adopted = True
+    else:
+        should_write = (cloud_ui_updated > 0 or not is_empty_ui_prefs(cloud_ui_prefs_norm)) and (cloud_ui_hash != local_ui_hash)
+        if should_write:
+            merged = dict(shared_file_data or {})
+            patch = ui_prefs_to_shared_patch(cloud_ui_prefs_norm)
+            for shared_key, val in patch.items():
+                merged[shared_key] = val
+            shared_path = app_home / "shared.json"
+            mode = 0o600
+            if shared_file_exists and shared_path.exists():
+                try:
+                    mode = os.stat(shared_path).st_mode & 0o777
+                except OSError:
+                    mode = 0o600
+            atomic_write_json(shared_path, merged, mode=mode)
+            shared_updated = True
+            shared_adopted = True
+        elif cloud_ui_hash == local_ui_hash:
+            shared_adopted = True
+
+    # 8. Persist config (unless dry-run)
+    if not args.dry_run:
+        cfg["lastRevision"] = cloud_revision
+        cfg["lastSyncedAtMs"] = ts_ms
+        cfg["knownMachines"] = next_known
+        if shared_adopted:
+            cfg["lastUiPrefsHash"] = cloud_ui_hash
+            cfg["lastUiPrefsUpdatedAtMs"] = cloud_ui_updated
+        save_config(cfg, cfg_path)
+
+    result = {
+        "ok": True,
+        "dryRun": bool(args.dry_run),
+        "pullOnly": bool(args.pull_only),
+        "pushOnly": bool(args.push_only),
+        "changed": changed,
+        "revision": cloud_revision,
+        "syncedAtMs": ts_ms,
+        "deviceId": cfg.get("deviceId", ""),
+        "deviceName": cfg.get("deviceName", ""),
+        "url": base_url,
+        "added": added,
+        "removed": removed,
+        "plannedAdd": planned_add,
+        "plannedRm": planned_rm,
+        "errors": errors,
+        "warnings": warnings,
+        "sharedUpdated": shared_updated,
+        "uiPrefs": cloud_ui_prefs_out,
+        "handoffs": cloud_handoffs,
+        "machines": [cloud_machines[name] for name in sorted(cloud_machines.keys())],
+        "profile": profile,
+    }
+
+    lines = [
+        f"{'[DRY RUN] ' if args.dry_run else ''}同步完成: rev {cloud_revision} · 新增 {len(added)} · 移除 {len(removed)}"
+    ]
+    if planned_add or planned_rm:
+        lines.append(f"计划新增: {', '.join(planned_add) or '-'} · 计划移除: {', '.join(planned_rm) or '-'}")
+    if shared_updated:
+        lines.append("已离线更新 shared.json（仅白名单偏好键）")
+    for warn in warnings:
+        lines.append(f"警告: {warn}")
+    for err in errors:
+        lines.append(f"错误 [{err['action']} {err['name']}]: {err['error']}（提示: {err['hint']}）")
+
+    emit_output(args.json, result, lines)
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="herdr-sync",
+        description="Herdr 云端同步 CLI（机器列表、白名单界面偏好与跨设备接力）",
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"herdr-sync {VERSION}")
+    sub = parser.add_subparsers(dest="command")
+
+    p_login = sub.add_parser("login", help="校验令牌并保存本机同步配置 (0600)")
+    p_login.add_argument("--url", required=True, help="服务端地址，例如 https://agent-platform.example.com")
+    p_login.add_argument("--token", required=True, help="Bearer 令牌 (hs_...)")
+    p_login.add_argument("--device-name", default="", help="设备显示名")
+    p_login.add_argument("--device-id", default="", help="显式指定设备 ID")
+    p_login.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_status = sub.add_parser("status", help="查看当前同步配置与状态")
+    p_status.add_argument("--json", action="store_true", help="输出 JSON")
+
+    def add_sync_args(p):
+        p.add_argument("--pull-only", action="store_true", help="仅拉取远端变更到本地")
+        p.add_argument("--push-only", action="store_true", help="仅推送本地变更到远端")
+        p.add_argument("--dry-run", action="store_true", help="只读预览变更，不写入 hc/config/shared.json")
+        p.add_argument("--no-hc", action="store_true", help="跳过本机 hc 命令调用")
+        p.add_argument("--shared-in", default="", help="从 JSON 字符串或文件读取实时 shared 偏好，不直接写 shared.json")
+        p.add_argument("--handoff-json", default="", help="本次上传的接力位置 JSON 字符串或文件")
+        p.add_argument("--write-shared-offline", action="store_true", help="在 Herdr App 未运行时更新 shared.json")
+        p.add_argument("--force-shared-file", action="store_true", help="即使检测到 herdr-app.sock 也强制写入 shared.json")
+        p.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_sync = sub.add_parser("sync", help="执行双向同步")
+    add_sync_args(p_sync)
+
+    p_pull = sub.add_parser("pull", help="仅拉取（等同 sync --pull-only）")
+    add_sync_args(p_pull)
+
+    p_push = sub.add_parser("push", help="仅推送（等同 sync --push-only）")
+    add_sync_args(p_push)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    as_json = bool(getattr(args, "json", False))
+
+    if not args.command:
+        parser.print_help()
+        return 1
+
+    try:
+        if args.command == "login":
+            return cmd_login(args)
+        if args.command == "status":
+            return cmd_status(args)
+        if args.command == "pull":
+            args.pull_only = True
+            return cmd_sync(args)
+        if args.command == "push":
+            args.push_only = True
+            return cmd_sync(args)
+        if args.command == "sync":
+            return cmd_sync(args)
+        parser.print_help()
+        return 1
+    except SyncError as exc:
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+        else:
+            sys.stderr.write(f"错误: {exc}\n")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
