@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "云端同步",
+  "about": "同步 SSH/CloudIDE 机器列表、界面偏好与跨设备接力位置",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "modal": true,
+    "width": 520,
+    "height": 460
+  },
+  "palette": [
+    {
+      "title": "云端同步 / Cloud Sync",
+      "command": "mod.open",
+      "args": { "name": "cloud-sync" },
+      "words": "sync cloud handoff machines 同步 云端 接力 跨设备"
+    }
+  ]
+}
