@@ -142,6 +142,23 @@ def patch_status(source):
           .gap(4)
           .items_center()
           .child(
+            h_flex()
+              .id("cloud-sync-open")
+              .h(22)
+              .px(7)
+              .gap(5)
+              .items_center()
+              .rounded(5)
+              .cursor_pointer()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("云端同步 / 上传更新（机器列表、偏好与跨设备接力）")
+              .on_click(() => openOverlay({ mod: "cloud-sync", kind: "dialog", modal: true, width: 520, height: 460 }))
+              .child(svg("mods/remote-status/cloud-sync.svg").size(13).flex_none())
+              .child("Cloud Sync"),
+          )
+          .child(
             (() => {
               const up = shared("herdr.modsUpdater.state.v1");
               const hasUpdate = Boolean(up?.latest?.hasUpdate && up.latest.latestCommit && up.latest.latestCommit !== up.skippedCommit);

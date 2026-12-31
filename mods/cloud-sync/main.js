@@ -144,12 +144,17 @@ export default class CloudSyncDialog extends View {
     });
   }
 
-  runSync(cx, pullOnly = false) {
+  runSync(cx, mode = 'sync') {
     if (this.phase === 'syncing') return;
+    const normalizedMode = mode === 'pull' || mode === 'push' ? mode : 'sync';
+    const pullOnly = normalizedMode === 'pull';
+    const pushOnly = normalizedMode === 'push';
     const gen = ++this.requestGen;
     this.phase = 'syncing';
     this.error = '';
-    this.summaryText = pullOnly ? '正在拉取远端变更…' : '正在执行双向同步…';
+    this.summaryText = pullOnly
+      ? '正在拉取云端配置…'
+      : (pushOnly ? '正在上传本机更新…' : '正在执行一键同步…');
     this.machineAdded = [];
     this.machineRemoved = [];
     this.syncErrors = [];
@@ -160,6 +165,7 @@ export default class CloudSyncDialog extends View {
     const cliArgs = [
       'sync',
       ...(pullOnly ? ['--pull-only'] : []),
+      ...(pushOnly ? ['--push-only'] : []),
       '--shared-in',
       JSON.stringify(liveShared),
       '--json',
@@ -201,16 +207,20 @@ export default class CloudSyncDialog extends View {
         this.syncWarnings = parsed.warnings;
         this.handoffs = formatHandoffs(parsed.handoffs, this.deviceId, Date.now());
 
-        const lastHash = typeof globalThis[LAST_APPLIED_HASH_SYM] === 'string'
-          ? globalThis[LAST_APPLIED_HASH_SYM]
-          : '';
-        const appliedPrefs = applySyncedUiPrefs(parsed.uiPrefs, shared, setShared, lastHash);
-        if (appliedPrefs.hash) {
-          globalThis[LAST_APPLIED_HASH_SYM] = appliedPrefs.hash;
+        let prefPart = '';
+        if (!pushOnly) {
+          const lastHash = typeof globalThis[LAST_APPLIED_HASH_SYM] === 'string'
+            ? globalThis[LAST_APPLIED_HASH_SYM]
+            : '';
+          const appliedPrefs = applySyncedUiPrefs(parsed.uiPrefs, shared, setShared, lastHash);
+          if (appliedPrefs.hash) {
+            globalThis[LAST_APPLIED_HASH_SYM] = appliedPrefs.hash;
+          }
+          prefPart = appliedPrefs.applied ? ` · 偏好 ${appliedPrefs.changedKeys.length} 项` : '';
         }
 
-        const prefPart = appliedPrefs.applied ? ` · 偏好 ${appliedPrefs.changedKeys.length} 项` : '';
-        this.summaryText = `同步完成 · rev ${this.revision} · 新增 ${parsed.added.length} · 移除 ${parsed.removed.length}${prefPart}`;
+        const actionLabel = pullOnly ? '拉取完成' : (pushOnly ? '上传完成' : '同步完成');
+        this.summaryText = `${actionLabel} · rev ${this.revision} · 新增 ${parsed.added.length} · 移除 ${parsed.removed.length}${prefPart}`;
         this.phase = 'idle';
         taskCx.notify();
       } catch (err) {
@@ -350,8 +360,9 @@ export default class CloudSyncDialog extends View {
             h_flex()
               .flex_none()
               .gap(6)
-              .child(btn('cloud-sync-pull', '仅拉取', false, busy, (_e, cx) => this.runSync(cx, true)))
-              .child(btn('cloud-sync-now', '立即同步', true, busy, (_e, cx) => this.runSync(cx, false))),
+              .child(btn('cloud-sync-pull', '拉取', false, busy, (_e, cx) => this.runSync(cx, 'pull')))
+              .child(btn('cloud-sync-push', '上传更新', false, busy, (_e, cx) => this.runSync(cx, 'push')))
+              .child(btn('cloud-sync-now', '一键同步', true, busy, (_e, cx) => this.runSync(cx, 'sync'))),
           ),
       )
       .when(Boolean(this.summaryText), (el) =>
@@ -473,7 +484,7 @@ export default class CloudSyncDialog extends View {
                 .border_color(t.border)
                 .text_size(11.5)
                 .text_color(t.muted)
-                .child('暂无接力记录，点击「立即同步」拉取并上传当前工作位置'),
+                .child('暂无接力记录，点击「一键同步」拉取并上传当前工作位置'),
             ),
           )
           .children(
